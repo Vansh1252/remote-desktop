@@ -1,9 +1,9 @@
 import { fmtId } from '../rtc';
-import { fmtDuration, fmtWhen, type Session } from './lib';
+import { fmtDuration, fmtWhen, type HistoryEntry } from './lib';
 import { ConfirmButton, Icon } from './ui';
 
 export default function History({ history, clear, ongoing, openDevice }: {
-  history: Session[]; clear: () => void; ongoing?: string; openDevice: (address: string, name?: string) => void;
+  history: HistoryEntry[]; clear: () => void; ongoing?: string; openDevice: (address: string, name?: string) => void;
 }) {
   return (
     <div className="page">

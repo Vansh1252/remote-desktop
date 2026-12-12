@@ -1,4 +1,4 @@
-//! Remote input: JSON messages from the viewer's data channel -> enigo.
+//! Remote input: the viewer's input messages (parsed once, in `route`) -> enigo.
 use std::collections::HashSet;
 
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
@@ -6,7 +6,7 @@ use serde::Deserialize;
 
 #[derive(Deserialize, Debug, PartialEq)]
 #[serde(tag = "t", rename_all = "snake_case")]
-enum Msg {
+pub(crate) enum Msg {
     Move { x: f64, y: f64 },
     Btn { b: u8, down: bool },
     Wheel { dx: f64, dy: f64 },
@@ -170,12 +170,8 @@ impl Injector {
         Ok(Self { enigo, keys: HashSet::new(), buttons: HashSet::new() })
     }
 
-    pub fn handle(&mut self, msg: &str, rect: Rect) {
-        let m: Msg = match serde_json::from_str(msg) {
-            Ok(m) => m,
-            Err(e) => return eprintln!("input: ignoring {msg:?}: {e}"),
-        };
-        let res = match m {
+    pub(crate) fn handle(&mut self, msg: &Msg, rect: Rect) {
+        let res = match *msg {
             // ponytail: enigo's Abs move normalizes against the primary monitor without
             // MOUSEEVENTF_VIRTUALDESK and relies on Windows extrapolating past 0..65535 for other
             // monitors (enigo's own relative moves rely on the same); call SetCursorPos if a
@@ -188,7 +184,7 @@ impl Injector {
                     0 => Button::Left,
                     1 => Button::Middle,
                     2 => Button::Right,
-                    _ => return eprintln!("input: unknown button {b}"),
+                    _ => return log::warn!("input: unknown button {b}"),
                 };
                 if down { self.buttons.insert(btn) } else { self.buttons.remove(&btn) };
                 self.enigo.button(btn, dir(down))
@@ -199,12 +195,12 @@ impl Injector {
                 let r = if dy != 0 { self.enigo.scroll(dy, Axis::Vertical) } else { Ok(()) };
                 r.and_then(|()| if dx != 0 { self.enigo.scroll(dx, Axis::Horizontal) } else { Ok(()) })
             }
-            Msg::Key { code, down } => {
+            Msg::Key { ref code, down } => {
                 if cfg!(not(windows)) {
-                    return eprintln!("input: keyboard injection is Windows-only (scan codes)");
+                    return log::warn!("input: keyboard injection is Windows-only (scan codes)");
                 }
-                let Some(k) = phys_key(&code) else {
-                    return eprintln!("input: unmapped key code {code:?}");
+                let Some(k) = phys_key(code) else {
+                    return log::warn!("input: unmapped key code {code:?}");
                 };
                 if down { self.keys.insert(k) } else { self.keys.remove(&k) };
                 self.key(k, dir(down))
@@ -212,19 +208,19 @@ impl Injector {
             Msg::ReleaseAll => return self.release_all(),
         };
         if let Err(e) = res {
-            eprintln!("input: injection failed for {msg:?}: {e}");
+            log::warn!("input: injection failed for {msg:?}: {e}");
         }
     }
 
     pub fn release_all(&mut self) {
         for k in std::mem::take(&mut self.keys) {
             if let Err(e) = self.key(k, Direction::Release) {
-                eprintln!("input: release {k:?} failed: {e}");
+                log::warn!("input: release {k:?} failed: {e}");
             }
         }
         for b in std::mem::take(&mut self.buttons) {
             if let Err(e) = self.enigo.button(b, Direction::Release) {
-                eprintln!("input: release {b:?} failed: {e}");
+                log::warn!("input: release {b:?} failed: {e}");
             }
         }
     }

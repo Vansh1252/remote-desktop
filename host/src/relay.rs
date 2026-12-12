@@ -12,7 +12,8 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-use crate::{Online, OnlineState, Shared, Via, handle_offer, ice_servers};
+use crate::signal::handle_offer;
+use crate::{Online, OnlineState, Shared, Via, ice_servers};
 
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// Server messages are ≤ 128 KB (§5.1); anything bigger is not from a well-behaved server.
@@ -68,7 +69,7 @@ pub(crate) async fn run(sh: Arc<Shared>, server: String, ident: PathBuf) {
                 return set(&sh, &server, Online { state: OnlineState::Error, id: None, error: Some(msg) });
             }
             Err(e) => {
-                eprintln!("relay: {e}");
+                log::warn!("relay: {e}");
                 error = Some(e);
             }
         }
@@ -122,7 +123,7 @@ async fn session(sh: &Arc<Shared>, server: &str, ident: &Path, backoff: &mut Dur
             Some("registered") => {
                 let (Some(id), Some(key)) = (v["id"].as_str(), v["key"].as_str()) else { continue };
                 if let Err(e) = save_identity(ident, server, Some((id, key))) {
-                    eprintln!("relay: saving identity: {e}"); // still online, just a new ID next time
+                    log::warn!("relay: saving identity: {e}"); // still online, just a new ID next time
                 }
                 *backoff = Duration::from_secs(1);
                 set(sh, server, Online { state: OnlineState::Online, id: Some(id.to_owned()), error: None });
@@ -169,7 +170,7 @@ fn relayed_offer(sh: &Arc<Shared>, rt: &tokio::runtime::Handle, v: &Value) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::HostOptions;
+    use crate::{HostOptions, Perms};
 
     fn temp(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("rd-{name}-{}", rand::random::<u32>())).join("identity.json")
@@ -241,7 +242,7 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let server = format!("http://{}", listener.local_addr().unwrap());
             let opts = HostOptions { device_name: "T".into(), password: None, require_approval: true, server: Some(server.clone()) };
-            let sh = Arc::new(Shared::new("right".into(), 0, opts, Box::new(|_| {}), std::sync::mpsc::channel().0));
+            let sh = Arc::new(Shared::new("right".into(), 0, opts, Perms::default(), Box::new(|_| {}), std::sync::mpsc::channel().0));
             let ident = temp("relay");
             let relay = tokio::spawn(run(sh.clone(), server.clone(), ident.clone()));
 

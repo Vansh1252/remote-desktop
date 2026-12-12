@@ -1,30 +1,37 @@
 import { useEffect, useState } from 'react';
-import { DEFAULT_PORT, type HostOptions, type Peer, type Quality } from '../api';
+// '.ts' extension: rtc.test.ts runs this file directly in node.
+import { DEFAULT_PORT, type HostOptions, type Peer, type Quality } from '../api.ts';
 
 export type Page = 'home' | 'connect' | 'book' | 'history' | 'settings';
 export type Theme = 'dark' | 'light' | 'system';
 // ponytail: unattended password + saved device passwords live in localStorage (plain text, per-user profile).
 // Move to the OS keychain via a Tauri command if this ever leaves trusted single-user PCs.
 // server: connection server base URL, already normalized by serverUrl(); '' = internet off.
+// quality: 'auto' = Balanced on the LAN, Fastest over the internet (by ID).
 export type Settings = {
-  deviceName: string; password: string; requireApproval: boolean; autoStart: boolean; quality: Quality; theme: Theme; server: string;
+  deviceName: string; password: string; requireApproval: boolean; autoStart: boolean; quality: Quality | 'auto'; theme: Theme; server: string;
 };
 export const DEFAULT_SETTINGS: Settings = {
-  deviceName: '', password: '', requireApproval: true, autoStart: false, quality: 'balanced', theme: 'dark', server: '',
+  deviceName: '', password: '', requireApproval: true, autoStart: false, quality: 'auto', theme: 'dark', server: '',
 };
 // address: a LAN address, or a device ID stored as bare digits (see classify() in rtc.ts).
 export type Target = { address: string; code: string; name?: string };
-export type Recent = Target & { lastUsed: number };
+// No secret: a stale code replayed from here would only count toward the host's lockout.
+export type Recent = { address: string; name?: string; lastUsed: number };
 export type Device = { id: string; name: string; address: string; secret?: string; favorite: boolean; notes?: string };
-export type Session = { id: string; dir: 'in' | 'out'; name: string; address: string; start: number; end?: number };
-export type Toast = { id: number; text: string; tone?: 'error' | 'live' | 'alarm'; action?: { label: string; run: () => void } };
+export type HistoryEntry = { id: string; dir: 'in' | 'out'; name: string; address: string; start: number; end?: number };
+export type Toast = {
+  id: number; text: string; detail?: string; tone?: 'error' | 'live' | 'alarm'; action?: { label: string; run: () => void };
+};
 export type ToastFn = (t: Omit<Toast, 'id'>) => void;
+export type Msg = { me: boolean; text: string; at: number };
 
-export function useStored<T>(key: string, init: T) {
+/** localStorage-backed state. `clean` fixes up what older versions stored; the result is written back right away. */
+export function useStored<T>(key: string, init: T, clean: (v: T) => T = v => v) {
   const [v, setV] = useState<T>(() => {
-    try { const s = localStorage.getItem(key); return s ? JSON.parse(s) : init; } catch { return init; }
+    try { const s = localStorage.getItem(key); return s ? clean(JSON.parse(s)) : init; } catch { return init; }
   });
-  useEffect(() => localStorage.setItem(key, JSON.stringify(v)), [key, v]);
+  useEffect(() => { localStorage.setItem(key, JSON.stringify(v)); }, [key, v]);
   return [v, setV] as const;
 }
 
@@ -45,6 +52,9 @@ export const hostOpts = (s: Settings, fallbackName?: string): HostOptions => ({
   require_approval: s.requireApproval,
   server: s.server || null,
 });
+
+/** Whole seconds until `expiresMs`, rounded up so it reads 0 only once it has actually expired. */
+export const secondsLeft = (expiresMs: number, now: number) => Math.max(0, Math.ceil((expiresMs - now) / 1000));
 
 const pad = (n: number) => String(n).padStart(2, '0');
 export const fmtDuration = (ms: number) => {

@@ -4,12 +4,13 @@ The contract between the host engine (`host/`), the Tauri shell (`apps/desktop/s
 React UI (`apps/desktop/src`). The browser viewer `host/static/index.html` speaks the v1 subset
 (input messages only) and must keep working.
 
-## 1. Signaling (HTTP on the host, default port 8080)
+## 1. Signaling (HTTP on the host, port 8080, or the first free port in 8080–8089)
 
 `POST /offer?token=<secret>&name=<viewer device name, url-encoded, optional>`, body = SDP offer JSON `{type, sdp}`.
 
 `<secret>` is either the **session code** (random, shown on the host screen, new on every start) or
-the host's **unattended password** (optional, set in the host's settings).
+the host's **unattended password** (optional, set in the host's settings), or a **resume token**
+(see `hello.resume` in §3).
 
 | Status | Body | Meaning |
 |---|---|---|
@@ -21,7 +22,19 @@ the host's **unattended password** (optional, set in the host's settings).
 Approval rule: a valid **password** is accepted without asking. A valid **session code** asks the host
 user (Accept / Decline) when `require_approval` is on (default), else is accepted directly. Only one
 request can wait for approval at a time; a second one gets 403 while the first is pending.
-Accepting a new viewer disconnects the current one (one viewer at a time).
+A valid **resume token** is accepted without asking. It is valid while its session is live and for
+60 s after it ends, so an auto-reconnect after a network drop doesn't need a new approval. It is
+consumed only when a session started with it actually connects (an attempt whose ICE fails doesn't
+burn it); that new session's `hello` carries a fresh one. A secret that matches nothing (including an
+expired or used resume token) counts toward the lockout like any wrong secret.
+It is revoked when the host user clicks Disconnect, when a newer viewer replaces that session, and
+when sharing stops. A viewer whose session was ended by the host (data channel closed while ICE was
+fine) treats it as final and doesn't auto-reconnect; a viewer forgets its token when it disconnects.
+`request_closed` (§4) fires on answer, timeout or stop; the host can't see a viewer that gives up
+while waiting.
+A new viewer replaces the current one (one viewer at a time) only once its connection is actually
+established; a newcomer whose ICE fails leaves the current session alone.
+When a session connects it also cancels any other offer still setting up (first to connect wins).
 
 Every response carries the CORS headers (the app's webview is a different origin).
 
@@ -29,14 +42,15 @@ Every response carries the CORS headers (the app's webview is a different origin
 
 Viewer broadcasts the ASCII datagram `REMOTEDESK?` to port 8081 (limited broadcast and each local
 /24 directed broadcast). A host that is sharing replies (unicast, to the sender) with
-`{"name":"HOST-PC","port":8080,"v":2}`. Viewer collects replies for ~1.2 s.
+`{"name":"HOST-PC","port":<actual port>,"v":2}`. Viewer collects replies for ~1.2 s.
 
 ## 3. Data channel (label `input`, ordered, reliable)
 
 All control messages are JSON text with a `t` field. Unknown `t` values are ignored by both sides.
 Binary messages are only file chunks (see below).
-Every message must fit in 256 KB (the host answers with `a=max-message-size:262144`; Chrome throws on
-larger `send()`s).
+Every message must fit in 256 KB **as serialized UTF-8** (`MAX_MSG = 262144`; the host answers with
+`a=max-message-size:262144`; Chrome throws on larger `send()`s). Senders check the serialized size, not
+the raw text size: JSON escaping can grow text a lot.
 
 ### Viewer → host
 | Message | Notes |
@@ -46,8 +60,8 @@ larger `send()`s).
 | `{"t":"wheel","dx":int,"dy":int}` | Notches, clamped ±50. |
 | `{"t":"key","code":"KeyA","down":bool}` | DOM `KeyboardEvent.code`. |
 | `{"t":"release_all"}` | |
-| `{"t":"clip","text":"..."}` | Set host clipboard. Max 200 KB of UTF-8 text (larger is ignored; see the 256 KB message limit above). Ignored if `perms.clipboard` is off. |
-| `{"t":"chat","text":"..."}` | Max 4 KB. |
+| `{"t":"clip","text":"..."}` | Set host clipboard. Not sent if the serialized message exceeds `MAX_MSG` (the user is told). Ignored if `perms.clipboard` is off. |
+| `{"t":"chat","text":"..."}` | Max 4096 bytes of UTF-8 text. |
 | `{"t":"monitor","i":n}` | Switch streamed monitor (index into `hello.monitors`). |
 | `{"t":"quality","q":"quality"\|"balanced"\|"speed"}` | quality = 12 Mbps/30 fps, balanced = 6 Mbps/30 fps, speed = 2.5 Mbps/20 fps. |
 | `{"t":"file_start","id":n,"name":"a.txt","size":bytes}` | Then binary chunks (≤ 16 KB each), then `file_end`. One file at a time. |
@@ -60,11 +74,11 @@ Files are ignored (and answered `file_done ok:false`) while `perms.files` is off
 ### Host → viewer
 | Message | Notes |
 |---|---|
-| `{"t":"hello","v":2,"name":"HOST-PC","monitors":[{"i":0,"name":"Display 1","w":1920,"h":1080,"primary":true}],"monitor":0,"quality":"balanced","perms":{"control":true,"clipboard":true,"files":true}}` | Sent when the channel opens. |
+| `{"t":"hello","v":2,"name":"HOST-PC","monitors":[{"i":0,"name":"Display 1","w":1920,"h":1080,"primary":true}],"monitor":0,"quality":"balanced","perms":{"control":true,"clipboard":true,"files":true},"resume":"<32 hex>"}` | Sent when the channel opens. `resume`: see §1; the viewer keeps it for reconnects. |
 | `{"t":"perms","perms":{...}}` | Host user changed what the viewer may do. |
 | `{"t":"monitor","i":n}` | Streaming monitor `n` now. |
 | `{"t":"cursor","x":0..1,"y":0..1,"v":bool}` | Host pointer, normalized to the streamed monitor, ≤ 30/s, only when it moved. `v:false` = pointer is on another monitor. |
-| `{"t":"clip","text":"..."}` | Host clipboard changed (text only, ≤ 200 KB; larger changes are not sent). |
+| `{"t":"clip","text":"..."}` | Host clipboard changed (text only; not sent if the serialized message exceeds `MAX_MSG`). |
 | `{"t":"chat","text":"..."}` | |
 | `{"t":"file_done","id":n,"ok":bool,"error":"..."?}` | |
 
@@ -76,7 +90,7 @@ de-duplicated (`a (1).txt`). A file that sends more bytes than its declared `siz
 | Command | Args | Returns |
 |---|---|---|
 | `start_hosting` | `opts: HostOptions` | `HostStatus` (idempotent; if already hosting, applies opts) |
-| `update_host_options` | `opts: HostOptions` | `()` |
+| `update_host_options` | `opts: HostOptions` | `()`. Validates (error string on invalid) and returns Ok even when not sharing, so the UI can validate settings before saving them. |
 | `stop_hosting` | | `()` |
 | `host_status` | | `HostStatus` |
 | `disconnect_viewer` | | `()` |
@@ -85,9 +99,9 @@ de-duplicated (`a (1).txt`). A file that sends more bytes than its declared `siz
 | `send_chat` | `text: string` | `()` (host user → viewer) |
 | `discover` | | `Peer[]` (~1.2 s) |
 | `device_name` | | `string` |
-| `clipboard_read` | | `string` (empty if not text) |
+| `clipboard_read` | `since: number \| null` | `{ seq: number, text: string \| null }`. `text` is null when the clipboard's change counter still equals `since` (cheap to poll) or it holds no text. |
 | `clipboard_write` | `text: string` | `()` |
-| `save_screenshot` | `pngBase64: string` | `string` (saved path, in `Pictures\RemoteDesk\`) |
+| `save_screenshot` | raw PNG bytes as the invoke body (`invoke('save_screenshot', bytes)`) | `string` (saved path, in `Pictures\RemoteDesk\`) |
 | `open_folder` | `which: "received" \| "screenshots"` | `()` |
 
 Types (serde field names exactly as below):
@@ -99,7 +113,7 @@ Via         "lan" | "internet"
 Online      { state: "off" | "connecting" | "online" | "error", id: string | null, error: string | null }
 HostStatus  { hosting: bool, token: string, addresses: string[], port: number, device_name: string,
               online: Online,
-              pending: { name: string, ip: string, via: Via } | null,
+              pending: { name: string, ip: string, via: Via, expires_ms: number } | null,  // unix ms
               session: { name: string, ip: string, via: Via, since_ms: number, perms: Perms } | null }
 Peer        { name: string, address: string, port: number }
 ```
@@ -108,7 +122,9 @@ Peer        { name: string, address: string, port: number }
 
 Event `host-event` (emitted by the shell, payload tagged by `kind`):
 ```
-{ kind: "request", name, ip, via }  someone is waiting for approval (shell also shows + focuses the window)
+{ kind: "request", name, ip, via, expires_ms }  someone is waiting for approval (shell also shows + focuses the window)
+{ kind: "request_closed" }          the pending request ended (answered, timed out, or the viewer gave up)
+{ kind: "stopped" }                 sharing stopped outside the UI (tray menu)
 { kind: "connected", name, ip, via }
 { kind: "disconnected" }
 { kind: "chat", text }              viewer → host user
@@ -145,6 +161,9 @@ Only one connection per ID: a new registration closes the old one with `replaced
 every 30 s and drops hosts that don't pong. The host reconnects after any other disconnect with
 backoff 1 s, 2 s, 4 s … max 30 s (± 20 % jitter), and reports its state via the `online` event.
 Offers to an ID the server doesn't know or that is offline never reach any host.
+The server may also close a connection without any reply when one IP opens too many host connections
+(default 60/min, 200 open) or mints too many new IDs (default 30/hour), or when its database fails;
+the host treats that like any other disconnect (backoff, then retry).
 After `registered`, unknown `t` values are ignored, an `answer` whose `sid` wasn't sent to this
 connection (stale, or the viewer gave up) is ignored, and an unparseable or malformed message gets
 `bad_request` and close.

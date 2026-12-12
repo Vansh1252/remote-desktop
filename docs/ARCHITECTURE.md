@@ -1,0 +1,1521 @@
+# RemoteDesk architecture
+
+This document explains where each piece of RemoteDesk lives, why it is built the way it is, and how
+it handles errors. The wire contract is [PROTOCOL.md](PROTOCOL.md); this file explains the reasons
+behind it. [TESTING.md](TESTING.md) covers how to check each part. [DEPLOY.md](DEPLOY.md) covers
+running the connection server.
+
+When this document and the code disagree, the code is right and this document has a bug. File and
+function names below are real; search for them.
+
+## Contents
+
+1. [The big picture](#1-the-big-picture)
+2. [Repository layout](#2-repository-layout)
+3. [Key decisions](#3-key-decisions)
+4. [How errors are handled](#4-how-errors-are-handled)
+5. [Connection server: `server/`](#5-connection-server-server)
+6. [Deployment: `deploy/`](#6-deployment-deploy)
+7. [React UI: `apps/desktop/src/`](#7-react-ui-appsdesktopsrc)
+8. [Host engine: `host/`](#8-host-engine-host)
+9. [Tauri shell: `apps/desktop/src-tauri/`](#9-tauri-shell-appsdesktopsrc-tauri)
+10. [Security model](#10-security-model)
+11. [Scaling](#11-scaling)
+
+---
+
+## 1. The big picture
+
+There are four programs:
+
+- **Host engine** (`host/`, Rust). Runs on the PC being controlled. It captures the screen, encodes
+  H.264, injects mouse and keyboard input, and answers WebRTC offers.
+- **Desktop app** (`apps/desktop/`, Tauri 2 + React). The same app does both jobs. On the shared PC,
+  the Tauri shell runs the host engine in-process and the React UI shows the code, the approval
+  prompt and the red "being controlled" banner. On the viewing PC, the React UI is the WebRTC
+  viewer (`rtc.ts` + `Viewer.tsx`).
+- **Connection server** (`server/`, Node). Needed only for connecting over the internet by device
+  ID. It hands out device IDs, relays the SDP offer and answer, and signs TURN credentials. It never
+  carries video or input.
+- **TURN relay** (coturn, configured in `deploy/`). It carries encrypted media only when the two PCs
+  can't reach each other directly.
+
+```mermaid
+flowchart LR
+  subgraph V["Viewer PC"]
+    VUI["React UI<br/>Viewer.tsx"] --> RTC["rtc.ts<br/>RTCPeerConnection"]
+  end
+  subgraph H["Host PC"]
+    HUI["React UI<br/>App.tsx, app/Host.tsx"] -- "invoke / host-event" --> SHELL["Tauri shell<br/>src-tauri"]
+    SHELL --> ENG["host engine<br/>host/src"]
+  end
+  subgraph S["VPS (deploy/)"]
+    CADDY["Caddy<br/>HTTPS :443"] --> SRV["server/<br/>Node :8090"]
+    TURN["coturn<br/>:3478 / :5349"]
+  end
+
+  RTC -- "LAN: UDP 8081 discovery,<br/>POST /offer over HTTP :8080" --> ENG
+  RTC -- "Internet: GET /ice,<br/>POST /d/&lt;id&gt;/offer" --> CADDY
+  ENG -- "WebSocket /host<br/>(register, offer, answer)" --> CADDY
+  RTC <-. "video + data channel<br/>(DTLS-SRTP), direct" .-> ENG
+  RTC <-. "relayed only if no<br/>direct path" .-> TURN
+  TURN <-.-> ENG
+```
+
+Solid arrows are signaling: small, one-off messages. Dotted arrows are the media and data channel:
+WebRTC traffic encrypted end to end between the two PCs.
+
+### LAN path
+
+```mermaid
+sequenceDiagram
+  participant V as Viewer (rtc.ts)
+  participant H as Host engine
+  V->>H: UDP broadcast "REMOTEDESK?" to port 8081 (optional; Connect page)
+  H-->>V: {"name","port","v":2}
+  Note over V: createOffer, wait for ICE gathering (max 2 s), no ICE servers
+  V->>H: POST http://host:8080/offer?token=<code or password>&name=<viewer>
+  Note over H: check secret, maybe ask the host user (up to 30 s)
+  H-->>V: 200 SDP answer (or 401 / 403 / 429)
+  V-->>H: WebRTC connects directly; data channel "input" opens
+  H-->>V: {"t":"hello", monitors, perms, resume, ...}
+```
+
+### Internet path
+
+```mermaid
+sequenceDiagram
+  participant V as Viewer (rtc.ts)
+  participant S as Connection server
+  participant H as Host engine
+  H->>S: WebSocket /host, {"t":"register","id","key"}
+  S-->>H: {"t":"registered","id","key"}
+  V->>S: GET /ice
+  S-->>V: STUN + TURN (24 h HMAC credentials)
+  Note over V: createOffer with those ICE servers, gather (max 5 s)
+  V->>S: POST /d/<id>/offer?token=&name= (held open up to 45 s)
+  S->>H: {"t":"offer","sid","token","name","ip","sdp","ice"}
+  Note over H: same handler as the LAN POST /offer
+  H->>S: {"t":"answer","sid","status","body"}
+  S-->>V: HTTP <status> <body>, the host's exact reply
+  V-->>H: WebRTC: direct if NAT allows, else through coturn
+```
+
+The two paths differ only in how the offer reaches the host and which ICE servers are used. What
+happens after the offer arrives (authentication, approval, lockout, the answer, the session) is the
+same code on the host.
+
+---
+
+## 2. Repository layout
+
+| Path | What | Why it lives here |
+|---|---|---|
+| `docs/PROTOCOL.md` | The contract between every pair of components | One place to change first. Every component's file header points to its section. |
+| `host/` | Rust engine: a library plus a small CLI (`main.rs`) | A library so the Tauri app and the CLI share one engine. The CLI lets you test hosting without building the UI. |
+| `host/static/index.html` | Plain-browser viewer served by the host | Lets any Chrome or Edge on the LAN view without installing anything. Speaks only the v1 subset (video and input). |
+| `apps/desktop/src-tauri/` | Tauri shell: commands, events, tray, window | Thin glue between the engine and the UI. It is a Cargo workspace member (root `Cargo.toml`) so it builds against `host` directly. |
+| `apps/desktop/src/` | React UI, both the host screens and the viewer | One app for both roles, like AnyDesk. |
+| `server/` | Node connection server | A separate deployable. It runs on a VPS, not on users' PCs. |
+| `deploy/` | docker-compose for server, coturn and Caddy | Infrastructure config kept apart from app code. |
+
+The root `Cargo.toml` builds OpenH264 with `opt-level = 3` even in debug builds, because the
+unoptimized C++ encoder is too slow to use.
+
+---
+
+## 3. Key decisions
+
+Each entry gives the decision, the reason, the alternative that was rejected, and where to see it
+in the code.
+
+### 3.1 The viewer always makes the offer, in one HTTP request
+
+**Decision.** The viewer creates the `RTCPeerConnection` with a receive-only video transceiver and
+the `input` data channel, and POSTs the offer. The host only answers (`connect()` in
+`apps/desktop/src/rtc.ts`).
+
+**Why.** The viewer always knows how to reach the host (an address, or an ID on a server), but the
+host has no way to reach the viewer. A POST that returns the answer needs no extra channel. On the
+LAN, the host's tiny HTTP server is enough, and the plain-browser viewer can use it from its own
+origin.
+
+**Rejected.** A WebSocket signaling channel on the LAN. It would add a protocol, a state machine on
+both sides and reconnect handling, all to carry two messages.
+
+### 3.2 Non-trickle ICE
+
+**Decision.** The viewer waits for ICE gathering to finish (or for `GATHER_MS`: 2 s on the LAN,
+5 s by ID) and then sends one offer that already contains every candidate. The host does the same
+before it answers (PROTOCOL §5.2: "non-trickle: wait for gathering, then POST the offer").
+
+**Why.** With trickle ICE, each candidate is sent as it is found, which needs a two-way message
+channel for the whole setup. Non-trickle keeps signaling to one request and one response, and that
+is what makes §3.1 and §3.3 possible. The cost is up to a few seconds of gathering before the POST.
+That is why `GATHER_MS.id` is longer: TURN allocations take a few round trips.
+
+**Rejected.** Trickle ICE. It connects a bit faster but needs a persistent channel in both paths.
+
+**Error handling.** Gathering has a timeout, not a requirement to complete. A slow or dead STUN or
+TURN server costs at most the timeout, and the offer goes out with whatever was gathered.
+
+### 3.3 One offer path for LAN and internet
+
+**Decision.** The connection server forwards the viewer's token, name, IP and SDP to the host over
+its WebSocket. The host feeds them into the same offer handler that `POST /offer` uses. You can
+check this: both `host/src/signal.rs` (HTTP) and `host/src/relay.rs` (WebSocket) call
+`handle_offer(...)`; only the `Via::Lan` / `Via::Internet` tag and the ICE server list differ.
+
+**Why.** Authentication, approval, the lockout, resume tokens and "one viewer at a time" are
+security logic. Two copies would drift apart, and a security fix made in one would be missing from
+the other. The host's answer is passed back unchanged (§3.10), so the viewer handles both paths with
+the same code. In `rtc.ts` the only differences are the URL, the `/ice` fetch and two extra status
+codes (404, 504).
+
+**Rejected.** Having the server check the session code. That would give the server the host's
+secret-checking job and its state, and it would make internet sessions follow different rules from
+LAN sessions.
+
+### 3.4 The server never sees media
+
+**Decision.** The server relays SDP only. Video and input travel over WebRTC: directly between the
+PCs, or through coturn when no direct path exists. Either way they are encrypted with DTLS-SRTP
+(data channel: DTLS/SCTP) using keys only the two PCs have.
+
+**Why.**
+- **Cost and scale.** One small VPS can serve thousands of hosts because each one costs a socket and
+  a few messages per session (DEPLOY.md, "Scaling").
+- **Privacy.** A compromised server can't record sessions passively.
+- **Latency.** A direct path has no extra hop.
+
+**Rejected.** A media relay inside the server, like VNC-style proxies. Every session would go
+through the VPS and the VPS would see plaintext.
+
+**Limit.** The server relays the SDP, which carries the DTLS fingerprints. A malicious server could
+rewrite both sides' SDP and sit in the middle. The server is therefore trusted for the integrity of
+signaling. See [§10](#10-security-model).
+
+### 3.5 coturn REST credentials (`use-auth-secret`)
+
+**Decision.** `iceServers()` in `server/src/app.js` builds a TURN username `<unix expiry>:rd` and a
+credential `base64(HMAC-SHA1(TURN_SECRET, username))`, valid for 24 h (`TURN_TTL_S`). coturn is
+started with `--use-auth-secret --static-auth-secret=${TURN_SECRET}` and recomputes the same HMAC.
+
+**Why.** The two services share no state, only the secret. There is no user database in coturn, no
+provisioning call and nothing to clean up. A leaked credential expires by itself.
+
+**Rejected.**
+- Static TURN users in `turnserver.conf`: a leaked password works forever.
+- coturn's database backend: another stateful service to run.
+
+**Error handling.**
+- `configFromEnv()` throws if `TURN_SECRET` is still the `.env.example` placeholder `change-me`.
+  The server refuses to start instead of handing out credentials anyone could forge.
+- If `TURN_URLS` or `TURN_SECRET` is missing, `/ice` returns STUN only. That is enough on a LAN and
+  for most home networks.
+- Because `/ice` gives credentials to anyone, coturn limits what one credential can do:
+  `--user-quota=12`, `--max-bps=2000000`, `--no-tcp-relay`, and `--denied-peer-ip` for every
+  private range (`deploy/docker-compose.yml`).
+
+### 3.6 SQLite, primary-key queries only, no writes on reconnect
+
+**Decision.** `openDb()` uses the built-in `node:sqlite` with one table:
+`devices(id PRIMARY KEY, key_hash, created_at)`. There are only two statements:
+
+- `SELECT key_hash FROM devices WHERE id = ?`
+- `INSERT` of a new ID.
+
+A host that reconnects only runs the SELECT. Nothing (no "last seen", no counters) is written after
+an ID is created.
+
+**Why.**
+- The state is tiny and rarely written. An embedded DB means no DB server to deploy.
+- `node:sqlite` needs no native npm module, so the Docker image is `node:24-alpine` plus `ws` and
+  nothing else.
+- The dangerous moment is a server restart: every host reconnects within about 30 s. With PK reads
+  only, that wave costs one indexed lookup per host and no write-lock contention.
+- WAL mode with `synchronous = NORMAL` avoids an fsync per insert on the single event-loop thread.
+- `busy_timeout = 1000` makes a briefly locked DB (an operator's `sqlite3` shell, a backup) wait
+  instead of failing.
+
+**Keys.** The 256-bit key is stored as SHA-256, not bcrypt. It is random, not a human password, so
+a slow hash adds nothing. The comparison uses `timingSafeEqual`.
+
+**Rejected.**
+- Postgres, which was in the original plan: a second service for one table.
+- Storing presence in the DB: presence lives in memory (`online` map), where it belongs.
+
+**Error handling.**
+- An ID collision (`SQLITE_CONSTRAINT_PRIMARYKEY`, errcode 1555) retries with a new random ID, up to
+  20 times.
+- Any other DB error is thrown. The WebSocket handler's try/catch turns it into one terminated
+  connection (§4.3).
+
+### 3.7 Per-IP limits
+
+**Decision.** `limiter(max, windowMs)` is a fixed-window counter per IP. These limits are applied:
+
+| Limit | Value | Where | Stops |
+|---|---|---|---|
+| `GET /ice` | 30/min | `iceLimit` | Mass TURN-credential minting |
+| `POST /d/<id>/offer` | 20/min, counted **before** the ID lookup | `offerLimit` in `offer()` | ID enumeration (a 404 costs the same as a hit) and code guessing through the server |
+| New `/host` sockets | `WS_PER_MIN` (60/min) | `wsLimit` | Socket floods |
+| Open `/host` sockets | 200 per IP | `WS_PER_IP`, `socketsPerIp` | Memory growth |
+| New device IDs | `NEW_IDS_PER_HOUR` (30/h) | `idLimit` in `register()` | DB growth |
+| Wrong secrets on the host | 5 in 60 s, then 60 s lockout | `Limiter` in `host/src/signal.rs` | Guessing codes or passwords |
+
+**Why these numbers.** They are generous for sockets because an office NAT can put many hosts
+behind one IP, and they all reconnect together after a server restart. Minting IDs creates DB rows,
+so it is limited much harder. A known ID re-registering is never limited by `idLimit`; the test
+"one IP cannot mint unlimited device IDs" checks that.
+
+**Which IP.** The client IP is `req.socket.remoteAddress`, or the **last** `X-Forwarded-For` entry
+when `TRUST_PROXY=1`. Earlier entries are written by the client, so they could be faked. Caddy
+puts the real client address last. DEPLOY.md tells you not to publish an AAAA record, because a single IPv6
+client controls a /64 and per-IP limits would mean nothing.
+
+**Rejected.** A shared rate-limit store such as Redis. It isn't needed for one process (§3.8).
+
+**Note.** When over the limit, `/host` sockets are `terminate()`d without a reply. The host treats
+that like any other disconnect and backs off, which is what you want under abuse.
+
+### 3.8 One process holds all live state
+
+**Decision.** `online` (ID → socket) and `pending` (sid → waiting HTTP response) are in-memory `Map`s
+in `createServer()`. The spot is marked `ponytail:` in `server/src/app.js`.
+
+**Why.** An offer must reach the socket of the host it is addressed to. With one process, that is a
+map lookup. With several, you need a shared registry and pub/sub. For the expected load, one
+instance is enough (§11), and it keeps the server at about 340 lines.
+
+**Rejected.** Redis from day one.
+
+**Consequence.** Restarting the server drops every host connection. `close()` handles this
+gracefully: it terminates sockets, answers pending viewers `404 offline`, and force-closes stalled
+connections after 2 s. Hosts reconnect on their own with backoff.
+
+### 3.9 Events over polling
+
+**Decision.** The engine pushes changes to the UI as `host-event` events (PROTOCOL §4):
+`request`, `connected`, `chat`, `online`, and so on. The UI re-reads `host_status` when an event
+says something changed (`onEvent` in `App.tsx`). Polling is used only where no event exists or as a
+safety net:
+
+- `STATUS_POLL_MS = 15000` in `App.tsx`, only while sharing, "only catches one that got lost".
+- The clipboard poll in `Viewer.tsx` (`CLIP_POLL_MS = 1000`). The webview has no clipboard-change
+  event. The poll is cheap because `clipboard_read(since)` returns `text: null` until the OS
+  clipboard sequence number changes, so no clipboard text is copied while nothing changed.
+
+**Why.**
+- A request prompt or "connected" banner must appear at once, not on the next poll tick.
+- The red banner exists so the user knows someone is in control. It can't lag.
+
+**Order matters.** `App.tsx` subscribes to events first and then calls `refresh()`, so a change
+that happens between the two isn't missed. That is the comment "after subscribing, so a change in
+between isn't missed".
+
+The approval countdown in `RequestModal` (`app/Host.tsx`) counts down to the host's own deadline
+(`expires_ms`, computed by `secondsLeft()`), not to a local 30 s timer. The UI can never show
+"Accept" for a request the host has already expired.
+
+### 3.10 Status codes mirrored end to end
+
+**Decision.** The host's HTTP status is the error vocabulary everywhere:
+
+| Status | Meaning |
+|---|---|
+| 200 | Accepted |
+| 401 | Bad secret |
+| 403 | Declined, timed out, or another request is pending |
+| 429 | Locked out |
+
+Over the internet, the host sends `{"t":"answer","status","body"}`. `answer()` in `server/src/app.js`
+checks the status against `ANSWER_STATUSES` and `settle()` writes it to the viewer's HTTP response
+unchanged. The server adds only its own codes:
+
+| Status | Meaning |
+|---|---|
+| 404 `offline` | Unknown or offline ID |
+| 504 `timeout` | The host didn't answer in 45 s |
+| 400 / 413 | Malformed or oversized request |
+| 429 | Server-side rate limit |
+
+`rtc.ts` maps the codes to a `Failure` kind:
+
+| Status | `Failure` kind |
+|---|---|
+| 401 | `auth` |
+| 403 | `declined` |
+| 429 | `locked` |
+| 404 (internet only) | `offline` |
+| 504 (internet only) | `timeout` |
+| fetch threw | `unreachable` |
+| anything else | `other` |
+
+`failText()` in `Viewer.tsx` turns each kind into a sentence.
+
+**Why.** The viewer gives the same message for a wrong code on the LAN and over the internet, and
+nobody has to translate errors between layers. The server can't invent host decisions: an `answer`
+with a status outside the allowed set is `bad_request` and the socket is closed.
+
+### 3.11 Message size is checked as serialized UTF-8
+
+**Decision.** Every data-channel message must fit in `MAX_MSG = 262144` bytes **after**
+`JSON.stringify` and UTF-8 encoding. The check is `fitsMsg()` in `api.ts`. The host advertises
+`a=max-message-size:262144`.
+
+**Why.** Chrome's `RTCDataChannel.send()` throws on messages over the negotiated maximum. JSON
+escaping can make text much bigger than its length:
+
+| Character | Serialized size |
+|---|---|
+| `"` | 2 bytes |
+| a control character | 6 bytes (`\u0001`) |
+| `é` | 2 UTF-8 bytes |
+
+A check on `text.length` would pass, and then `send()` would throw. `rtc.test.ts` pins the exact
+boundaries, for example 131 061 `é` fit and 131 062 don't.
+
+**Where it matters.**
+- **Clipboard.** Too-large text isn't sent, and the user gets a "Clipboard not synced" toast.
+- **Chat.** Chat has its own smaller limit, `MAX_CHAT = 4096` bytes, checked in `ChatPanel`.
+- **Files.** Files are sent as binary 16 KB chunks (`FILE_CHUNK`), so they never hit the limit.
+
+### 3.12 Resume tokens
+
+**Decision.** `hello.resume` gives the viewer a single-use 32-hex-character token. If the session
+drops, an automatic reconnect sends the token instead of the session code. The host accepts it
+without asking its user, while the session is live and for 60 s after it ends (PROTOCOL §1).
+
+**Why.** Without it, a Wi-Fi blip in an attended session means the host user has to click Accept
+again, and they may not be at the PC. With it, the reconnect is silent. The rules keep it safe:
+
+- **Single-use.** The token is consumed only when a session started with it actually connects. An
+  attempt whose ICE fails doesn't burn it, so a retry can still use it.
+- **Short-lived.** 60 s after the session ends.
+- **Revoked** when the host user clicks Disconnect, when a newer viewer replaces that session, and
+  when sharing stops.
+- **Locked out like any secret.** A wrong or expired token counts toward the lockout.
+
+**Viewer side** (`Viewer.tsx`):
+- `resume.current` holds the latest token from `hello`.
+- The auto-retry and "Reconnect now" use it: `setAttempt(a => ({ ..., resume: resume.current }))`.
+- If an attempt with a token fails with `auth` (expired or revoked), `onPhase` falls back to the
+  session code. That may ask the host user again.
+- The manual **Reconnect** button always uses the code (`reconnect()` sets `resume: null`).
+
+**Rejected.**
+- Reusing the session code silently: that would ask the host user again every time.
+- A long-lived "trusted viewer" credential: a much bigger thing to steal.
+
+**Host side** (`host/src/signal.rs`, `Resumes`; see §8):
+- A session's token is registered only once it connects (`add`).
+- A session that drops by itself starts the 60 s grace (`ended`, from `Guard::drop`).
+- A session that is kicked has its token revoked (`revoke`).
+- Disconnect clears every token (`clear`).
+- `consume` at connect time is what makes a token single-use even when two attempts race.
+
+### 3.13 The contract is written first and mirrored by hand
+
+**Decision.** `docs/PROTOCOL.md` is the source of truth. `apps/desktop/src/api.ts` mirrors its
+types and limits by hand:
+
+- `HostOptions`, `HostStatus`, `HostEvent`;
+- `MAX_MSG`, `MAX_CHAT`, `FILE_CHUNK`, `APPROVAL_S`, `DEFAULT_PORT`;
+- `QUALITIES`.
+
+The file says "host/ has the same numbers: change both together". The server's limits are in the
+constants at the top of `server/src/app.js`.
+
+**Why.** Three languages (Rust, TypeScript, JavaScript) share one small protocol. Code generation
+would add a build step for about 20 types.
+
+**Cost.** The numbers can drift. TESTING.md lists the checks that catch this.
+
+---
+
+## 4. How errors are handled
+
+The rules below apply to every component. The per-file sections show where each one is used.
+
+### 4.1 Fail closed at trust boundaries
+
+Anything that comes from the network is checked, and anything unexpected is refused, not guessed
+at.
+
+**Server, host socket.**
+- The first message must be a valid `register` within `REGISTER_TIMEOUT_MS` (10 s), or the socket
+  is terminated.
+- Malformed JSON, a non-string `t`, or a malformed `register` or `answer` gets
+  `{"t":"error","code":"bad_request"}` and a close.
+- An `answer` for a `sid` that wasn't sent to *this* socket is ignored:
+  `if (!ws.sids.has(sid)) return`. One host can never answer for another. The test "a host cannot
+  answer another host's offer" checks this.
+
+**Server, viewer side.**
+- The offer body must parse as `{"type":"offer","sdp":string}`.
+- `token` and `name` must be at most 256 characters (`MAX_PARAM`).
+- The body must be at most 64 KB (`MAX_BODY`). This is checked twice: against `Content-Length`, and
+  while streaming in `readBody()`.
+- A malformed URL is a 400, not a crash.
+
+**Server config.** The `.env.example` TURN secret is refused at start-up. `TRUST_PROXY` must be
+exactly `"1"`.
+
+**Host** (PROTOCOL §1). A secret that matches nothing counts toward the lockout. This includes an
+expired resume token. Only one approval request can be pending, and a second one gets 403. Input
+messages are ignored while `perms.control` is off. Files are refused while `perms.files` is off.
+
+**UI.**
+- **Host settings are validated by the engine before they are saved.** `updateSettings()` in
+  `App.tsx` awaits `updateHostOptions(...)` and calls `setSettings` only if it resolves. A setting
+  the engine would reject (a password shorter than 8 characters, a bad server URL) never reaches
+  localStorage, so the next "Start sharing" can't fail on it.
+- **Bad server data is treated as unreachable.** `rtc.ts` treats a `/ice` response whose
+  `iceServers` isn't an array the same as an unreachable server.
+
+**coturn.** It refuses to relay to private, loopback, link-local, CGNAT, multicast and IPv6-mapped
+ranges (`--denied-peer-ip`). This stops a TURN client from using the VPS to reach its own internal
+network.
+
+### 4.2 First failure wins (`rtc.ts`)
+
+One connection attempt can fail in several ways at nearly the same time. For example, the fetch
+aborts, ICE fails, and the data channel closes. `connect()` reports only the first:
+
+```ts
+const fail = (f: Failure) => {
+  if (signal.aborted || finished) return;
+  finished = true;
+  clearInterval(statsTimer); clearTimeout(dropTimer);
+  o.onState('failed', f);
+};
+```
+
+`state()` is guarded the same way, so a late `connected` event can't revive a session that was
+already reported as failed. `close()` aborts `signal`, so nothing at all is reported after the UI
+has let go of a session.
+
+**Why.** The Viewer acts on the failure kind: it may retry, or fall back from a resume token to the
+code. Two different failures for one attempt would schedule two retries, or show the wrong message.
+
+The async setup in `connect()` throws `Failure` objects (`throw { kind: 'auth' } satisfies
+Failure`), and one `catch` at the bottom routes them to `fail()`. Anything else (an exception from
+`setRemoteDescription`, invalid JSON) becomes `{ kind: 'other', detail }`.
+
+**ICE states.**
+- `disconnected` shows `interrupted` and starts a 5 s timer (`ICE_RECOVER_MS`), because ICE often
+  recovers by itself. Only if it doesn't recover is that a `network` failure.
+- `failed` is immediate.
+- If the data channel closes while ICE still says `connected`, the host closed the session. That is
+  reported as `ended`, which is never retried.
+
+### 4.3 Contain the blast radius
+
+**One bad message costs one connection, not the process.** The WebSocket `message` handler in
+`server/src/app.js` wraps `register` and `answer` in try/catch and terminates only that socket:
+
+```js
+// An exception here (e.g. SQLite busy/full/IO error) would otherwise crash the whole process
+// and drop every host; costing one connection is the right blast radius.
+```
+
+An uncaught exception in a `ws` event handler would kill Node and disconnect every host in the
+world. The test "a DB error costs one connection, not the process" holds a write lock longer than
+`busy_timeout`. It checks that the register fails, `/health` still answers, and registration works
+again afterwards.
+
+**Other examples:**
+- `ws.on('error', () => {})`: errors such as `maxPayload` exceeded are followed by `close`, which
+  does the cleanup. Without a listener, `ws` would throw.
+- **HTTP handler.** `HttpError` marks expected client errors (400, 413), which are answered and not
+  logged. Anything else is logged as `request failed:` and answered with a 500. Both set
+  `Connection: close`, so an oversized body doesn't have to be drained.
+- **React.** `main.tsx` wraps the app in an error boundary (`Boundary`). A render crash shows "Something
+  went wrong" with a Reload button instead of a blank window. A blank window would also hide the
+  "being controlled" banner. Hosting runs in Rust, so reloading the UI doesn't end a session.
+
+### 4.4 Idempotent cleanup
+
+Several events race to finish one pending offer: the host's answer, the 45 s timer, the viewer
+closing the request, and the host disconnecting.
+
+- `take(sid)` removes the entry, clears the timer and unlinks it from the host's `sids`. It returns
+  nothing if the entry is already gone.
+- `settle()` replies only if `take()` returned a response.
+- `reply()` does nothing if the response has already ended.
+
+So every path can call `settle()` freely, and exactly one reply goes out. A late answer after a 504
+is ignored and the host stays connected; there is a test for this.
+
+### 4.5 Errors are shown where they happen, in plain words
+
+**Kinds of UI error:**
+- **Form errors** appear under the field, for example `pwErr` and `serverErr` in `Settings.tsx`,
+  and `connect()` in `App.tsx` returning a string.
+- **Session failures** appear on the viewer cover with an action (`failText()`, Reconnect or Back).
+- **Background failures** become an error toast (`fail` in `App.tsx`).
+
+**Ignored on purpose:**
+- `clipboardWrite(...).catch(() => {})` in `onHostMsg`: the clipboard may be locked by another app,
+  and the next change will sync.
+- `catch { /* clipboard busy, or not running inside Tauri */ }` in the clipboard poll.
+- `un.catch(() => {})` for `onHostEvent` when the UI runs in a plain browser during development.
+
+### 4.6 Retry only what can succeed
+
+`Viewer.tsx` retries automatically only when all of these hold:
+
+- the session had been established (`since !== null`);
+- the failure is in `TRANSIENT` (`network`, `unreachable`, `other`, `offline`, `timeout`);
+- fewer than `MAX_RETRIES = 4` attempts have been made.
+
+The waits are 1, 2, 4 and 8 s.
+
+It never retries `auth`, `declined`, `locked` or `ended`. Retrying a wrong code just walks into the
+lockout, and retrying after the host user clicked Disconnect would undo their decision. `offline`
+and `timeout` are retried because a host whose internet blipped re-registers within seconds.
+
+Hosts reconnect to the server with backoff of 1 s doubling to 30 s with ±20 % jitter (PROTOCOL
+§5.1), so a server restart doesn't bring every host back in the same millisecond. They don't
+reconnect after `replaced`: another copy of this identity is online, and fighting over the ID would
+loop forever.
+
+---
+
+## 5. Connection server: `server/`
+
+### `server/src/app.js`
+
+**What.** The whole server: `configFromEnv()`, `openDb()`, `limiter()`, `iceServers()`, and
+`createServer(cfg)`, which returns `{ server, close }`.
+
+**Why one file, and why a factory.** `createServer` takes a config object and returns the server
+without listening. The tests start real servers on port 0 with an in-memory DB (`DB_PATH:
+':memory:'`) and short timeouts (`OFFER_TIMEOUT_MS`, `REGISTER_TIMEOUT_MS`), with no mocking. At
+about 340 lines, splitting it into modules would add navigation without adding clarity.
+
+**Why `ws` plus `node:http`, with no framework.** There are three HTTP routes and one WebSocket
+path. Express would add a dependency and middleware ordering for no benefit. The only npm dependency
+is `ws`.
+
+**How an offer flows:**
+
+1. **Rate limit.** `offer()` checks the per-IP rate limit first.
+2. **Validation.** It reads and validates the body.
+3. **Lookup.** It looks up the ID in `online`. If the ID is missing, the viewer gets `404 offline`.
+4. **Pending entry.** It creates a random 128-bit `sid` and stores `{res, timer, ws}` in `pending`.
+   It adds the `sid` to that host socket's `sids` set.
+5. **Forward.** It sends the offer to the host, with fresh ICE servers for the host to use.
+6. **Wait.** The HTTP response stays open until one of these settles it:
+   - `answer` from that host;
+   - the 45 s timer (504);
+   - the host's socket closing (404);
+   - the viewer giving up (`res.on('close')` → `take()`).
+
+**Timeouts.**
+- `requestTimeout: 15_000` and `headersTimeout: 10_000` stop slow-body clients from holding sockets
+  for Node's default 5 minutes.
+- `requestTimeout` covers receiving the request only. It does not cover the up-to-45 s wait for the
+  answer.
+
+**Heartbeat.**
+- One `setInterval` (`PING_MS`, 30 s) pings every socket, terminates those that missed the last
+  pong, and prunes the rate-limit maps.
+- The host side also has an idle timeout and reconnects if the server goes quiet. That is engine
+  internals; see §8.
+
+**CORS.** `Access-Control-Allow-Origin: *` on every response, including errors. The viewer runs in
+the app's webview, which is a different origin. The token is the access control, and the server
+uses no cookies or ambient credentials, so `*` exposes nothing.
+
+**Logs.**
+- `host <id> online from <ip>` and `host <id> offline`.
+- Unexpected errors.
+- Never keys or tokens.
+
+### `server/src/index.js`
+
+**What.**
+- Reads the env and listens.
+- Logs whether TURN is on.
+- On the first `SIGTERM` or `SIGINT`, it runs `close()` and exits. The `stopping` flag ignores a
+  second signal.
+
+**Why it is separate.** The tests import `app.js` without starting a listener or installing signal
+handlers.
+
+### `server/Dockerfile`
+
+`node:24-alpine`, production dependencies only, runs as the unprivileged `node` user. `/data` is
+created and given to `node`, so the named volume inherits that ownership and the DB is writable.
+`node:sqlite` needs Node 24 (`"engines": {"node": ">=24"}`).
+
+### `server/test/server.test.js`
+
+The tests are integration tests against a real server and real WebSocket clients. TESTING.md lists
+what each one covers.
+
+---
+
+## 6. Deployment: `deploy/`
+
+`deploy/docker-compose.yml` runs three containers. DEPLOY.md is the operator guide. This section
+explains the choices.
+
+### Caddy
+
+Caddy terminates TLS with an automatic Let's Encrypt certificate, using a one-line `caddy
+reverse-proxy` command. It proxies HTTP and WebSocket to `server:8090` and appends
+`X-Forwarded-For`.
+
+**Why Caddy.** Automatic certificates without certbot and cron. HTTPS also matters because:
+- the host's WebSocket carries viewers' tokens;
+- the viewer POSTs the session code in a query string.
+
+### `server` service
+
+The server has no published port, so only Caddy can reach it. That is why `TRUST_PROXY: "1"` is
+safe here, and only here.
+
+### coturn
+
+| Setting | Why |
+|---|---|
+| `network_mode: host` | Publishing 16 000 relay ports through Docker's proxy is slow. |
+| `user: "0:0"` | Root only to read Caddy's 0600 certificate. coturn drops to `nobody` after start-up (`--proc-user`). |
+| `--min-port=49152 --max-port=65535` | Every ICE agent allocates a relay per TURN URL while gathering, so a small range runs out fast. |
+| `--no-tcp-relay`, `--max-bps`, `--user-quota=12`, `--no-multicast-peers`, `--denied-peer-ip=...` | Anyone can get a credential from `/ice`, so each credential must be harmless (§3.5). |
+| TLS on 5349 with Caddy's certificate | Gets through networks that allow only TLS. coturn reads the certificate only at start-up, hence the weekly restart cron job in DEPLOY.md. |
+
+### Logging
+
+Docker's json-file log driver never rotates logs by default. The `x-logging` anchor caps every
+container at 3 × 10 MB.
+
+---
+
+## 7. React UI: `apps/desktop/src/`
+
+### Principles
+
+**Plain modules for non-React logic.** `rtc.ts` is framework-free, and pure helpers are exported
+from it. `rtc.test.ts` imports them and runs directly in Node with `--experimental-strip-types`.
+That is why `rtc.ts` and `app/lib.ts` import `./api.ts` *with* the `.ts` extension. A comment there
+says so.
+
+**Effects are rare, by design.** There are 23 `useEffect` calls in about 2 400 lines. Every one
+synchronizes with something outside React:
+
+- an `RTCPeerConnection`;
+- a timer;
+- a DOM or window listener;
+- a Tauri event subscription;
+- `localStorage`;
+- the native `<dialog>`.
+
+**Nothing else needs an effect:**
+- **Derived values are computed during render.** For example `live`, `controlling`, `clipReason`,
+  `filesReason` and `chatReason` in `Viewer.tsx`, and `next` in `useFiles`.
+- **User actions do their work in the event handler.** For example `connect()`, `updateSettings()`
+  and `toggleSharing()` in `App.tsx`, and `saveServer()` in `Settings.tsx`.
+
+**Why.** An effect that copies props into state, or reacts to state to do an action, renders twice,
+can loop, and hides cause and effect. `eslint-plugin-react-hooks` v7 with the React Compiler rules
+(`eslint.config.js`) flags most of these patterns, and `pnpm lint` runs it with `--max-warnings 0`.
+
+**`useEffectEvent` for callbacks from long-lived subscriptions.** The session effect in
+`Viewer.tsx` depends only on what defines a connection:
+
+```ts
+}, [address, byId, server, code, myName, attempt]);
+```
+
+But its callbacks need the *current* `quality`, `perms`, `hello`, `since`, `clipOn` and
+`attempt.resume`. If they were listed as dependencies, changing the quality would tear down the
+WebRTC session and reconnect. `onPhase`, `onHostMsg` and `onStats` are wrapped in `useEffectEvent`,
+so they always see the latest render's values and aren't dependencies. The same pattern appears in:
+
+- `onEvent` in `App.tsx`, which reads `chatOpen` without re-subscribing to `host-event`;
+- `firstRun` in `App.tsx`, which reads the settings once at mount;
+- `receive` in `viewer/Chat.tsx`, which reads `open`.
+
+**Rejected.** `useRef` mirrors of state, kept in sync by hand. It is the same idea, but easy to
+forget to update.
+
+### `api.ts`
+
+**What.** The typed mirror of PROTOCOL §4: the Tauri commands as one-line `invoke` wrappers, the
+`HostEvent` union, and the limits and presets from §1 and §3 (`MAX_MSG`, `MAX_CHAT`, `FILE_CHUNK`,
+`APPROVAL_S`, `DEFAULT_PORT`, `QUALITIES`). It also defines `utf8Len` and `fitsMsg` (§3.11).
+
+**Why here.** It is the one file where the UI meets the contract. If the Rust shell renames a field,
+`tsc` errors appear at every caller.
+
+**Errors.**
+- `invoke` promises reject with the engine's error string. `errText()` turns any rejection into a
+  display string.
+- `saveScreenshot` passes raw PNG bytes as the invoke body, so there is no base64 or JSON overhead.
+
+### `rtc.ts`
+
+**What.** The viewer:
+
+- `connect(opts)` returns a `Session` with `send`, `sendBinary`, `drain`, `onMessage`, `setInput`,
+  `keys` and `close`.
+- Pure helpers: `toNorm` and `fromNorm` (letterbox math), `linkQuality`, `adaptQuality`, `baseUrl`,
+  `classify` (device ID vs address), `fmtId`, `serverUrl`, `routeOf` and `parseLink`.
+
+**Why framework-free.** WebRTC objects and DOM listeners have their own lifetimes. Keeping them out
+of React means:
+
+- one `connect()` call owns one attempt;
+- one `close()` frees everything: an `AbortController` removes every listener (`{ signal }` on each
+  `addEventListener`), and `close()` also closes the peer connection and clears the timers.
+
+The Viewer holds a `Session` and nothing else.
+
+**Notable choices:**
+
+**Low latency.** `jitterBufferTarget = 0` on the video receiver.
+
+**Batched mouse moves.** Pointer moves are combined with `requestAnimationFrame`, so at most one
+`move` is sent per frame.
+
+**Clicks.**
+- `pointerdown` sends a `move` before the `btn` so the click lands exactly where it was made.
+- Moves over the black letterbox bars are ignored, except during a drag (then they are clamped).
+
+**Wheel.** Deltas are added up and sent in whole notches of 100 px. `deltaMode` lines and pages are
+converted to pixels first.
+
+**Keyboard.** Keys go to the host only when the stage has focus, or in fullscreen, unless the key is
+aimed at our own UI (`isLocal()`: inputs, buttons, `.rv-local`). Text typed into the chat box never
+reaches the remote PC.
+
+**Releasing held keys.** `release_all` is sent on window blur, stage blur, a hidden tab, `pagehide`
+and `beforeunload`. Otherwise a key held down while focus left would stay down on the host.
+
+**Phases and timers.**
+- `waiting` is shown if the answer takes longer than 800 ms (`WAITING_AFTER_MS`), because that
+  means the host user is being asked.
+- The answer timeout is 45 s on the LAN and 50 s by ID. Both are above the host's 30 s approval
+  window, and 50 s is also above the server's 45 s, so the viewer sees the server's `504`, not its
+  own abort.
+- `/ice` has its own 10 s timeout (`ICE_FETCH_TIMEOUT_MS`), so a hung server can't hang
+  "Connecting…" forever.
+
+**Stats.**
+- `updateStats()` runs every second. It computes bitrate and loss over that interval.
+- The route (direct or relayed) comes from the selected candidate pair's local and remote candidate
+  types (`routeOf`): `relay` on either side means relayed.
+
+**Error handling.** See §4.2.
+
+**`send()` returns false instead of throwing** when the channel isn't open. Callers decide: chat
+keeps the draft, files fail with "Connection lost".
+
+### `Viewer.tsx`
+
+**What.** The session screen:
+
+- the toolbar (Display, Quality, Input, Keys, Clipboard, Chat, Files, Screenshot, Stats,
+  fullscreen, Reconnect, Disconnect);
+- the cover cards for connecting, waiting and failed;
+- the remote-cursor overlay;
+- drag-and-drop;
+- the auto-reconnect.
+
+**Effects, each for one external system:**
+
+| Effect | Syncs with |
+|---|---|
+| Session | `connect()` and `close()`, keyed on `attempt` |
+| Auto-reconnect timer | `setTimeout` |
+| Input mode | `session.setInput(controlling)` |
+| Clipboard poll | `clipboard_read` every second |
+| Video geometry | the video `resize` event and a `ResizeObserver` |
+| Fullscreen and keyboard lock | `fullscreenchange` |
+| Menus | outside click and Escape |
+
+**Clipboard sync without echo.**
+- The first read after connecting is a baseline and is never pushed. Connecting must not send
+  whatever was already on your clipboard.
+- Host text written locally is remembered in `lastClip`, so the next poll doesn't send it back.
+- `clipGen` detects a host write that raced with a read in flight. That read is discarded and
+  re-done from the old sequence number.
+- `same()` ignores CRLF vs LF differences.
+
+**Remote cursor.**
+- The host sends `cursor` messages.
+- `placeCursor()` maps them back with `fromNorm()` onto the same box the video fills, and moves an
+  SVG with `transform`. It does this outside React state, so a 30 Hz cursor doesn't re-render the
+  toolbar.
+- `v:false`, meaning the pointer is on another monitor, hides the SVG.
+
+**Automatic quality.**
+- `onStats` feeds `adaptQuality()`.
+- After 3 one-second ticks in a row with more than 5 % loss, the viewer steps down one preset, sends
+  `quality`, and shows a toast. It never steps below Fastest.
+- The `'auto'` default starts at Balanced on the LAN and Fastest by ID.
+
+**Older hosts.** A v1 host sends no `hello`. Control is allowed (`perms?.control ?? true`), and
+every v2 feature is disabled with the reason "runs an older RemoteDesk that doesn't support this".
+
+**Screenshots.** The current frame is drawn to a canvas at native resolution. `toBlob` encodes it
+off the main thread, and the bytes go to `save_screenshot`.
+
+### `viewer/Chat.tsx`, `viewer/Files.tsx`, `viewer/ui.tsx`
+
+**`useChat`.**
+- Lives in the Viewer, not per session, so chat history survives a reconnect.
+- Subscribes with `session.onMessage`.
+- Adds a sent message to the history only if `send()` returned true.
+
+**`useFiles`.** Sends one file at a time:
+
+1. `file_start`.
+2. 1 MB disk reads, sent as `FILE_CHUNK` (16 KB) binary slices.
+3. `file_end`.
+4. Wait for `file_done`.
+
+Details:
+
+- **Backpressure.** Before each chunk, `await s.drain(HIGH_WATER)` waits until the channel's send
+  buffer is at most 1 MB. Without that, a fast disk would grow `bufferedAmount` without bound.
+- **Listens from the start.** It listens for `file_done` before sending anything, because the host
+  can refuse early (transfers off, too big). Then it stops sending.
+- **Cancel.** Cancel aborts with the reason `CANCEL` and sends `file_cancel`, so the host deletes
+  the partial file. Cancel isn't offered while "Saving on the other PC": the host already has the
+  whole file and ignores `file_cancel` then.
+- **Session loss.** Losing the session aborts with "Connection lost" and marks the item `failed`.
+  **Retry** re-queues the file under a new id, because the host has discarded the old one.
+
+**`viewer/ui.tsx`.** `Menu` (toolbar popover) and `Option`. The open-menu id lives in the Viewer, so
+only one menu is open at a time.
+
+### `App.tsx`
+
+**What.**
+- Top-level state: settings, recent connections, address book and history, all through `useStored`.
+- The host status, with event subscription and the safety poll.
+- Navigation and toasts.
+- The host-side red banner and chat.
+- The approval modal.
+
+**Why the banner and modal are here.** They are outside the page switch and outside the Viewer, so
+they show on every screen. The Viewer can't hide the "being controlled" banner or the approval
+dialog.
+
+**Settings flow** (§4.1): `updateSettings()` asks the engine first and saves only accepted values.
+The host keys are listed in `HOST_KEYS`.
+
+**`connect()`.**
+- Validates before anything is recorded: by ID needs a server; an address must parse with
+  `baseUrl()`; the code can't be empty.
+- Returns an error string for the form, or null.
+- **Recent entries never store the code.** `scrubRecent` also removes codes saved by older versions.
+  A stale code replayed from Recent would only count toward the host's lockout.
+
+**`RequestModal` key.** The modal is keyed by `name|ip|expires_ms`, so a new request remounts it and
+restarts its state.
+
+### `app/*`
+
+| File | What | Notes |
+|---|---|---|
+| `lib.ts` | Shared types, `useStored` (localStorage-backed state), `useNow`, `hostOpts`, formatters, `secondsLeft` | `useStored` survives corrupt JSON by falling back to the default. The `ponytail:` note: passwords are stored in plain text in localStorage. |
+| `Host.tsx` | `ControlBanner` (live permission toggles, chat, Disconnect) and `RequestModal` | Decline has focus by default, so Enter or Space can't accept by accident. Escape (`onCancel`) declines. Accept is disabled once the countdown reaches 0. "On your network" vs "Over the internet" comes from `via`. |
+| `Home.tsx` | Sharing switch, Your ID (online state), session code, addresses with copy-link | The online chip mirrors `HostStatus.online`. |
+| `Connect.tsx` | `ConnectForm` (pasting a share link fills both fields), LAN discovery list, recents | Discovery results from a page you already left are dropped (`stale` flag). |
+| `Book.tsx`, `History.tsx` | Address book (optional saved secret for one-click connect) and session history | History is capped at 200 entries, recents at 8. |
+| `Settings.tsx` | Device, security, internet server, viewing, folders | `serverUrl()` normalizes the URL before it is sent to the engine. Errors show under the field. |
+| `ui.tsx` | Icons, `Copy`, `Switch`, `SecretInput`, `ConfirmButton`, `Toasts`, `ChatPanel` | `ChatPanel` enforces `MAX_CHAT` in UTF-8 bytes. Error toasts and toasts with a button stay 10 s, others 6 s. At most 4 toasts are shown. |
+
+### `main.tsx` and `eslint.config.js`
+
+- `main.tsx` mounts the app in `StrictMode` inside the error `Boundary` (§4.3).
+- `eslint.config.js` uses `typescript-eslint` recommended plus `reactHooks.configs.flat.recommended`,
+  and ignores `src-tauri`.
+
+---
+
+## 8. Host engine: `host/`
+
+The engine is a Rust library (`host/src/lib.rs` and its modules) plus a small CLI (`main.rs`). The
+Tauri shell and the CLI both drive it through one type, `Host`.
+
+### Threads and the runtime, and why both
+
+The engine mixes plain threads with a tokio runtime on purpose:
+
+- **Blocking libraries.** `tiny_http`, `enigo`, `arboard`, `xcap` and OpenH264 are blocking APIs.
+  They run on plain threads.
+- **Async library.** webrtc-rs is async, so it runs on the runtime.
+- **The approval wait.** It blocks for up to 30 s, so `handle_offer` must never run on an async
+  worker. The HTTP path gives each request its own thread, and the relay path uses
+  `spawn_blocking`. Both call `rt.block_on(answer(...))`.
+
+`Host::start` creates these threads and tasks:
+
+| What | Started by | Notes |
+|---|---|---|
+| HTTP server thread | `signal::serve` | One extra thread per request. |
+| Discovery responder | UDP 8081 | If the port is taken, it logs `LAN discovery off` and sharing continues without discovery. |
+| Input thread | | Owns the `input::Injector` and receives `(Msg, Rect)` over a channel. All injection is serialized on one thread. |
+| tokio runtime | | Runs sessions and the relay. |
+| Relay task | `restart_relay` | Only when `server` is set. |
+
+Each connected session adds:
+
+| What | Kind | Does |
+|---|---|---|
+| `capture::stream` | Thread | Captures and encodes the screen. |
+| `poll_host` | Thread | Watches the host's cursor and clipboard. |
+| Keyframe-request task | Task | Turns viewer keyframe requests into `want_idr`. |
+| Data-channel task and its sender task | Tasks | Read the viewer's messages; send the host's. |
+
+### `lib.rs`
+
+**Public types.** `HostOptions`, `Perms`, `Via`, `Online`, `ApprovalRequest`, `SessionInfo`, `Peer`
+and `HostEvent` are the PROTOCOL §4 serde shapes. The shell serializes them as they are, so the
+field names are the contract.
+
+**`Shared`.** The state every thread sees. Each field has its own `Mutex`:
+
+- options;
+- permissions;
+- the pending approval;
+- the live session;
+- the lockout `Limiter`;
+- the resume-token store `Resumes`;
+- the online state.
+
+It also holds a `kick: Notify` and the `on_event` callback. **`Live`** holds one viewer's session:
+its outgoing queue, monitor, quality, monitor rect, `stop` flag, `want_idr`, clipboard echo guard,
+its own resume token, and the token it was accepted with.
+
+**`validate_options()`.** The single validator. It is used by `Host::start`,
+`Host::update_options`, and the shell's `update_host_options` when not sharing. It does three
+things:
+
+- **Normalizes:** an empty password or server becomes none, the trailing `/` is stripped, and a
+  blank name becomes the PC's name.
+- **Rejects:** passwords under 8 characters, and servers that aren't `http(s)://` or that contain
+  whitespace, `?` or `#`. A query or fragment would end up inside the derived `/host` WebSocket URL.
+- **Cleans the device name** with `clean()`.
+
+**`clean()`.** Strips control characters and invisible bidi/format characters from any name shown
+to a person: the device name, the viewer name, discovered names and file names. Without it, a
+viewer named `invoice\u{202E}fdp.exe` would display as `invoiceexe.pdf`.
+
+**`ice_servers()`.** Converts the browser-style `RTCIceServer[]` JSON from the server into
+webrtc-rs servers. It drops entries webrtc-rs would reject, such as a bad URL or TURN without
+credentials. One bad entry would otherwise fail the whole peer connection. The rule is: degrade to
+fewer ICE servers rather than fail the session.
+
+**`answer()`.** Builds one peer connection per offer:
+
+- **Codec.** H.264 constrained baseline, `profile-level-id=42e01f`, `packetization-mode=1`, payload
+  type 102. The code comment calls it "browser-decodable"; constrained baseline is the profile
+  every WebRTC browser must support.
+- **Interceptors.** The default ones (NACK, and RTCP feedback so the viewer sends PLIs), plus
+  `KeyframeRequests` at `KEYFRAME_SLOT`.
+- **Data channel limit.** `SctpMaxMessageSize::Unbounded`, which is 256 KB in webrtc-rs and matches
+  `MAX_MSG`.
+- **ICE servers.** Those from the relay, or none on the LAN.
+
+It then sets the remote description, creates the answer, and waits up to `GATHER_TIMEOUT` (5 s) for
+gathering. It spawns `stream_session` and returns the local description as JSON. Any error becomes
+a 500 with the error text, logged as `offer failed`.
+
+**`KeyframeRequests`** is an RTCP interceptor. webrtc-rs swallows inbound RTCP at the end of the
+interceptor chain unless one marks it `DeliverToApplication`. This interceptor sits last and marks
+only PLI and FIR packets, so the session hears "send a keyframe" and nothing else. It is needed
+because without it the viewer's keyframe requests never reach the encoder, and after packet loss
+the picture would stay broken until the next timed keyframe.
+
+**`stream_session()`.** The life of one session:
+
+1. **Wait for connection.** It waits until ICE reports `Connected`, or until a kick. If it gets
+   `Failed`, `Closed` or a kick first, it closes and returns. The current viewer is untouched:
+   "a newcomer whose ICE fails leaves the current session alone".
+2. **Use up the resume token** it was accepted with, if any (`Resumes::consume`). If the token is
+   already gone (another session used it first, or the host user revoked it), it closes.
+3. **Take over.** `kick.notify_waiters()` replaces the current session. Then it arms its own
+   `kicked` future *before any `.await`*, sets itself as `Shared::session`, registers its new resume
+   token, creates the `Guard`, and emits `Connected`. The order matters: a Disconnect click must
+   reach either the old session or this one, never land in between.
+4. **Stream.** It spawns the capture thread, `poll_host` and the keyframe-request task, then loops.
+   Each encoded frame is written as an RTP sample. The loop ends when:
+   - the capture thread ends;
+   - ICE fails or closes, or the data channel closes;
+   - the session is kicked.
+5. **End.** If kicked (replaced, or Disconnect clicked), its resume token is revoked: "this viewer
+   must not come back on its own". The peer connection is closed and the `Guard` is dropped.
+
+`Disconnected` is deliberately ignored in `on_connection_state_change`. It is often a short blip,
+and webrtc-rs moves on to `Failed` by itself if it doesn't recover.
+
+**`Guard`.** Its `Drop` does the cleanup on every exit path:
+
+- sets `stop`, which ends capture and `poll_host`;
+- calls `release_all()` so no key or button stays held;
+- starts the resume token's 60 s grace (`Resumes::ended`);
+- clears `Shared::session` *only if it is still this session*;
+- emits `Disconnected`.
+
+Doing this in `Drop` means an early `return`, or a panic, can't skip it.
+
+**`channel_task()`.** Owns the data channel:
+
+- Its sender drains the outgoing queue in a separate task, so no send is ever cancelled half-way.
+- It sends `hello` when the channel opens.
+- It passes each message to `route()`.
+- When the channel closes, it releases held input and tells the session to end now instead of
+  waiting for ICE to time out.
+
+**`route()`.** The trust boundary for everything the viewer sends. Anything that doesn't parse,
+has the wrong type, or has an unknown `t` returns `None` and is ignored. It never panics or closes
+the channel; the test `routing_survives_bad_input` feeds it 14 kinds of junk. It gates on
+permissions:
+
+- **Input** (`move`, `btn`, `wheel`, `key`) only while `perms.control` is on. `release_all` is
+  always allowed. A `move` is ignored until capture has published the monitor rect, so it can't
+  land at (0,0).
+- **`clip`** only while `perms.clipboard` is on, and at most `MAX_MSG`.
+- **`chat`** at most 4096 bytes, otherwise dropped.
+- **`monitor`** only for an index that exists. **`quality`** only for a known preset name.
+- **Files:**
+  - `file_start` is refused when transfers are off or the size is over `MAX_FILE` (4 GB). It also
+    abandons a previous unfinished file.
+  - A chunk that would go past the declared size aborts the file.
+  - `file_end` is checked against the byte count, and the file is flushed before it is reported
+    done.
+  - `file_cancel` drops the file, which deletes it.
+
+**`poll_host()`.** One thread per session:
+
+- **Cursor.** Every 33 ms it reads the host pointer. It sends `cursor` only when the
+  `(position-on-streamed-monitor, monitor rect)` key changes, so switching monitors sends an update
+  even if the pointer stands still. When the pointer is off the streamed monitor, it sends `v:false`.
+- **Clipboard.** Every 15 ticks (about 500 ms), and only while clipboard sync is allowed, it checks
+  `clipboard_seq()` (Windows `GetClipboardSequenceNumber`) and reads the text only if that changed.
+  Text equal to `last_clip` (what the viewer last set) isn't echoed back. Text over `MAX_MSG` once
+  serialized (`clip_msg()`) is logged and skipped.
+
+**`Host`** (the public API):
+
+- `update_options` restarts the relay only when `server` changed.
+- `set_permissions` releases held input when control is turned off, and tells the viewer.
+- `respond` answers the pending request.
+- `disconnect_viewer` clears **all** resume tokens and kicks the live session and any session still
+  connecting.
+
+**`Drop for Host`** shuts everything down in order:
+
+1. Declines the pending request.
+2. Stops discovery, kicks sessions, unblocks and joins the HTTP thread.
+3. **Frees the port.** It pokes the port over loopback until it is free. tiny_http on Windows can't
+   wake its accept thread by connecting to `0.0.0.0`, so without this the port stays bound and
+   "Stop sharing" → "Start sharing" would fail. The test `stop_frees_the_port` covers this.
+4. Aborts the relay.
+5. Shuts the runtime down on a plain thread, because tokio panics if a runtime is dropped inside
+   async code.
+
+### `signal.rs`
+
+**What.** HTTP signaling and all offer authentication.
+
+**`bind_http()`** tries ports 8080–8089 and reports which one it got. **`serve()`** handles each
+request on its own thread, because an offer can wait 30 s for approval. This is marked `ponytail:`:
+fine on a LAN, but a pool would be needed if this were exposed more widely.
+
+**`respond_http()`** has these routes:
+
+| Route | Response |
+|---|---|
+| `GET /` | `static/index.html`, embedded at compile time with `include_str!` |
+| `OPTIONS /offer` | 204 |
+| `POST /offer` | The offer result |
+| Anything else | 404 |
+
+Every response gets the CORS headers plus `Access-Control-Allow-Private-Network: true`. The body is
+read capped at `MAX_BODY + 1` (64 KB + 1), so an oversized body is detected without reading all of
+it.
+
+**`handle_offer()`** is the one offer path for both transports. The order is deliberate:
+
+1. **Clean the viewer's name.** An empty name becomes "Unknown device".
+2. **Check the lockout.** A locked-out IP gets 429 *before* its secret is looked at, so the right
+   secret doesn't help while locked out.
+3. **Check the secret** in constant time (`ct_eq`): the password first, then the session code, then
+   a resume token (`Resumes::valid`). No match → the failure is counted and the viewer gets 401.
+4. **Check the SDP size.** Over 64 KB → 413. This comes after authentication, so an
+   unauthenticated caller learns nothing beyond 401.
+5. **Ask for approval** when the secret was the session code and `require_approval` is on. Declined
+   or timed out → 403.
+6. **Answer.** `answer()` builds the reply. An error there → 500.
+
+**`approve()`.**
+- Allows one pending request at a time. A second one gets `false` immediately, which the caller
+  turns into 403.
+- Emits `Request`, waits up to 30 s, clears only *its own* pending entry, and emits `RequestClosed`.
+- It can't tell that a viewer has given up: tiny_http and the relay give no signal for that.
+  PROTOCOL §1 states this.
+
+**`Limiter`.** Per-IP `(count, window start)`. The 5th failure restarts the clock as a 60 s
+lockout. Entries older than 60 s are pruned on each new failure, so the map can't grow without
+bound.
+
+**`Resumes`.** A list of `(token, when its session ended)`:
+
+| Method | When | Effect |
+|---|---|---|
+| `add` | A session connects | The token is live. |
+| `ended` | A session drops by itself | Starts the token's 60 s grace. |
+| `revoke` | A session is kicked | Removes the token. |
+| `clear` | Disconnect clicked | Removes all tokens. |
+| `valid` | Checking an offer | Prunes expired tokens, then checks. |
+| `consume` | A session started with the token connects | Removes it. Returns false if it was already gone, which makes the token single-use even when two attempts race. |
+
+The test `resume_tokens` walks through every rule.
+
+### `relay.rs`
+
+**What.** The host's side of PROTOCOL §5.1: a WebSocket to the connection server.
+
+**`run()`.** The reconnect loop:
+
+- It reports `connecting`, with the ID saved for this server, and runs one `session()`.
+- `Ok(())` means `replaced`. It reports `error` ("this ID was registered from another connection")
+  and **stops**.
+- `Err` means any other disconnect. It waits with backoff (1 s doubling to 30 s, ±20 % jitter) and
+  tries again. A successful `registered` resets the backoff to 1 s.
+
+**`set()`** reports state only if this relay's server is still the configured one. Without that, a
+relay aborted by a server change could overwrite its successor's status.
+
+**`session()`**:
+
+1. **Connect.** 10 s connect timeout, and a 128 KB message and frame limit.
+2. **Register** with the saved `{id, key}`, or `null`/`null` if there is none.
+3. **Loop.** Serve answers from offer handlers and incoming messages. 75 s of silence (`IDLE`) means
+   the link is dead without a FIN, because the server pings every 30 s.
+4. **Handle messages:**
+   - `registered` → save the identity.
+   - `error` → `replaced` ends the relay; `bad_key` forgets the saved identity so the next attempt
+     gets a fresh ID.
+   - `offer` → runs `relayed_offer` on a blocking thread, then sends `answer` with the same `sid`
+     and the exact status and body.
+   - Unparseable or unknown messages are ignored.
+
+**`relayed_offer()`** refuses an offer whose `ip` doesn't parse, or whose `sdp` isn't an object,
+with 400. An offer it can't place must not share a lockout bucket with other viewers. Then it calls
+`handle_offer` with `Via::Internet` and the offer's ICE servers.
+
+**Identity file.** `{id, key}` per server URL in `<config dir>/RemoteDesk/identity.json`. Other
+servers' entries are kept. The file is written to a `.tmp` file and then renamed, so a crash
+mid-write can't lose the ID people use to reach this PC. If saving fails, the host stays online and
+only gets a new ID next time.
+
+### `discovery.rs`
+
+- **`discovery_responder()`** answers `REMOTEDESK?` with `{"name","port","v":2}` (the real bound
+  port). It wakes every 200 ms to check whether the host stopped.
+- **`discover()`** sends the probe to `255.255.255.255` and to each local `/24` broadcast address,
+  then collects replies until the deadline:
+  - Replies are de-duplicated by address.
+  - `parse_reply` cleans names and rejects malformed JSON or bad ports.
+  - The `/24` assumption is marked `ponytail:`.
+- **`local_ipv4()`** lists this PC's IPv4 addresses by resolving its own hostname, without a crate.
+  These are also the addresses shown on the Home screen.
+
+### `files.rs`
+
+- **`received_dir()`**: `Downloads\RemoteDesk`.
+- **`Incoming`**: a file being received, with a 1 MB `BufWriter` so 16 KB chunks don't each hit the
+  disk. Its `Drop` deletes the partial file unless `done` is set. It closes the handle first, which
+  Windows requires. Every abort path (cancel, overrun, transfers turned off, a new `file_start`, the
+  session ending) cleans up just by dropping it.
+- **`sanitize()`**:
+  - keeps the last path component only;
+  - removes characters Windows rejects, plus control and bidi characters;
+  - trims trailing dots and spaces;
+  - prefixes reserved device names (`CON`, `LPT1`, …) with `_`;
+  - caps the length at 200;
+  - falls back to `file`.
+- **`create_unique()`** opens with `create_new`, so finding a free name (`a (1).txt`) is race-free.
+  It tries up to 1000 names.
+
+### `capture.rs`
+
+**`monitors()`, `primary_index()`.** The monitor list as `xcap` enumerates it. The index is what the
+viewer sends; a hot-plug that reorders monitors is marked `ponytail:`.
+
+**`stream()`** has two loops:
+
+**Outer loop:** once for each (monitor, quality) pair. Changing either restarts capture and the
+encoder, which produces a new keyframe. On each pass it:
+
+- publishes the monitor's rect for input mapping;
+- starts an xcap DXGI recorder at the preset's fps with a `FrameBufferPool` of 3 reused frame
+  buffers (8 MB at 1080p, 33 MB at 4K);
+- seeds with one screenshot, because DXGI delivers nothing while the screen is static.
+
+**Inner loop:**
+- Waits up to 100 ms (`FRAME_WAIT`) for a frame, so it can still notice `stop` and switches.
+- Encodes when there is a new frame, or a keyframe is due: the viewer asked (`want_idr`), or
+  `KEYFRAME_EVERY` (2 s) passed. Otherwise it sends nothing. **A static screen costs almost
+  nothing.**
+- Crops odd sizes to even dimensions.
+- Makes a new encoder when the dimensions change, because OpenH264's reinit can't grow. The
+  `YUVBuffer` is reused.
+
+**`new_encoder()`:**
+- Bitrate rate control.
+- **Camera usage type, not screen content.** Measured: 25 ms vs 63 ms per moving 1080p frame with
+  NASM. Screen mode only wins on static frames, which DXGI never sends.
+- Constrained baseline, low complexity.
+- `skip_frames(false)`: latency is preferred over exact bitrate.
+
+**Errors.**
+- Any capture or encode error returns `Err`, which is logged as `capture stopped`.
+- The frame channel then closes and `stream_session` ends the session. The viewer sees the channel
+  close.
+- `FRAME_QUEUE` (8) bounds the encoded frames waiting for the network. When it is full,
+  `blocking_send` blocks capture, so a slow network drops frames at the source instead of building
+  latency.
+
+### `input.rs`
+
+- **`Msg`** is the serde-tagged input message, parsed once in `route()`.
+- **Keys.** `phys_key()` maps `KeyboardEvent.code` to a Windows key:
+  - Most keys use set-1 **scan codes**, which are layout-independent, so the host's keyboard layout
+    decides the character, as with a physical keyboard.
+  - E0-extended keys (arrows, Insert, Delete, right Ctrl/Alt, Win) and the numpad use **virtual
+    keys**. enigo 0.6's `raw()` gets the extended flag wrong for exactly those keys.
+  - Unmapped codes are logged and ignored.
+- **`to_px()`** clamps normalized coordinates to `[0, size-1]`. NaN becomes 0.
+- **`Injector`** remembers every key and button it pressed. `release_all()` releases them; it runs
+  on `release_all`, on channel close, on session end and in `Drop`. Injection failures are logged,
+  never fatal.
+- **DPI awareness.** `Host::start` makes the process DPI-aware, so capture rects, the cursor position
+  and `SendInput` agree at 125 % or 150 % scaling.
+- **Multi-monitor moves.** These rely on enigo's absolute move. This is marked `ponytail:` (could be
+  a pixel off on some layouts).
+- **Windows only.** Keyboard injection only works on Windows.
+
+### `main.rs` (CLI)
+
+- **`host [--server <url>]`.** It starts a host with `require_approval: false`: anyone with the
+  printed link controls the PC.
+- **Output.** It prints a link for each address and the session code, then logs events.
+- **Logging.** The logger writes to stderr: this crate's logs from Info, libraries' from Warn
+  (webrtc-rs is chatty).
+
+### `static/index.html`
+
+The browser viewer served at `GET /`. It speaks the v1 subset (video, mouse, keyboard,
+`release_all`) and must keep working (PROTOCOL header).
+
+---
+
+## 9. Tauri shell: `apps/desktop/src-tauri/`
+
+**What.** `src/lib.rs` is about 320 lines. It holds the commands from PROTOCOL §4, the tray, window
+behavior and logging. `main.rs` only calls `desktop_lib::run()`.
+
+**`AppState`.** `host: Mutex<Option<Host>>` plus `perms: Mutex<Perms>`. Permissions live here, not
+in the `Host`, so they survive stop and start ("applies to the current and later sessions").
+
+**Off the UI thread.** Tauri runs sync commands on the UI thread. Anything that binds sockets, joins
+threads, or touches the disk or clipboard goes through `blocking()` (`spawn_blocking`) so the
+window doesn't freeze. That covers `start_hosting`, `stop_hosting`, `clipboard_read`,
+`save_screenshot` and `discover`. The tray's Stop and Quit also run on a blocking thread.
+
+**`start_hosting`.**
+- Idempotent: if already hosting, it applies the options and returns the status.
+- Otherwise it starts the `Host` *without* holding the state lock (binding ports takes a while), so
+  status polls and the close button never wait.
+- If a concurrent start won, the loser is dropped outside the lock.
+- It applies the latest permissions, because changes made while it was starting reached nobody.
+- The event callback shows and focuses the window on `Request`, and emits every event as
+  `host-event`.
+
+**`update_host_options`** validates with `host::validate_options` when not sharing. This is what lets
+the UI save only settings the engine accepts.
+
+**`stop()`** takes the `Host` out of the lock and drops it outside, because dropping joins threads.
+
+**Other commands.**
+
+| Command | Notes |
+|---|---|
+| `clipboard_read(since)` | Reads the text only if the sequence number changed. |
+| `save_screenshot` | Takes the raw invoke body, rejects anything not starting with the PNG signature, writes `Pictures\RemoteDesk\screenshot-<unix ms>.png` and returns the path. |
+| `open_folder` | Accepts only `"received"` or `"screenshots"`, never a path from the UI, and opens it in Explorer. |
+
+**Tray and window.**
+- Tray menu: Show RemoteDesk, Stop sharing (emits `Stopped` if sharing was on), and Quit. Quit
+  stops sharing first, so held keys are released and capture ends before exit.
+- A left click on the tray icon shows the window.
+- Closing the window while sharing hides it instead (`prevent_close`).
+
+**Logging.** `tauri-plugin-log`. The level is Warn globally and Info for the `host` crate. Files
+rotate at 1 MB and 3 are kept. They are in the app's log directory, which the code comment gives as
+`%LOCALAPPDATA%\com.remotedesktop.app\logs`. The release build has no console, so this file is
+where engine errors go.
+
+**Errors.** Every fallible command returns `Result<_, String>`. The string is the engine's message
+(for example "password must be at least 8 characters"). It reaches the UI as the rejection of the
+`invoke` promise and is shown by `errText()`.
+
+**`tauri.conf.json`.**
+- **CSP.** `default-src 'self'`. `connect-src` allows `http: https: ws: wss:`, because the viewer
+  POSTs to any LAN host or connection server. `media-src` allows `blob:` and `mediastream:`. No
+  remote scripts.
+- **Drag and drop.** `dragDropEnabled: false`, so HTML5 drag-and-drop of files onto the video
+  reaches the page.
+- **Capabilities.** `capabilities/default.json` grants only `core:default`.
+
+---
+
+## 10. Security model
+
+### What is trusted
+
+| Party | Trusted for | Not trusted for |
+|---|---|---|
+| Host PC and its user | Everything on that PC | |
+| Viewer PC | Nothing until it presents a valid secret. After that, only what `perms` allows. | Message contents: sizes are checked, file names sanitized, unknown `t` values ignored. |
+| Connection server | Routing offers to the right ID. Passing the viewer's IP for the lockout. Not tampering with SDP. Not logging tokens. | Media: it never has it. Deciding who may connect: the host does that. |
+| coturn | Forwarding encrypted packets | Content: DTLS-SRTP is end to end. |
+| The network (LAN or internet) | Nothing for media. | See the plain-HTTP limit below. |
+
+### What protects a host
+
+**Who can connect.**
+- A secret is required: a session code (new on every start), a password (8+ characters), or a
+  single-use resume token.
+- By default a person must click Accept, and Decline is the default button.
+- A lockout of 5 wrong secrets per IP per 60 s, plus the server's 20 offers/min per IP for the
+  internet path.
+
+**What the viewer can do.**
+- One viewer at a time.
+- Permission toggles (control, clipboard, files) that apply immediately.
+- Disconnect, which revokes resume tokens.
+
+**Visibility.** A red banner while controlled, which is shown on every screen and kept visible after
+a UI crash.
+
+**Identity on the server.**
+- Device IDs are proven by a 256-bit key that is stored only hashed on the server.
+- A stolen ID without the key gets `bad_key`.
+- A second registration with the key replaces the first (`replaced`), and the replaced host stops
+  instead of fighting over the ID.
+
+### Known limits
+
+**The LAN path is plain HTTP.**
+- `POST http://<host>:8080/offer?token=...` sends the session code or password unencrypted across
+  the LAN. Anyone who can sniff the LAN (shared Wi-Fi, a compromised router) can read it, and can
+  read the SDP answer.
+- The media is still DTLS-encrypted.
+- A local attacker who can also modify traffic could swap the SDP and sit in the middle.
+- Use a password only on networks you trust. Prefer the session code with approval on.
+
+**The connection server sees secrets and SDP.**
+- Over HTTPS the token is protected in transit, but the server itself receives the token and the
+  SDP and forwards them.
+- A malicious or compromised server could:
+  - read session codes and passwords;
+  - spoof the viewer IP it reports to the host, which defeats the host's per-IP lockout for internet
+    offers;
+  - rewrite DTLS fingerprints to sit in the middle of the media.
+- Run your own server (DEPLOY.md). The app never uses a default server: `server` is empty until you
+  set it.
+
+**Lockout is per IP.** Many viewers behind one NAT share a lockout, and an attacker with many IPs
+gets 5 tries per IP per minute. The session code is 16 hex characters (64 random bits) and changes on
+every start, so this is acceptable for codes. Passwords are only as strong as the user makes them.
+
+**Passwords are stored in plain text.** The unattended password and address-book secrets are kept
+in the webview's localStorage (`ponytail:` note in `app/lib.ts`). This is fine on a single-user PC.
+Move them to the OS keychain before using this anywhere else.
+
+**`identity.json` holds the device key in plain text** in the user's config directory. Anyone who
+can read it can register as that ID.
+
+**CORS is `*`** on the host and the server. This is deliberate: the token is the only access
+control, and neither uses cookies.
+
+**No elevation.** The host runs as the logged-in user, so UAC prompts and the secure desktop
+(Ctrl+Alt+Del) can't be seen or controlled.
+
+**TURN credentials are public.** Anyone can get a 24 h credential from `/ice` (30/min per IP).
+coturn's per-credential quotas and denied private ranges are what make that safe (§3.5).
+
+---
+
+## 11. Scaling
+
+### What one server instance costs
+
+**Per online host:**
+- One WebSocket, an entry in `online`, and a small entry in `socketsPerIp`.
+- A ping every 30 s.
+
+**Per connection attempt:**
+- One `/ice` request.
+- One offer held open for up to 45 s (an entry in `pending` and an open HTTP response).
+- Two WebSocket messages.
+
+**Per session after connecting:** nothing. Media never touches the server.
+
+**DB:** one PK SELECT per host registration, and one INSERT per new device.
+
+### What breaks first
+
+1. **The reconnect wave after a restart.** Every host re-registers within about 30 s (their backoff
+   starts at 1 s with jitter). Each one costs a TLS handshake at Caddy, a WebSocket upgrade, and one
+   SELECT, with no writes. DEPLOY.md estimates this becomes the limit at around 100k hosts.
+2. **The heartbeat pass.** It is one loop over all sockets every 30 s, which is O(n) on the single
+   event-loop thread.
+3. **coturn bandwidth.** It is used only by sessions that can't connect directly. Each session is
+   capped at about 16 Mbit/s (`--max-bps=2000000` bytes/s). This is the real cost driver and it
+   grows with relayed sessions, not with hosts.
+
+### Scaling out
+
+The server runs as a single instance on purpose (§3.8). To run several:
+
+- Move `online` and offer routing to a shared registry with pub/sub (for example Redis), keyed by
+  device ID.
+- An offer arriving at instance A for a host connected to instance B must be published to B, and
+  B's answer published back to A.
+- Move the rate limiters to the shared store, or accept per-instance limits.
+- SQLite would then need to become a shared DB. The schema is one table with PK lookups, so any DB
+  works.
+
+coturn scales separately. Add more TURN servers to `TURN_URLS` with the same `TURN_SECRET`.
+
+### Scaling the host
+
+The host serves one viewer at a time (a `ponytail:` note in the engine). Encoding is software H.264,
+up to 30 fps. Multi-viewer support would need a session map in the engine and an encoder that is
+shared or run once per viewer.
+
+### Host performance notes
+
+- **Static screen.** Frames arrive only when the screen changes, so a static screen sends only the
+  2 s keyframe.
+- **Encode time.** About 25 ms per moving 1080p frame in camera mode with NASM (comment in
+  `new_encoder`). Without NASM, OpenH264 is about 4× slower.
+- **Copying.** Each frame is still copied from the GPU to the CPU (`ponytail:` in `capture.rs`).
+  Zero-copy would need a GPU encoder.
+- **Buffers.** Frame buffers (`FrameBufferPool`) and the YUV buffer are reused, not allocated per
+  frame.
+- **Backpressure.** At most 8 encoded frames wait for the network (`FRAME_QUEUE`), then capture
+  blocks.

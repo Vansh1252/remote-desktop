@@ -1,20 +1,23 @@
-import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react';
-import { clipboardRead, clipboardWrite, errText, openFolder, saveScreenshot, type Perms, type Quality } from './api';
-import { classify, connect, fmtId, fromNorm, linkQuality, type Failure, type Hello, type Phase, type Session, type Stats } from './rtc';
-import { Icon, Menu, Option, utf8Len } from './viewer/ui';
-import { ChatPanel, useChat } from './viewer/Chat';
+import { useEffect, useEffectEvent, useRef, useState, type DragEvent } from 'react';
+import { APPROVAL_S, clipboardRead, clipboardWrite, errText, fitsMsg, openFolder, QUALITIES, saveScreenshot, type Perms, type Quality } from './api';
+import { fmtDuration, useNow, type ToastFn } from './app/lib';
+import { ChatPanel, Icon } from './app/ui';
+import {
+  adaptQuality, classify, connect, fmtId, fromNorm, linkQuality,
+  type Failure, type Hello, type HostMsg, type Phase, type Session, type Stats,
+} from './rtc';
+import { Menu, Option } from './viewer/ui';
+import { useChat } from './viewer/Chat';
 import { FilesPanel, useFiles } from './viewer/Files';
 import './Viewer.css';
 
 type Kb = { lock?: () => Promise<void>; unlock?: () => void };
 const kb = (navigator as unknown as { keyboard?: Kb }).keyboard;
 
-const MAX_RETRIES = 4, CLIP_MAX = 200 * 1024; // PROTOCOL §3: data-channel messages max 256 KB
-const QUALITY: { q: Quality; label: string; hint: string }[] = [
-  { q: 'quality', label: 'Best quality', hint: '12 Mbps, 30 fps. Sharpest text.' },
-  { q: 'balanced', label: 'Balanced', hint: '6 Mbps, 30 fps' },
-  { q: 'speed', label: 'Fastest', hint: '2.5 Mbps, 20 fps. For slow networks.' },
-];
+const MAX_RETRIES = 4, RETRY_BASE_MS = 1000; // auto-reconnect backoff: 1, 2, 4, 8 s
+// offline/timeout too: a host whose internet blipped re-registers within seconds.
+const TRANSIENT: Failure['kind'][] = ['network', 'unreachable', 'other', 'offline', 'timeout'];
+const CLIP_POLL_MS = 1000; // cheap: clipboard_read only returns text when the clipboard changed
 // Ctrl+Alt+Del can't be injected from user mode, so these are the useful system shortcuts instead.
 const COMBOS = [
   { label: 'Start menu', hint: 'Win', keys: ['MetaLeft'] },
@@ -25,27 +28,25 @@ const COMBOS = [
   { label: 'Screenshot on the other PC', hint: 'PrtSc', keys: ['PrintScreen'] },
 ];
 const PERM_NAME: Record<keyof Perms, string> = { control: 'remote control', clipboard: 'clipboard sync', files: 'file transfer' };
-
-type Toast = { id: number; text: string; detail?: string; action?: { label: string; run: () => void }; error?: boolean };
+const qualityLabel = (q: Quality) => QUALITIES.find(x => x.q === q)?.label ?? q;
 
 function Elapsed({ since }: { since: number }) {
-  const [, tick] = useState(0);
-  useEffect(() => { const t = setInterval(() => tick(n => n + 1), 1000); return () => clearInterval(t); }, []);
-  const s = Math.max(0, Math.floor((Date.now() - since) / 1000)), p = (n: number) => String(n).padStart(2, '0');
-  const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60;
-  return <span className="rv-timer" title="Session length">{h ? `${h}:${p(m)}` : m}:{p(s % 60)}</span>;
+  const now = useNow();
+  return <span className="rv-timer" title="Session length">{fmtDuration(now - since)}</span>;
 }
 
 // address: a LAN address or a device ID (bare digits); server: connection server for IDs.
+// quality: 'auto' = Balanced on the LAN, Fastest by ID (internet links are often slower).
 export default function Viewer(props: {
-  address: string; server: string; code: string; label: string; myName: string; quality: Quality; onExit: () => void;
+  address: string; server: string; code: string; label: string; myName: string; quality: Quality | 'auto'; toast: ToastFn; onExit: () => void;
 }) {
-  const { address, server, code, label, myName, onExit } = props;
+  const { address, server, code, label, myName, toast, onExit } = props;
   const byId = classify(address).kind === 'id';
   const video = useRef<HTMLVideoElement>(null), stage = useRef<HTMLDivElement>(null), screen = useRef<HTMLDivElement>(null);
   const cursorEl = useRef<SVGSVGElement>(null), bar = useRef<HTMLDivElement>(null);
 
-  const [attempt, setAttempt] = useState(0);
+  // resume: the host's single-use token (§1) for an auto-reconnect; null = use the code.
+  const [attempt, setAttempt] = useState<{ n: number; resume: string | null }>({ n: 0, resume: null });
   const [phase, setPhase] = useState<Phase>('connecting');
   const [failure, setFailure] = useState<Failure | null>(null);
   const [session, setSession] = useState<Session | null>(null);
@@ -53,7 +54,7 @@ export default function Viewer(props: {
   const [hello, setHello] = useState<Hello | null>(null);
   const [perms, setPerms] = useState<Perms | null>(null);
   const [monitor, setMonitor] = useState(0);
-  const [quality, setQuality] = useState<Quality>(props.quality);
+  const [quality, setQuality] = useState<Quality>(props.quality === 'auto' ? (byId ? 'speed' : 'balanced') : props.quality);
   const [viewOnly, setViewOnly] = useState(false);
   const [clipSync, setClipSync] = useState(true);
   const [scale, setScale] = useState<'fit' | 'original'>('fit');
@@ -65,21 +66,14 @@ export default function Viewer(props: {
   const [pinned, setPinned] = useState(false);
   const [since, setSince] = useState<number | null>(null);
   const [retry, setRetry] = useState(0); // attempt number of a scheduled auto-reconnect, 0 = none
-  const [toasts, setToasts] = useState<Toast[]>([]);
   const [dropping, setDropping] = useState(false);
   const [flash, setFlash] = useState(0);
+  const [unread, setUnread] = useState(0); // chat messages that arrived while the panel was closed
 
-  // Read from the data-channel handler, which outlives renders.
-  const qualityRef = useRef(quality), permsRef = useRef<Perms | null>(null), clipOnRef = useRef(false);
-  const lastClip = useRef<string | null>(null), clipGen = useRef(0), cur = useRef<{ x: number; y: number; v: boolean } | null>(null);
-  const ever = useRef(false), retries = useRef(0), retryTimer = useRef(0), dragDepth = useRef(0), toastId = useRef(0);
-  qualityRef.current = quality;
-
-  const toast = useCallback((t: Omit<Toast, 'id'>) => {
-    const id = ++toastId.current;
-    setToasts(xs => [...xs.slice(-2), { ...t, id }]);
-    setTimeout(() => setToasts(xs => xs.filter(x => x.id !== id)), t.action ? 9000 : 5000);
-  }, []);
+  const cur = useRef<{ x: number; y: number; v: boolean } | null>(null), dragDepth = useRef(0);
+  const resume = useRef<string | null>(null), lossStreak = useRef(0);
+  // Clipboard echo guard: the last host text we wrote locally, and a counter that marks reads it raced with.
+  const lastClip = useRef<string | null>(null), clipGen = useRef(0);
 
   // Host pointer overlay: inverse of the letterbox mapping, on the same box the video fills (Fit and 1:1 alike).
   const placeCursor = () => {
@@ -90,62 +84,6 @@ export default function Viewer(props: {
     if (p) el.style.transform = `translate(${p.x}px, ${p.y}px)`;
   };
 
-  const applyPerms = (p: Perms, announce: boolean) => {
-    const prev = permsRef.current;
-    permsRef.current = p;
-    setPerms(p);
-    if (announce && prev) (Object.keys(PERM_NAME) as (keyof Perms)[]).forEach(k => {
-      if (prev[k] !== p[k]) toast({ text: `${label} turned ${p[k] ? 'on' : 'off'} ${PERM_NAME[k]}` });
-    });
-  };
-
-  // ---- session ----
-  useEffect(() => {
-    setStats(null); setHello(null); setPerms(null); permsRef.current = null; cur.current = null; placeCursor();
-    const s = connect({
-      video: video.current!, stage: stage.current!, code, name: myName,
-      to: byId ? { kind: 'id', id: address, server } : { kind: 'lan', address },
-      onState: (p, f) => { setPhase(p); setFailure(f ?? null); },
-      onStats: setStats,
-    });
-    const off = s.onMessage(m => {
-      switch (m.t) {
-        case 'hello':
-          setHello(m); setMonitor(m.monitor); applyPerms(m.perms, false);
-          if (m.quality !== qualityRef.current) s.send({ t: 'quality', q: qualityRef.current });
-          break;
-        case 'perms': applyPerms(m.perms, true); break;
-        case 'monitor': setMonitor(m.i); break;
-        case 'cursor': cur.current = m; placeCursor(); break;
-        case 'clip':
-          if (clipOnRef.current && typeof m.text === 'string') {
-            clipGen.current++;
-            lastClip.current = m.text; // so the poll doesn't echo it back
-            clipboardWrite(m.text).catch(() => {});
-          }
-          break;
-      }
-    });
-    setSession(s);
-    if (!document.activeElement || document.activeElement === document.body) stage.current!.focus(); // don't steal focus from chat on reconnect
-    return () => { off(); s.close(); setSession(null); };
-  }, [address, byId, server, code, myName, attempt]);
-
-  // ---- auto-reconnect an established session that dropped (never on 401/403/429 or a host-ended session) ----
-  useEffect(() => {
-    if (phase === 'connected') { ever.current = true; retries.current = 0; setRetry(0); setSince(t => t ?? Date.now()); return; }
-    if (phase !== 'failed') return;
-    // offline/timeout too: a host whose internet blipped re-registers within seconds.
-    const transient = ['network', 'unreachable', 'other', 'offline', 'timeout'].includes(failure?.kind ?? '');
-    if (!transient || !ever.current || retries.current >= MAX_RETRIES) { setRetry(0); return; }
-    const n = retries.current + 1;
-    setRetry(n); // stays set through the next attempt's connecting phase so the cover doesn't flicker
-    retryTimer.current = window.setTimeout(() => { retries.current = n; setAttempt(a => a + 1); }, 1000 * 2 ** (n - 1));
-    return () => clearTimeout(retryTimer.current);
-  }, [phase, failure]);
-  const reconnect = () => { clearTimeout(retryTimer.current); retries.current = 0; setRetry(0); setAttempt(a => a + 1); };
-  const stopRetrying = () => { clearTimeout(retryTimer.current); retries.current = MAX_RETRIES; setRetry(0); };
-
   // ---- derived permissions ----
   const live = phase === 'connected' || phase === 'interrupted';
   const OLD = `${label} runs an older RemoteDesk that doesn't support this.`;
@@ -155,38 +93,122 @@ export default function Viewer(props: {
   const clipOn = clipSync && !clipReason && phase === 'connected';
   const filesReason = phase !== 'connected' ? 'Not connected.' : !hello ? OLD : !perms?.files ? `${label} has turned off file transfer.` : null;
   const chatReason = phase !== 'connected' ? 'Not connected.' : !hello ? OLD : null;
-  clipOnRef.current = clipOn;
+
+  // ---- session ----
+  const onPhase = useEffectEvent((p: Phase, f: Failure | undefined, s: Session | null) => {
+    setPhase(p);
+    setFailure(f ?? null);
+    if (p === 'connected') { setSession(s); setRetry(0); setSince(t => t ?? Date.now()); }
+    if (p !== 'failed') return;
+    if (f?.kind === 'auth' && attempt.resume) {
+      // The host no longer knows our resume token (expired, or the session was ended there): use the code,
+      // which may ask its user again.
+      resume.current = null;
+      setAttempt(a => ({ n: a.n + 1, resume: null }));
+      return;
+    }
+    // Only an established session that dropped is retried, never on 401/403/429 or a host-ended session.
+    setRetry(r => (since !== null && f && TRANSIENT.includes(f.kind) && r < MAX_RETRIES ? r + 1 : 0));
+  });
+
+  const onHostMsg = useEffectEvent((m: HostMsg, s: Session | null) => {
+    switch (m.t) {
+      case 'hello':
+        setHello(m); setMonitor(m.monitor); setPerms(m.perms);
+        resume.current = m.resume ?? null;
+        if (m.quality !== quality) s?.send({ t: 'quality', q: quality });
+        break;
+      case 'perms':
+        if (perms) (Object.keys(PERM_NAME) as (keyof Perms)[]).forEach(k => {
+          if (perms[k] !== m.perms[k]) toast({ text: `${label} turned ${m.perms[k] ? 'on' : 'off'} ${PERM_NAME[k]}` });
+        });
+        setPerms(m.perms);
+        break;
+      case 'monitor': setMonitor(m.i); break;
+      case 'cursor': cur.current = m; placeCursor(); break;
+      case 'clip':
+        if (clipOn && typeof m.text === 'string') {
+          clipGen.current++;
+          lastClip.current = m.text; // so the poll doesn't echo it back
+          clipboardWrite(m.text).catch(() => {});
+        }
+        break;
+    }
+  });
+
+  // Sustained loss: step quality down one preset (a v1 host can't change it).
+  const onStats = useEffectEvent((st: Stats, s: Session | null) => {
+    setStats(st);
+    if (!hello) return;
+    const { streak, down } = adaptQuality(lossStreak.current, st.lossPct, quality);
+    lossStreak.current = streak;
+    if (!down) return;
+    setQuality(down);
+    s?.send({ t: 'quality', q: down });
+    toast({ text: `Switched to ${qualityLabel(down)}`, detail: `The link to ${label} is losing packets.` });
+  });
+
+  useEffect(() => {
+    cur.current = null; placeCursor();
+    let s: Session | null = null; // set right below; rtc reports 'connecting' before connect() returns
+    s = connect({
+      video: video.current!, stage: stage.current!, code: attempt.resume ?? code, name: myName,
+      to: byId ? { kind: 'id', id: address, server } : { kind: 'lan', address },
+      onState: (p, f) => onPhase(p, f, s),
+      onStats: st => onStats(st, s),
+    });
+    const off = s.onMessage(m => onHostMsg(m, s));
+    if (!document.activeElement || document.activeElement === document.body) stage.current!.focus(); // don't steal focus from chat on reconnect
+    return () => {
+      off(); s.close();
+      setSession(null); setStats(null); setHello(null); setPerms(null);
+    };
+  }, [address, byId, server, code, myName, attempt]);
+
+  // ---- auto-reconnect (backoff) ----
+  useEffect(() => {
+    if (!retry || phase !== 'failed') return;
+    const t = setTimeout(() => setAttempt(a => ({ n: a.n + 1, resume: resume.current })), RETRY_BASE_MS * 2 ** (retry - 1));
+    return () => clearTimeout(t);
+  }, [retry, phase]);
+  const reconnect = () => { setRetry(0); setAttempt(a => ({ n: a.n + 1, resume: null })); };
+  const retryNow = () => setAttempt(a => ({ n: a.n + 1, resume: resume.current }));
+  const stopRetrying = () => setRetry(0);
 
   useEffect(() => { session?.setInput(controlling); }, [session, controlling]);
 
-  const chat = useChat(session, panel === 'chat', text =>
-    toast({ text: `${label}: ${text.length > 140 ? text.slice(0, 140) + '…' : text}`, action: { label: 'Reply', run: () => setPanel('chat') } }));
-  const files = useFiles(filesReason ? null : session);
+  const openChat = () => { setOpen(null); setPanel('chat'); setUnread(0); };
+  const chat = useChat(session, panel === 'chat', text => {
+    setUnread(n => n + 1);
+    toast({ text: `${label}: ${text.length > 140 ? text.slice(0, 140) + '…' : text}`, action: { label: 'Reply', run: openChat } });
+  });
+  // A transfer rides out 'interrupted' (ICE often recovers, the channel buffers meanwhile); losing the session aborts it.
+  const files = useFiles(live && hello ? session : null, !!perms?.files);
   const filesBusy = files.items.filter(x => x.status === 'queued' || x.status === 'sending' || x.status === 'saving').length;
 
-  // ---- clipboard sync: poll local text, push changes; host changes are written in the message handler ----
+  // ---- clipboard sync: push local changes; host changes are written in onHostMsg ----
   useEffect(() => {
     if (!clipOn || !session) return;
-    let stop = false, busy = false;
-    lastClip.current = null; // first read is the baseline: don't push whatever was copied before connecting
+    let stop = false, busy = false, since: number | null = null; // null: the first read is the baseline, never pushed
     const same = (a: string, b: string) => a.replace(/\r\n/g, '\n') === b.replace(/\r\n/g, '\n');
     const tick = async () => {
       if (busy) return;
       busy = true;
       const gen = clipGen.current;
       try {
-        const t = await clipboardRead();
-        if (stop || gen !== clipGen.current) return; // host text landed mid-read: this value is stale
-        if (lastClip.current === null) lastClip.current = t;
-        else if (t && !same(t, lastClip.current)) {
-          lastClip.current = t;
-          if (utf8Len(t) > CLIP_MAX) toast({ text: 'Clipboard not synced', detail: 'The copied text is over 200 KB.' });
-          else session.send({ t: 'clip', text: t });
-        }
+        const { seq, text } = await clipboardRead(since);
+        if (stop || gen !== clipGen.current) return; // host text landed mid-read: re-read from the old seq
+        const baseline = since === null;
+        since = seq;
+        if (baseline || text === null || (lastClip.current !== null && same(text, lastClip.current))) return;
+        const m = { t: 'clip', text };
+        if (!fitsMsg(m)) return toast({ text: 'Clipboard not synced', detail: 'The copied text is too large to send.', tone: 'error' });
+        lastClip.current = text;
+        session.send(m);
       } catch { /* clipboard busy, or not running inside Tauri */ } finally { busy = false; }
     };
     tick();
-    const id = setInterval(tick, 1000);
+    const id = setInterval(tick, CLIP_POLL_MS);
     return () => { stop = true; clearInterval(id); };
   }, [clipOn, session, toast]);
 
@@ -231,13 +253,14 @@ export default function Viewer(props: {
     window.addEventListener('keydown', onEsc);
     return () => { document.removeEventListener('pointerdown', onDown, true); window.removeEventListener('keydown', onEsc); };
   }, [open]);
-  const pick = (fn: () => void) => () => { fn(); setOpen(null); stage.current?.focus({ preventScroll: true }); };
-  const togglePanel = (p: 'chat' | 'files') => {
-    setOpen(null);
-    setPanel(x => (x === p ? null : p));
-    if (panel === p) stage.current?.focus({ preventScroll: true });
-  };
+  const pick = (fn: () => void) => { fn(); setOpen(null); stage.current?.focus({ preventScroll: true }); };
   const closePanel = () => { setPanel(null); stage.current?.focus({ preventScroll: true }); };
+  const togglePanel = (p: 'chat' | 'files') => {
+    if (panel === p) return closePanel();
+    if (p === 'chat') return openChat();
+    setOpen(null);
+    setPanel(p);
+  };
 
   // ---- screenshot: current frame at native resolution ----
   const shoot = async () => {
@@ -248,9 +271,12 @@ export default function Viewer(props: {
     c.getContext('2d')!.drawImage(v, 0, 0);
     setFlash(f => f + 1);
     try {
-      const path = await saveScreenshot(c.toDataURL('image/png').split(',')[1]);
-      toast({ text: 'Screenshot saved', detail: path, action: { label: 'Open folder', run: () => { openFolder('screenshots').catch(e => toast({ text: errText(e), error: true })); } } });
-    } catch (e) { toast({ text: "Couldn't save the screenshot", detail: errText(e), error: true }); }
+      // toBlob encodes off the main thread; the bytes go to Rust as the raw invoke body.
+      const png = await new Promise<Blob | null>(res => c.toBlob(res, 'image/png'));
+      if (!png) throw new Error('The frame could not be encoded.');
+      const path = await saveScreenshot(new Uint8Array(await png.arrayBuffer()));
+      toast({ text: 'Screenshot saved', detail: path, action: { label: 'Open folder', run: () => { openFolder('screenshots').catch(e => toast({ text: errText(e), tone: 'error' })); } } });
+    } catch (e) { toast({ text: "Couldn't save the screenshot", detail: errText(e), tone: 'error' }); }
   };
 
   // ---- drag & drop files onto the screen ----
@@ -263,7 +289,7 @@ export default function Viewer(props: {
       if (!hasFiles(e)) return;
       e.preventDefault();
       dragDepth.current = 0; setDropping(false);
-      if (filesReason) return toast({ text: "Can't send files", detail: filesReason, error: true });
+      if (filesReason) return toast({ text: "Can't send files", detail: filesReason, tone: 'error' });
       files.add(Array.from(e.dataTransfer.files));
       setPanel('files');
     },
@@ -281,14 +307,14 @@ export default function Viewer(props: {
   const failText = (f: Failure | null): [string, string] => {
     switch (f?.kind) {
       case 'auth': return ['Wrong code or password', `Check the session code shown on ${label} and connect again.`];
-      case 'declined': return [`${label} didn't accept`, 'The request was declined, or nobody answered within 30 seconds.'];
+      case 'declined': return [`${label} didn't accept`, `The request was declined, or nobody answered within ${APPROVAL_S} seconds.`];
       case 'locked': return ['Too many wrong attempts', `${label} is blocking new attempts from this PC for a minute. Try again after that.`];
       case 'unreachable': return byId
         ? ["Can't reach the connection server", `Check this PC's internet connection and the server set in Settings (${server}).`]
         : [`Can't reach ${label}`, `Make sure it's sharing and on the same network as this PC (${address}).`];
       case 'offline': return ["That device isn't online", `Make sure ${label} is sharing and connected to the internet, and check the ID.`];
       case 'timeout': return [`${label} didn't answer`, 'It is registered but sent no reply in time. Try again.'];
-      case 'network': return ever.current
+      case 'network': return since !== null
         ? ['Connection lost', `The network link to ${label} dropped.`]
         : [`Couldn't connect to ${label}`, 'The request was accepted, but no video link could be set up. A firewall may be blocking it.'];
       case 'ended': return ['Session ended', `${label} ended the session, or another device connected to it.`];
@@ -303,7 +329,7 @@ export default function Viewer(props: {
         <p className="rv-cover-title">Connection lost</p>
         <p className="rv-cover-body">Reconnecting to {label}, attempt {retry} of {MAX_RETRIES}…</p>
         <div className="rv-cover-actions">
-          {phase === 'failed' && <button type="button" className="rv-btn rv-btn-primary" onClick={reconnect}>Reconnect now</button>}
+          {phase === 'failed' && <button type="button" className="rv-btn rv-btn-primary" onClick={retryNow}>Reconnect now</button>}
           <button type="button" className="rv-btn" onClick={stopRetrying}>Stop</button>
         </div>
       </div>
@@ -313,7 +339,7 @@ export default function Viewer(props: {
         <span className="rv-spinner" aria-hidden="true" />
         <p className="rv-cover-title">{phase === 'waiting' ? `Waiting for ${label} to accept…` : `Connecting to ${label}…`}</p>
         <p className="rv-cover-body">{phase === 'waiting'
-          ? `They see a request from ${myName || 'this PC'}. It expires after 30 seconds.`
+          ? `They see a request from ${myName || 'this PC'}. It expires after ${APPROVAL_S} seconds.`
           : fmtId(address)}</p>
         <div className="rv-cover-actions"><button type="button" className="rv-btn" onClick={onExit}>Cancel</button></div>
       </div>
@@ -332,7 +358,7 @@ export default function Viewer(props: {
     );
   };
 
-  const qLabel = QUALITY.find(x => x.q === quality)?.label ?? quality;
+  const qLabel = qualityLabel(quality);
   const fmtRate = (k: number) => (k >= 1000 ? `${(k / 1000).toFixed(1)} Mbps` : `${k} kbps`);
 
   return (
@@ -340,7 +366,8 @@ export default function Viewer(props: {
       className={`rv${fs ? ' is-fs' : ''}${barVisible ? '' : ' bar-hidden'}`}
       onMouseMove={fs ? e => {
         const b = bar.current?.getBoundingClientRect();
-        setBarShown(e.clientY < 8 || (barShown && !!b && e.clientY < b.bottom + 24));
+        const show = e.clientY < 8 || (barShown && !!b && e.clientY < b.bottom + 24);
+        if (show !== barShown) setBarShown(show); // only on change: this fires on every mouse move
       } : undefined}
     >
       <div className="rv-bar rv-local" ref={bar}>
@@ -357,18 +384,18 @@ export default function Viewer(props: {
               ? hello.monitors.map(m => (
                 <Option key={m.i} on={m.i === monitor} label={m.name || `Display ${m.i + 1}`}
                   hint={`${m.w}×${m.h}${m.primary ? ', main display' : ''}`}
-                  disabled={!live} onPick={pick(() => { if (m.i !== monitor) session?.send({ t: 'monitor', i: m.i }); })} />
+                  disabled={!live} onPick={() => pick(() => { if (m.i !== monitor) session?.send({ t: 'monitor', i: m.i }); })} />
               ))
               : <p className="rv-note">{hello ? 'Only one display is available.' : live ? OLD : 'Not connected.'}</p>}
             <h3 className="rv-pop-head">Size</h3>
-            <Option on={scale === 'fit'} label="Fit to window" onPick={pick(() => setScale('fit'))} />
-            <Option on={scale === 'original'} label="Original size" hint="1:1 pixels, scroll to pan" onPick={pick(() => setScale('original'))} />
+            <Option on={scale === 'fit'} label="Fit to window" onPick={() => pick(() => setScale('fit'))} />
+            <Option on={scale === 'original'} label="Original size" hint="1:1 pixels, scroll to pan" onPick={() => pick(() => setScale('original'))} />
           </Menu>
 
           <Menu id="quality" open={open} setOpen={setOpen} icon="gauge" label="Quality" value={qLabel} title={`Quality: ${qLabel}`}>
-            {QUALITY.map(x => (
+            {QUALITIES.map(x => (
               <Option key={x.q} on={x.q === quality} label={x.label} hint={x.hint} disabled={!hello || !live}
-                onPick={pick(() => { setQuality(x.q); session?.send({ t: 'quality', q: x.q }); })} />
+                onPick={() => pick(() => { setQuality(x.q); session?.send({ t: 'quality', q: x.q }); })} />
             ))}
             {live && !hello && <p className="rv-note">{OLD}</p>}
           </Menu>
@@ -376,14 +403,14 @@ export default function Viewer(props: {
           <Menu id="input" open={open} setOpen={setOpen} icon={controlling ? 'mouse' : 'eye'} label="Input"
             value={controlling ? 'Control' : 'View only'} accent={!controlling} title={controlling ? 'Input: you are in control' : 'Input: view only'}>
             <Option on={controlling} label="Control" hint="Your mouse and keyboard work on the other PC"
-              disabled={!controlAllowed} onPick={pick(() => setViewOnly(false))} />
-            <Option on={!controlling} label="View only" hint="Watch without sending any input" onPick={pick(() => setViewOnly(true))} />
+              disabled={!controlAllowed} onPick={() => pick(() => setViewOnly(false))} />
+            <Option on={!controlling} label="View only" hint="Watch without sending any input" onPick={() => pick(() => setViewOnly(true))} />
             {!controlAllowed && <p className="rv-note">{label} has turned off remote control. You can still watch.</p>}
           </Menu>
 
           <Menu id="keys" open={open} setOpen={setOpen} icon="keyboard" label="Keys">
             {COMBOS.map(c => (
-              <button key={c.hint} type="button" className="rv-opt" disabled={!controlling || !live} onClick={pick(() => session?.keys(c.keys))}>
+              <button key={c.hint} type="button" className="rv-opt" disabled={!controlling || !live} onClick={() => pick(() => session?.keys(c.keys))}>
                 <span className="rv-opt-text"><span>{c.label}</span></span>
                 <kbd>{c.hint}</kbd>
               </button>
@@ -400,9 +427,9 @@ export default function Viewer(props: {
           </button>
 
           <button type="button" className={`rv-tool${panel === 'chat' ? ' is-open' : ''}`} aria-pressed={panel === 'chat'}
-            onClick={() => togglePanel('chat')} title="Chat">
+            onClick={() => togglePanel('chat')} title="Chat" aria-label={unread ? `Chat, ${unread} unread` : 'Chat'}>
             <Icon name="chat" /><span className="rv-tool-label">Chat</span>
-            {chat.unread > 0 && <span className="rv-badge" aria-label={`${chat.unread} unread`}>{chat.unread}</span>}
+            {unread > 0 && <span className="rv-badge" aria-hidden="true">{unread}</span>}
           </button>
 
           <button type="button" className={`rv-tool${panel === 'files' ? ' is-open' : ''}`} aria-pressed={panel === 'files'}
@@ -470,21 +497,11 @@ export default function Viewer(props: {
             </div>
           )}
           {flash > 0 && <div key={flash} className="rv-flash" aria-hidden="true" />}
-          <ol className="rv-toasts rv-local" aria-live="polite">
-            {toasts.map(t => (
-              <li key={t.id} className={`rv-toast${t.error ? ' is-error' : ''}`}>
-                <div className="rv-toast-text">
-                  <p>{t.text}</p>
-                  {t.detail && <p className="rv-toast-detail" title={t.detail}>{t.detail}</p>}
-                </div>
-                {t.action && <button type="button" className="rv-btn rv-btn-sm" onClick={() => { t.action!.run(); setToasts(xs => xs.filter(x => x.id !== t.id)); }}>{t.action.label}</button>}
-                <button type="button" className="rv-icon-btn" aria-label="Dismiss" onClick={() => setToasts(xs => xs.filter(x => x.id !== t.id))}><Icon name="x" size={16} /></button>
-              </li>
-            ))}
-          </ol>
         </div>
 
-        {panel === 'chat' && <ChatPanel label={label} msgs={chat.msgs} send={chat.send} disabled={chatReason} onClose={closePanel} />}
+        {panel === 'chat' && (
+          <ChatPanel className="rv-panel rv-local" peer={label} msgs={chat.msgs} onSend={chat.send} disabled={chatReason} onClose={closePanel} />
+        )}
         {panel === 'files' && (
           <FilesPanel label={label} items={files.items} disabled={filesReason} add={files.add}
             cancel={files.cancel} retry={files.retry} clear={files.clear} onClose={closePanel} />

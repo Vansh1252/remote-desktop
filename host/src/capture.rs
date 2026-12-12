@@ -6,12 +6,18 @@ use openh264::OpenH264API;
 use openh264::encoder::{BitRate, Complexity, Encoder, EncoderConfig, FrameRate, Profile, RateControlMode, UsageType};
 use openh264::formats::{RgbaSliceU8, YUVBuffer};
 use serde::Serialize;
-use xcap::Monitor;
+use xcap::{FrameBufferPool, Monitor};
 
 use crate::input::Rect;
 
-// ponytail: timed IDR every 2 s because we have no PLI handling; answer RTCP PLI (call force_intra_frame) instead.
+/// Timed IDR on top of the ones the viewer asks for (`want_idr`): a decoder that lost a frame
+/// without asking still recovers within this.
 const KEYFRAME_EVERY: Duration = Duration::from_secs(2);
+/// RGBA frame buffers cycling between xcap and the encoder: the recorder's queue (1), the one being
+/// captured and the one being encoded.
+const FRAME_BUFFERS: usize = 3;
+/// How often to check `stop` and the switches while the screen is static.
+const FRAME_WAIT: Duration = Duration::from_millis(100);
 
 /// `(name, bits/s, fps)` per PROTOCOL §3 `quality`. Index 1 (balanced) is the default.
 pub const QUALITIES: [(&str, u32, u32); 3] = [("quality", 12_000_000, 30), ("balanced", 6_000_000, 30), ("speed", 2_500_000, 20)];
@@ -51,15 +57,19 @@ pub fn primary_index() -> usize {
 /// at `QUALITIES[quality]`. Both may change mid-stream: capture and encoder restart (new IDR).
 /// Publishes the captured monitor's rect into `rect` for input mapping.
 /// Calls `send(frame_bytes, frame_duration)` once per encoded frame. Returns when `stop` becomes true
-/// or on error. IDR on the first frame and then every ~2 seconds.
+/// or on error. IDR on the first frame, whenever `want_idr` is set, and every ~2 seconds.
 pub fn stream(
     stop: &AtomicBool,
     monitor: &AtomicUsize,
     quality: &AtomicUsize,
     rect: &Mutex<Rect>,
+    want_idr: &AtomicBool,
     mut send: impl FnMut(Vec<u8>, Duration),
 ) -> Result<(), String> {
     let mut last_sent = Instant::now();
+    // Frames are 8 MB (1080p) to 33 MB (4K): reuse their buffers instead of allocating per frame.
+    let pool = FrameBufferPool::new(FRAME_BUFFERS);
+    let mut cropped = Vec::new(); // odd-sized monitors: the even-sized part of the frame
     while !stop.load(Ordering::Relaxed) {
         let (mi, qi) = (monitor.load(Ordering::Relaxed), quality.load(Ordering::Relaxed));
         let (_, bps, fps) = QUALITIES[qi.min(QUALITIES.len() - 1)];
@@ -72,7 +82,7 @@ pub fn stream(
         // channel holds 1 frame so a slow encoder always gets the newest one (no latency build-up).
         // ponytail: still a GPU->CPU RGBA copy per frame; zero-copy needs a GPU encoder (NVENC/QSV/MF).
         let (recorder, frames) = m
-            .video_recorder_with_options(xcap::VideoRecorderOptions::default().fps(fps))
+            .video_recorder_with_options(xcap::VideoRecorderOptions::default().fps(fps).buffer_pool(pool.clone()))
             .map_err(|e| e.to_string())?;
         recorder.start().map_err(|e| e.to_string())?;
 
@@ -81,6 +91,7 @@ pub fn stream(
         let (mut w, mut h, mut rgba) = (img.width(), img.height(), img.into_raw());
 
         let mut enc = new_encoder(bps, fps)?;
+        let mut yuv = YUVBuffer::new(0, 0); // sized with the encoder, on the first frame
         let mut dims = (0, 0);
         let mut last_idr = Instant::now();
         let mut fresh = true; // `rgba` holds a frame not yet encoded
@@ -90,14 +101,18 @@ pub fn stream(
             && quality.load(Ordering::Relaxed) == qi
         {
             if !fresh {
-                match frames.recv_timeout(Duration::from_millis(100)) {
-                    Ok(f) if !f.raw.is_empty() => (w, h, rgba, fresh) = (f.width, f.height, f.raw, true),
+                match frames.recv_timeout(FRAME_WAIT) {
+                    Ok(f) if !f.raw.is_empty() => {
+                        pool.recycle(std::mem::replace(&mut rgba, f.raw));
+                        (w, h, fresh) = (f.width, f.height, true);
+                    }
                     Ok(_) => continue, // HDR-only frame; SDR desktops never hit this
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(e) => return Err(format!("capture: {e}")),
                 }
             }
-            let keyframe_due = last_idr.elapsed() >= KEYFRAME_EVERY;
+            // swap first: a request must be used up even when the timer is due anyway.
+            let keyframe_due = want_idr.swap(false, Ordering::Relaxed) || last_idr.elapsed() >= KEYFRAME_EVERY;
             if !fresh && !keyframe_due {
                 continue; // static screen: send nothing
             }
@@ -107,6 +122,7 @@ pub fn stream(
             if (ew, eh) != dims {
                 // Fresh encoder rather than openh264's in-place reinit, which can't grow past the initial size.
                 enc = new_encoder(bps, fps)?;
+                yuv = YUVBuffer::new(ew as usize, eh as usize);
                 dims = (ew, eh);
                 last_idr = Instant::now(); // first frame of a new encoder is an IDR
             } else if keyframe_due {
@@ -114,13 +130,16 @@ pub fn stream(
                 last_idr = Instant::now();
             }
 
-            let yuv = if (ew, eh) == (w, h) {
-                YUVBuffer::from_rgba8_source(RgbaSliceU8::new(&rgba, (w as usize, h as usize)))
+            let src = if (ew, eh) == (w, h) {
+                &rgba[..]
             } else {
-                let row = w as usize * 4;
-                let cropped: Vec<u8> = rgba.chunks(row).take(eh as usize).flat_map(|r| &r[..ew as usize * 4]).copied().collect();
-                YUVBuffer::from_rgba8_source(RgbaSliceU8::new(&cropped, (ew as usize, eh as usize)))
+                cropped.clear();
+                for row in rgba.chunks(w as usize * 4).take(eh as usize) {
+                    cropped.extend_from_slice(&row[..ew as usize * 4]);
+                }
+                &cropped[..]
             };
+            yuv.read_rgba8(RgbaSliceU8::new(src, (ew as usize, eh as usize)));
             let bytes = enc.encode(&yuv).map_err(|e| e.to_string())?.to_vec();
             if !bytes.is_empty() {
                 send(bytes, last_sent.elapsed());

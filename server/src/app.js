@@ -12,13 +12,16 @@ const OFFER_PATH_RE = /^\/d\/([^/]+)\/offer$/;
 const ANSWER_STATUSES = new Set([200, 400, 401, 403, 413, 429, 500]); // PROTOCOL §5.1
 const MAX_BODY = 64 * 1024;
 const MAX_WS_PAYLOAD = 128 * 1024;
-const MAX_PARAM = 256; // token / name query params
+const MAX_PARAM = 256; // token / name query params and the register key
+const WS_PER_IP = 200; // open /host sockets per IP (generous: an office NAT can hide many hosts)
 const TURN_TTL_S = 24 * 3600;
 const SQLITE_CONSTRAINT_PRIMARYKEY = 1555;
 
 const list = (s) => (s ?? '').split(',').map((x) => x.trim()).filter(Boolean);
 
 export function configFromEnv(env = process.env) {
+  // Refuse the placeholder from .env.example: a known secret means anyone can mint TURN credentials.
+  if (env.TURN_SECRET === 'change-me') throw new Error('TURN_SECRET is still the .env.example placeholder');
   return {
     port: Number(env.PORT) || 8090,
     dbPath: env.DB_PATH || './data/remotedesk.db',
@@ -29,6 +32,10 @@ export function configFromEnv(env = process.env) {
     offerTimeoutMs: Number(env.OFFER_TIMEOUT_MS) || 45_000,
     registerTimeoutMs: Number(env.REGISTER_TIMEOUT_MS) || 10_000,
     pingMs: Number(env.PING_MS) || 30_000,
+    // Per-IP abuse limits. Generous because an office NAT can put many hosts behind one IP, and they
+    // all reconnect at once after a server restart; minting IDs (DB rows) is limited much harder.
+    wsPerMin: Number(env.WS_PER_MIN) || 60,
+    newIdsPerHour: Number(env.NEW_IDS_PER_HOUR) || 30,
   };
 }
 
@@ -38,11 +45,15 @@ function openDb(path) {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec('PRAGMA journal_mode = WAL');
-  db.exec(`CREATE TABLE IF NOT EXISTS devices (
-    id TEXT PRIMARY KEY, key_hash TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL)`);
+  // NORMAL is crash-safe with WAL and avoids an fsync per insert on the (single) event-loop thread.
+  db.exec('PRAGMA synchronous = NORMAL');
+  // A briefly locked DB (an operator's sqlite3 shell, a backup) waits instead of failing at once.
+  db.exec('PRAGMA busy_timeout = 1000');
+  // Reads are PK lookups only; nothing is written after an ID is created, so a reconnect wave after
+  // a restart costs one indexed SELECT per host.
+  db.exec('CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, key_hash TEXT NOT NULL, created_at INTEGER NOT NULL)');
   const get = db.prepare('SELECT key_hash FROM devices WHERE id = ?');
-  const insert = db.prepare('INSERT INTO devices (id, key_hash, created_at, last_seen) VALUES (?, ?, ?, ?)');
-  const touch = db.prepare('UPDATE devices SET last_seen = ? WHERE id = ?');
+  const insert = db.prepare('INSERT INTO devices (id, key_hash, created_at) VALUES (?, ?, ?)');
   return {
     close: () => db.close(),
     /** New random ID + key. Retries on the (rare) PK collision. */
@@ -51,9 +62,8 @@ function openDb(path) {
       const hash = sha256(key).toString('hex');
       for (let i = 0; i < 20; i++) {
         const id = String(randomInt(100_000_000, 1_000_000_000));
-        const now = Date.now();
         try {
-          insert.run(id, hash, now, now);
+          insert.run(id, hash, Date.now());
           return { id, key };
         } catch (e) {
           if (e.errcode !== SQLITE_CONSTRAINT_PRIMARYKEY) throw e;
@@ -61,12 +71,10 @@ function openDb(path) {
       }
       throw new Error('could not allocate a device ID');
     },
-    /** True if `key` owns `id`; refreshes last_seen. */
+    /** True if `key` owns `id`. */
     verify(id, key) {
       const row = get.get(id);
-      if (!row || !timingSafeEqual(sha256(key), Buffer.from(row.key_hash, 'hex'))) return false;
-      touch.run(Date.now(), id);
-      return true;
+      return !!row && timingSafeEqual(sha256(key), Buffer.from(row.key_hash, 'hex'));
     },
   };
 }
@@ -124,7 +132,7 @@ function readBody(req) {
       } else chunks.push(c);
     });
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
+    req.on('error', () => reject(new HttpError(400, 'aborted'))); // viewer went away mid-upload: not a server error
   });
 }
 
@@ -136,6 +144,9 @@ export function createServer(cfg) {
   const pending = new Map(); // sid -> { res, timer, ws }
   const iceLimit = limiter(30);
   const offerLimit = limiter(20);
+  const wsLimit = limiter(cfg.wsPerMin);
+  const idLimit = limiter(cfg.newIdsPerHour, 3600_000);
+  const socketsPerIp = new Map(); // ip -> open /host sockets
   let closing = false;
 
   const clientIp = (req) => {
@@ -187,14 +198,21 @@ export function createServer(cfg) {
     host.send(JSON.stringify(msg));
   }
 
-  const server = http.createServer(async (req, res) => {
+  // Short timeouts so slow-body clients can't hold sockets for Node's default 5 min. requestTimeout
+  // covers receiving the request only, not the up-to-45 s wait for the host's answer.
+  const server = http.createServer({ requestTimeout: 15_000, headersTimeout: 10_000 }, async (req, res) => {
     // The viewer runs in the app's webview, a different origin; the token is the access control.
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
     res.setHeader('Access-Control-Max-Age', '86400');
     try {
-      const url = new URL(req.url, 'http://x');
+      let url;
+      try {
+        url = new URL(req.url, 'http://x');
+      } catch {
+        throw new HttpError(400, 'bad request'); // e.g. "GET //["
+      }
       const m = url.pathname.match(OFFER_PATH_RE);
       if (req.method === 'OPTIONS') {
         res.writeHead(204).end();
@@ -230,6 +248,7 @@ export function createServer(cfg) {
       ((id === null && key === null) ||
         (typeof id === 'string' && ID_RE.test(id) && typeof key === 'string' && key.length <= MAX_PARAM));
     if (!ok) return fail(ws, 'bad_request');
+    if (id === null && !idLimit.allow(ws.ip)) return ws.terminate(); // host retries with backoff
     const ident = id === null ? db.create() : db.verify(id, key) ? { id, key } : null;
     if (!ident) return fail(ws, 'bad_key');
 
@@ -253,6 +272,10 @@ export function createServer(cfg) {
 
   wss.on('connection', (ws, req) => {
     ws.ip = clientIp(req);
+    // Without these, one IP could open sockets / mint device IDs without bound (DB + memory growth).
+    const open = (socketsPerIp.get(ws.ip) ?? 0) + 1;
+    if (!wsLimit.allow(ws.ip) || open > WS_PER_IP) return ws.terminate();
+    socketsPerIp.set(ws.ip, open);
     ws.sids = new Set();
     ws.alive = true;
     ws.regTimer = setTimeout(() => ws.terminate(), cfg.registerTimeoutMs);
@@ -264,11 +287,20 @@ export function createServer(cfg) {
         m = isBinary ? null : JSON.parse(data);
       } catch {}
       if (typeof m?.t !== 'string') return fail(ws, 'bad_request');
-      if (!ws.id) return m.t === 'register' ? register(ws, m) : fail(ws, 'bad_request');
-      if (m.t === 'answer') answer(ws, m); // other types ignored, like §3
+      // An exception here (e.g. SQLite busy/full/IO error) would otherwise crash the whole process
+      // and drop every host; costing one connection is the right blast radius.
+      try {
+        if (!ws.id) return m.t === 'register' ? register(ws, m) : fail(ws, 'bad_request');
+        if (m.t === 'answer') answer(ws, m); // other types ignored, like §3
+      } catch (e) {
+        console.error('host message failed:', e.message);
+        ws.terminate();
+      }
     });
     ws.on('close', () => {
       clearTimeout(ws.regTimer);
+      const n = socketsPerIp.get(ws.ip) - 1;
+      n > 0 ? socketsPerIp.set(ws.ip, n) : socketsPerIp.delete(ws.ip);
       for (const sid of [...ws.sids]) settle(sid, 404, 'offline');
       if (ws.id && online.get(ws.id) === ws) {
         online.delete(ws.id);
@@ -288,6 +320,8 @@ export function createServer(cfg) {
     }
     iceLimit.prune();
     offerLimit.prune();
+    wsLimit.prune();
+    idLimit.prune();
   }, cfg.pingMs);
 
   async function close() {
@@ -298,6 +332,9 @@ export function createServer(cfg) {
     await new Promise((r) => {
       server.close(r);
       server.closeIdleConnections();
+      // A stalled upload would keep close() pending forever (then Docker SIGKILLs us before db.close()).
+      // The delay lets the 404s to pending viewers go out first.
+      setTimeout(() => server.closeAllConnections(), 2000).unref();
     });
     db.close();
   }

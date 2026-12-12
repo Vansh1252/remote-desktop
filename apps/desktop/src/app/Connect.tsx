@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { discover, errText, type Peer } from '../api';
 import { classify, fmtId, parseLink } from '../rtc';
 import { fmtWhen, peerAddress, type Device, type Recent, type Target } from './lib';
@@ -49,15 +49,16 @@ export default function ConnectPage({ connect, prefill, recent, setRecent, book,
   addDevice: (d: { name: string; address: string }) => void;
 }) {
   const [peers, setPeers] = useState<Peer[] | null>(null);
-  const [scanning, setScanning] = useState(false);
+  const [scanning, setScanning] = useState(true);
   const [scanErr, setScanErr] = useState('');
-  const [recentErr, setRecentErr] = useState(''); // e.g. an ID entry after the connection server was removed
-  const scan = useCallback(async () => {
-    setScanning(true);
-    setScanErr('');
-    try { setPeers(await discover()); } catch (e) { setScanErr(errText(e)); } finally { setScanning(false); }
-  }, []);
-  useEffect(() => { scan(); }, [scan]);
+  const [scanRun, setScanRun] = useState(0); // bumped by Refresh
+  useEffect(() => {
+    let stale = false; // left the page (or rescanned): drop this result
+    discover().then(p => { if (!stale) setPeers(p); }, e => { if (!stale) setScanErr(errText(e)); })
+      .finally(() => { if (!stale) setScanning(false); });
+    return () => { stale = true; };
+  }, [scanRun]);
+  const scan = () => { setScanning(true); setScanErr(''); setScanRun(n => n + 1); };
   const saved = (address: string) => book.some(d => d.address === address);
 
   return (
@@ -124,11 +125,10 @@ export default function ConnectPage({ connect, prefill, recent, setRecent, book,
                 )}
                 <button className="btn btn-quiet btn-icon" aria-label={`Remove ${fmtId(r.address)} from recent`} title="Remove"
                   onClick={() => setRecent(rs => rs.filter(x => x.address !== r.address))}><Icon name="x" size={15} /></button>
-                <button className="btn btn-sm" onClick={() => setRecentErr(connect(r) ?? '')}>Connect</button>
+                <button className="btn btn-sm" onClick={() => openDevice(r.address, r.name)}>Connect</button>
               </li>
             ))}
           </ul>
-          {recentErr && <p className="error" role="alert">{recentErr}</p>}
         </section>
       )}
     </div>

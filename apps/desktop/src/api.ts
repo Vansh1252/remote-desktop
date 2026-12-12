@@ -7,6 +7,9 @@ export type Perms = { control: boolean; clipboard: boolean; files: boolean };
 export type HostOptions = { device_name: string; password: string | null; require_approval: boolean; server: string | null };
 export type Via = 'lan' | 'internet';
 export type Online = { state: 'off' | 'connecting' | 'online' | 'error'; id: string | null; error: string | null };
+// expires_ms: unix ms when the host declines the request by itself.
+export type Pending = { name: string; ip: string; via: Via; expires_ms: number };
+export type HostSession = { name: string; ip: string; via: Via; since_ms: number; perms: Perms };
 export type HostStatus = {
   hosting: boolean;
   token: string;
@@ -14,17 +17,21 @@ export type HostStatus = {
   port: number;
   device_name: string;
   online: Online;
-  pending: { name: string; ip: string; via: Via } | null;
-  session: { name: string; ip: string; via: Via; since_ms: number; perms: Perms } | null;
+  pending: Pending | null;
+  session: HostSession | null;
 };
 export type Peer = { name: string; address: string; port: number };
 export type HostEvent =
-  | { kind: 'request'; name: string; ip: string; via: Via }
+  | ({ kind: 'request' } & Pending)
+  | { kind: 'request_closed' }
+  | { kind: 'stopped' }
   | { kind: 'connected'; name: string; ip: string; via: Via }
   | { kind: 'disconnected' }
   | { kind: 'chat'; text: string }
   | { kind: 'file'; name: string; path: string; size: number }
   | ({ kind: 'online' } & Online);
+// text: null when the clipboard's change counter still equals `since`, or it holds no text.
+export type Clip = { seq: number; text: string | null };
 
 export const startHosting = (opts: HostOptions) => invoke<HostStatus>('start_hosting', { opts });
 export const updateHostOptions = (opts: HostOptions) => invoke<void>('update_host_options', { opts });
@@ -36,15 +43,32 @@ export const setPermissions = (perms: Perms) => invoke<void>('set_permissions', 
 export const sendChat = (text: string) => invoke<void>('send_chat', { text });
 export const discover = () => invoke<Peer[]>('discover');
 export const deviceName = () => invoke<string>('device_name');
-export const clipboardRead = () => invoke<string>('clipboard_read');
+export const clipboardRead = (since: number | null) => invoke<Clip>('clipboard_read', { since });
 export const clipboardWrite = (text: string) => invoke<void>('clipboard_write', { text });
-export const saveScreenshot = (pngBase64: string) => invoke<string>('save_screenshot', { pngBase64 });
+// Raw bytes as the invoke body: no base64, no JSON.
+export const saveScreenshot = (png: Uint8Array) => invoke<string>('save_screenshot', png);
 export const openFolder = (which: 'received' | 'screenshots') => invoke<void>('open_folder', { which });
 export const onHostEvent = (f: (e: HostEvent) => void): Promise<UnlistenFn> => listen<HostEvent>('host-event', e => f(e.payload));
 
-export const DEFAULT_PORT = 8080;
 export const shareLink = (s: HostStatus, addr: string) =>
   `http://${addr.includes(':') ? `[${addr}]` : addr}:${s.port}/?token=${s.token}`;
 export const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+// ---- Limits and presets from docs/PROTOCOL.md. host/ has the same numbers: change both together. ----
+export const DEFAULT_PORT = 8080; // §1 (the host takes the first free port in 8080–8089)
+export const APPROVAL_S = 30; // §1: a request nobody answers is declined after this
+export const MAX_MSG = 262144; // §3: serialized UTF-8 bytes per data-channel message
+export const MAX_CHAT = 4096; // §3: chat text, UTF-8 bytes
+export const FILE_CHUNK = 16384; // §3: binary file chunk
+
 export type Quality = 'quality' | 'balanced' | 'speed';
+// §3, best first: the auto-downgrade steps down this list.
+export const QUALITIES: { q: Quality; label: string; hint: string }[] = [
+  { q: 'quality', label: 'Best quality', hint: '12 Mbps, 30 fps. Sharpest text.' },
+  { q: 'balanced', label: 'Balanced', hint: '6 Mbps, 30 fps' },
+  { q: 'speed', label: 'Fastest', hint: '2.5 Mbps, 20 fps. For slow networks.' },
+];
+
+export const utf8Len = (s: string) => new TextEncoder().encode(s).length;
+// §3: check the serialized message, not the raw text: JSON escaping can grow text up to 6x.
+export const fitsMsg = (m: object) => utf8Len(JSON.stringify(m)) <= MAX_MSG;

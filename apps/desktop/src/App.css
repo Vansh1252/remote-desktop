@@ -282,15 +282,24 @@ input[type="checkbox"] { accent-color: var(--live); width: 16px; height: 16px; m
 }
 .chat-btn[aria-pressed="true"] .badge { background: var(--alarm); color: #fff; }
 
-.chat {
+/* ---- chat (host banner: .chat-float; viewer: .rv-panel) ---- */
+.chat { min-height: 0; display: flex; flex-direction: column; background: var(--panel); }
+.chat-float {
   position: fixed; z-index: 15; right: 16px; top: 76px; width: 340px; height: min(460px, calc(100vh - 100px));
-  display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow); overflow: hidden;
+  border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow); overflow: hidden;
 }
 .chat-head { display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 14px; border-bottom: 1px solid var(--line); }
-.chat-log { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 6px; padding: 12px; }
-.bubble { align-self: flex-start; max-width: 85%; padding: 7px 11px; border-radius: 12px 12px 12px 4px; background: var(--raise); overflow-wrap: anywhere; white-space: pre-wrap; }
+.chat-head h2 { flex: 1; min-width: 0; font-size: 15px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-log { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 12px; list-style: none; }
+.chat-empty { color: var(--muted); text-align: center; padding: 24px 12px; max-width: 30ch; align-self: center; }
+.bubble { align-self: flex-start; max-width: 85%; padding: 7px 11px; border-radius: 12px 12px 12px 4px; background: var(--raise); }
 .bubble.me { align-self: flex-end; border-radius: 12px 12px 4px 12px; background: var(--text); color: var(--on-primary); }
-.chat-send { display: flex; gap: 8px; padding: 10px; border-top: 1px solid var(--line); }
+.bubble p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.bubble time { display: block; margin-top: 2px; font-size: 11px; opacity: .7; }
+.chat-send { display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 8px; padding: 10px; border-top: 1px solid var(--line); }
+.chat-send textarea { min-height: 0; max-height: 160px; resize: none; field-sizing: content; }
+.chat-note { grid-column: 1 / -1; font-size: 12.5px; color: var(--muted); }
+.chat-note.error { color: var(--error); }
 
 /* ---- connection request ---- */
 .modal {
@@ -316,6 +325,9 @@ input[type="checkbox"] { accent-color: var(--live); width: 16px; height: 16px; m
   border-radius: 10px; box-shadow: var(--shadow); animation: slide .2s ease-out;
 }
 .toast-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.toast-detail { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; overflow-wrap: normal; }
+/* While viewing, the right edge belongs to the chat/files panel. */
+.viewer-wrap ~ .toasts { left: 16px; right: auto; align-items: flex-start; }
 .toast-error { border-left-color: var(--error); }
 .toast-alarm { border-left-color: var(--alarm); }
 .toast-live { border-left-color: var(--live); }

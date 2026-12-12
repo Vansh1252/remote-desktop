@@ -1,8 +1,16 @@
 # RemoteDesk connection server + TURN relay + TLS. Run from this directory: docker compose up -d
+
+# Docker's default json-file log driver never rotates: cap it so logs can't fill the disk.
+x-logging: &logging
+  options:
+    max-size: 10m
+    max-file: "3"
+
 services:
   server:
     build: ../server
     restart: unless-stopped
+    logging: *logging
     environment:
       TRUST_PROXY: "1" # only Caddy can reach it (no published port)
       STUN_URLS: stun:${DOMAIN}:3478
@@ -14,6 +22,7 @@ services:
   caddy:
     image: caddy:2
     restart: unless-stopped
+    logging: *logging
     # Gets a Let's Encrypt cert for DOMAIN and proxies HTTP + WebSocket, setting X-Forwarded-For.
     command: caddy reverse-proxy --from ${DOMAIN:?set DOMAIN in .env} --to server:8090
     ports:
@@ -25,6 +34,7 @@ services:
   coturn:
     image: coturn/coturn:4
     restart: unless-stopped
+    logging: *logging
     # Host networking: publishing thousands of relay ports through Docker's proxy is slow.
     network_mode: host
     # Root only to read Caddy's cert (0600); coturn drops to nobody after start-up.
@@ -40,8 +50,14 @@ services:
       - --use-auth-secret
       - --static-auth-secret=${TURN_SECRET}
       - --realm=${DOMAIN}
+      # Every ICE agent allocates a relay per TURN URL while gathering; a small range runs out fast.
       - --min-port=49152
-      - --max-port=49999
+      - --max-port=65535
+      # /ice hands credentials to anyone, so cap what one credential can do. WebRTC never uses TCP
+      # relay (RFC 6062): turning it off stops the box being a general-purpose TCP proxy.
+      - --no-tcp-relay
+      - --max-bps=2000000 # bytes/s per session, ~16 Mbit/s: above the 12 Mbps "quality" preset
+      - --user-quota=12 # concurrent allocations per credential
       - --no-cli
       - --no-multicast-peers
       - --proc-user=nobody

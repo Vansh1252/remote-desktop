@@ -1,6 +1,17 @@
 // Framework-free WebRTC viewer: video in, input + control messages over the 'input' data channel.
 // Wire protocol: docs/PROTOCOL.md §1 and §3; internet (by device ID) via the connection server, §5. v1 hosts (no `hello`) still get video + input.
-import type { Perms, Quality } from './api';
+// '.ts' extension: rtc.test.ts runs this file directly in node.
+import { DEFAULT_PORT, QUALITIES, type Perms, type Quality } from './api.ts';
+
+const WAITING_AFTER_MS = 800; // an answer slower than this means the host user is being asked
+const GATHER_MS = { lan: 2000, id: 5000 }; // non-trickle ICE gathering; TURN allocations take a few round trips
+const ICE_RECOVER_MS = 5000; // 'disconnected' ICE often recovers by itself
+const ICE_FETCH_TIMEOUT_MS = 10000; // a hung connection server must not hang "Connecting…"
+// The host holds the POST up to APPROVAL_S while its user decides; the connection server gives up at 45 s with a 504.
+const ANSWER_TIMEOUT_MS = { lan: 45000, id: 50000 };
+const STATS_MS = 1000;
+const POOR_LOSS_PCT = 5; // above this the link is 'poor'
+const DOWNGRADE_TICKS = 3; // stats ticks of poor loss in a row before stepping quality down
 
 export type Stats = {
   width: number; height: number; fps: number; kbps: number;
@@ -11,7 +22,8 @@ export type Route = 'direct' | 'relayed' | '';
 // Where to connect: a host on the LAN (§1), or a device ID behind a connection server (§5).
 export type Endpoint = { kind: 'lan'; address: string } | { kind: 'id'; id: string; server: string };
 export type Monitor = { i: number; name: string; w: number; h: number; primary: boolean };
-export type Hello = { t: 'hello'; v: number; name: string; monitors: Monitor[]; monitor: number; quality: Quality; perms: Perms };
+// resume: single-use token for reconnecting without a new approval (§1); absent on older hosts.
+export type Hello = { t: 'hello'; v: number; name: string; monitors: Monitor[]; monitor: number; quality: Quality; perms: Perms; resume?: string };
 export type HostMsg =
   | Hello
   | { t: 'perms'; perms: Perms }
@@ -48,18 +60,26 @@ export function fromNorm(x: number, y: number, ew: number, eh: number, vw: numbe
 // Pure: link health for the status dot. LAN is normally a few ms and ~0% loss.
 export function linkQuality(s: Pick<Stats, 'rtt' | 'lossPct'>): 'good' | 'fair' | 'poor' {
   const rtt = s.rtt ?? 0;
-  if (rtt > 250 || s.lossPct > 5) return 'poor';
+  if (rtt > 250 || s.lossPct > POOR_LOSS_PCT) return 'poor';
   if (rtt > 100 || s.lossPct > 1) return 'fair';
   return 'good';
 }
 
-// "192.168.1.5", "pc.local:9000", "http://x:8080/..." -> "http://host:port" (port defaults to 8080). Throws on garbage.
+// Pure: auto-downgrade, fed one stats tick at a time. `streak` counts poor-loss ticks in a row; after
+// DOWNGRADE_TICKS of them `down` is the next lower preset (null when already at the lowest).
+export function adaptQuality(streak: number, lossPct: number, q: Quality): { streak: number; down: Quality | null } {
+  if (lossPct <= POOR_LOSS_PCT) return { streak: 0, down: null };
+  if (streak + 1 < DOWNGRADE_TICKS) return { streak: streak + 1, down: null };
+  return { streak: 0, down: QUALITIES[QUALITIES.findIndex(x => x.q === q) + 1]?.q ?? null };
+}
+
+// "192.168.1.5", "pc.local:9000", "http://x:8080/..." -> "http://host:port" (port defaults to DEFAULT_PORT). Throws on garbage.
 export function baseUrl(address: string): string {
   let a = address.trim();
   if (!a) throw new Error('Enter an address');
   if (!/^https?:\/\//i.test(a)) a = 'http://' + (a.split(':').length > 2 && !a.includes('[') ? `[${a}]` : a);
   const u = new URL(a);
-  if (!u.port) u.port = '8080';
+  if (!u.port) u.port = String(DEFAULT_PORT);
   return u.origin;
 }
 
@@ -115,7 +135,7 @@ type Opts = {
 
 export type Session = {
   send(m: object): boolean;
-  sendBinary(b: ArrayBuffer): boolean;
+  sendBinary(b: Uint8Array<ArrayBuffer>): boolean;
   isOpen(): boolean;
   /** Resolves once the channel's send buffer is at or below `max` bytes; rejects if the channel closes. */
   drain(max: number): Promise<void>;
@@ -127,9 +147,9 @@ export type Session = {
   close(): void;
 };
 
-// Keys typed into our own UI (chat box, menus, toolbar) must never reach the remote.
+// Keys typed into our own UI (chat box, toasts, menus, toolbar) must never reach the remote.
 const isLocal = (t: EventTarget | null) =>
-  t instanceof Element && !!t.closest('input, textarea, select, [contenteditable="true"], .rv-local');
+  t instanceof Element && !!t.closest('input, textarea, select, button, [contenteditable="true"], .rv-local');
 
 export function connect(o: Opts): Session {
   const { video, stage } = o;
@@ -143,13 +163,27 @@ export function connect(o: Opts): Session {
   let statsTimer = 0, dropTimer = 0, finished = false, input = true;
   let lastBytes = 0, lastTs = 0, lastLost = 0, lastRecv = 0;
 
-  const send = (m: object) => { if (dc.readyState !== 'open') return false; dc.send(JSON.stringify(m)); return true; };
+  // dc.send throws when the channel isn't open or the message is over MAX_MSG (callers that can be that big check fitsMsg first).
+  const trySend = (f: () => void) => { try { f(); return true; } catch { return false; } };
+  const send = (m: object) => trySend(() => dc.send(JSON.stringify(m)));
   const state = (p: Phase) => { if (!signal.aborted && !finished) o.onState(p); };
+  // Declared before fail(): it can run synchronously inside connect() (e.g. a bad address).
+  let pendingMove: object | null = null, rafId = 0, dragging = false;
+  const releaseAll = () => { dragging = false; send({ t: 'release_all' }); };
+  // Stops input, timers and the connection. A failed session must be fully dead: if ICE recovered
+  // behind the failure cover, keystrokes would otherwise still reach the host.
+  const teardown = () => {
+    releaseAll();
+    ac.abort(); // removes every input listener (they're registered with this signal)
+    clearInterval(statsTimer); clearTimeout(dropTimer);
+    cancelAnimationFrame(rafId);
+    pc.close();
+  };
   // First failure wins; later events from this dead session are ignored.
   const fail = (f: Failure) => {
     if (signal.aborted || finished) return;
     finished = true;
-    clearInterval(statsTimer); clearTimeout(dropTimer);
+    teardown();
     o.onState('failed', f);
   };
 
@@ -163,10 +197,10 @@ export function connect(o: Opts): Session {
     if (s === 'connected') {
       state('connected');
       clearInterval(statsTimer);
-      statsTimer = window.setInterval(updateStats, 1000);
+      statsTimer = window.setInterval(updateStats, STATS_MS);
     } else if (s === 'disconnected') {
       state('interrupted');
-      dropTimer = window.setTimeout(() => fail({ kind: 'network' }), 5000); // ICE may recover by itself
+      dropTimer = window.setTimeout(() => fail({ kind: 'network' }), ICE_RECOVER_MS);
     } else if (s === 'failed') fail({ kind: 'network' });
   };
   dc.onmessage = e => {
@@ -189,7 +223,7 @@ export function connect(o: Opts): Session {
         // (no local description), so setConfiguration still applies to this connection.
         let iceServers: RTCIceServer[];
         try {
-          const r = await fetch(`${to.server}/ice`, { signal: AbortSignal.timeout(10000) }); // a hung server must not hang "Connecting…"
+          const r = await fetch(`${to.server}/ice`, { signal: AbortSignal.timeout(ICE_FETCH_TIMEOUT_MS) });
           if (!r.ok) throw new Error();
           iceServers = (await r.json()).iceServers;
           if (!Array.isArray(iceServers)) throw new Error();
@@ -201,16 +235,14 @@ export function connect(o: Opts): Session {
       await pc.setLocalDescription(await pc.createOffer());
       await new Promise<void>(res => {
         if (pc.iceGatheringState === 'complete') return res();
-        // Non-trickle: wait for candidates. TURN allocations take a few round trips over the internet.
-        const t = setTimeout(res, internet ? 5000 : 2000);
+        const t = setTimeout(res, GATHER_MS[to.kind]);
         pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); res(); } });
       });
       if (signal.aborted) return;
-      // The host holds the POST open (up to 30 s) while its user decides; a slow answer means "waiting".
-      // The connection server gives up after 45 s with a 504, so let that arrive before aborting ourselves.
       const fc = new AbortController();
       signal.addEventListener('abort', () => fc.abort());
-      const waitT = setTimeout(() => state('waiting'), 800), killT = setTimeout(() => fc.abort(), internet ? 50000 : 45000);
+      const waitT = setTimeout(() => state('waiting'), WAITING_AFTER_MS);
+      const killT = setTimeout(() => fc.abort(), ANSWER_TIMEOUT_MS[to.kind]);
       let r: Response;
       try {
         r = await fetch(url, {
@@ -237,7 +269,8 @@ export function connect(o: Opts): Session {
 
   async function updateStats() {
     const rep = await pc.getStats();
-    let v: any = null, pair: any = null, selId: string | null = null;
+    // Casts keep TS from narrowing these to `null`: it can't see the assignments inside forEach.
+    let v = null as RTCInboundRtpStreamStats | null, pair = null as RTCIceCandidatePairStats | null, selId = null as string | null;
     rep.forEach(s => {
       if (s.type === 'inbound-rtp' && s.kind === 'video') v = s;
       if (s.type === 'transport' && s.selectedCandidatePairId) selId = s.selectedCandidatePairId;
@@ -246,12 +279,13 @@ export function connect(o: Opts): Session {
     if (!pair) rep.forEach(s => { if (s.type === 'candidate-pair' && s.state === 'succeeded' && (s.nominated || !pair)) pair = s; });
     let kbps = 0, lossPct = 0;
     if (v) {
-      const dl = (v.packetsLost || 0) - lastLost, dr = (v.packetsReceived || 0) - lastRecv;
+      const bytes = v.bytesReceived ?? 0, lost = v.packetsLost ?? 0, recv = v.packetsReceived ?? 0;
+      const dl = lost - lastLost, dr = recv - lastRecv;
       if (lastTs) {
-        kbps = Math.round((v.bytesReceived - lastBytes) * 8 / (v.timestamp - lastTs));
+        kbps = Math.round((bytes - lastBytes) * 8 / (v.timestamp - lastTs));
         lossPct = dl + dr > 0 ? Math.max(0, dl) * 100 / (dl + dr) : 0;
       }
-      lastBytes = v.bytesReceived; lastTs = v.timestamp; lastLost = v.packetsLost || 0; lastRecv = v.packetsReceived || 0;
+      lastBytes = bytes; lastTs = v.timestamp; lastLost = lost; lastRecv = recv;
     }
     if (signal.aborted) return;
     o.onStats({
@@ -263,7 +297,6 @@ export function connect(o: Opts): Session {
   }
 
   // ---- mouse ----
-  let pendingMove: object | null = null, rafId = 0, dragging = false;
   const on = { signal };
   const norm = (e: MouseEvent) => {
     const r = video.getBoundingClientRect();
@@ -321,7 +354,6 @@ export function connect(o: Opts): Session {
   window.addEventListener('keyup', onKey, on);
 
   // ---- release on focus loss / leave ----
-  const releaseAll = () => { dragging = false; send({ t: 'release_all' }); };
   window.addEventListener('blur', releaseAll, on);
   stage.addEventListener('blur', releaseAll, on); // focus moved into our UI: keyups won't reach the remote
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') releaseAll(); }, on);
@@ -330,7 +362,7 @@ export function connect(o: Opts): Session {
 
   return {
     send,
-    sendBinary: b => { if (dc.readyState !== 'open') return false; dc.send(b); return true; },
+    sendBinary: b => trySend(() => dc.send(b)),
     isOpen: () => dc.readyState === 'open',
     drain: max => new Promise<void>((res, rej) => {
       const check = () => {
@@ -349,12 +381,8 @@ export function connect(o: Opts): Session {
       [...codes].reverse().forEach(code => send({ t: 'key', code, down: false }));
     },
     close() {
-      releaseAll();
-      ac.abort();
-      clearInterval(statsTimer); clearTimeout(dropTimer);
-      cancelAnimationFrame(rafId);
+      teardown();
       subs.clear();
-      pc.close();
       video.srcObject = null;
     },
   };

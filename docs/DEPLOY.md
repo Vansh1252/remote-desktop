@@ -11,7 +11,8 @@ host anywhere by its 9-digit ID. `deploy/docker-compose.yml` runs three containe
 
 ## 1. DNS
 
-Create an `A` record (plus `AAAA` if the VPS has IPv6) for your hostname, e.g.
+Create an `A` record for your hostname (IPv4 only: don't add an `AAAA` record. The rate limits key on
+the client address, and one IPv6 client controls billions of addresses), e.g.
 `connect.example.com`, pointing at the VPS. Wait until `dig +short connect.example.com` shows the
 VPS IP. Caddy can't get a certificate before this works.
 
@@ -24,7 +25,7 @@ Open these ports on the VPS and in your cloud provider's firewall:
 | 80, 443 | TCP | Caddy (80 is needed for the Let's Encrypt challenge and redirects to HTTPS) |
 | 3478 | UDP + TCP | STUN/TURN |
 | 5349 | TCP | TURN over TLS (gets through networks that only allow TLS) |
-| 49152–49999 | UDP | TURN relay ports |
+| 49152–65535 | UDP | TURN relay ports |
 
 With `ufw`:
 
@@ -32,7 +33,7 @@ With `ufw`:
 sudo ufw allow 22/tcp
 sudo ufw allow 80,443,3478,5349/tcp
 sudo ufw allow 3478/udp
-sudo ufw allow 49152:49999/udp
+sudo ufw allow 49152:65535/udp
 sudo ufw enable
 ```
 
@@ -42,6 +43,7 @@ On a fresh Ubuntu VPS:
 
 ```sh
 curl -fsSL https://get.docker.com | sudo sh
+sudo usermod -aG docker $USER && newgrp docker   # run docker (and the cron job below) without sudo
 git clone <your repo url> remotedesk && cd remotedesk/deploy
 cp .env.example .env
 sed -i "s/^TURN_SECRET=.*/TURN_SECRET=$(openssl rand -hex 32)/" .env
@@ -54,6 +56,9 @@ it never leaves the VPS. Clients get credentials that expire after 24 hours.
 If the VPS sits behind 1:1 NAT (AWS, GCP, Azure: the public IP isn't on the network interface), add
 `--external-ip=<public ip>/<private ip>` to the `coturn` command in `docker-compose.yml`.
 
+Also add `--denied-peer-ip=<the VPS's public ip>` there. Without it, a TURN client can relay to the
+VPS itself, reaching services the firewall is meant to hide (the relay connects from inside).
+
 ## 4. Start
 
 ```sh
@@ -63,10 +68,11 @@ docker compose restart coturn    # coturn reads the TLS cert only at start-up
 ```
 
 coturn uses Caddy's certificate for TURN over TLS on port 5349. When Caddy renews it (about every
-60 days), coturn must be restarted again. A monthly cron job does this:
+60 days, starting 30 days before expiry), coturn must be restarted to pick it up. A weekly cron job does
+this (it drops relayed sessions for a moment, so it runs at 04:00 on Mondays):
 
 ```sh
-( crontab -l 2>/dev/null; echo "0 4 1 * * cd $PWD && docker compose restart coturn" ) | crontab -
+( crontab -l 2>/dev/null; echo "0 4 * * 1 cd $PWD && docker compose restart coturn" ) | crontab -
 ```
 
 Plain TURN on 3478 keeps working without this. Only TURN over TLS on 5349 needs the current cert.
@@ -88,16 +94,25 @@ session code or password.
 
 ## Operations
 
-- **Data**: the only state is the SQLite DB (device IDs and key hashes) in the `data` volume. Back it
-  up with `docker compose cp server:/data/remotedesk.db ./backup.db`. If it's lost, hosts get new IDs.
+- **Data**: the only state is the SQLite DB (device IDs and key hashes) in the `data` volume. It runs
+  in WAL mode, so recent rows live in `remotedesk.db-wal` too: back up the whole folder, with the
+  server stopped:
+  `docker compose stop server && docker compose cp server:/data ./backup-$(date +%F) && docker compose start server`.
+  If the DB is lost, hosts get new IDs.
 - **Update**: `git pull && docker compose up -d --build`. On SIGTERM the server closes all host
   connections, and hosts reconnect on their own.
 - **Logs**: `docker compose logs server` shows hosts coming online and going offline. Keys and
-  tokens are never logged.
+  tokens are never logged. Each container keeps at most 3 × 10 MB of logs.
+- **Abuse limits** (env on the `server` service): `WS_PER_MIN` (60) new host connections and
+  `NEW_IDS_PER_HOUR` (30) new device IDs per IP; 200 open host connections per IP; 20 offers/min and
+  30 `/ice`/min per IP. coturn caps each TURN credential at 12 allocations and ~16 Mbit/s.
 - **Scaling**: one process holds every host WebSocket in memory, so the server runs as a single
   instance. A small VPS handles thousands of hosts because media never passes through it. To run
   several instances, the online-host map and offer routing would have to move to a shared
   registry or pub/sub (for example Redis). This spot is marked `ponytail:` in `server/src/app.js`.
+  What breaks first at very large scale (~100k hosts) is the reconnect wave after a restart: every
+  host re-registers within ~30 s; each costs one indexed SELECT (no writes), so plan for it before
+  then. Heartbeats are one pass over all sockets every 30 s.
   The bandwidth cost is in coturn, and only for sessions that can't connect directly.
 
 ## Local development (no Docker)

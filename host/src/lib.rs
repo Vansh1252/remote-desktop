@@ -1,57 +1,71 @@
 mod capture;
+mod discovery;
+mod files;
 mod input;
 mod relay;
+mod signal;
 
-use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs, UdpSocket};
-use std::path::{Path, PathBuf};
+use std::collections::VecDeque;
+use std::io::Write;
+use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rtc::interceptor::Registry;
+use rtc::interceptor::{Attribute, Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket};
 use rtc::media::Sample;
 use rtc::peer_connection::configuration::media_engine::MIME_TYPE_H264;
 use rtc::peer_connection::configuration::setting_engine::{SctpMaxMessageSize, SettingEngineBuilder};
+use rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
+use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
     RtpCodecKind,
 };
+use rtc::sansio::Protocol;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc as tmpsc};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::media_stream::MediaStreamTrack;
-use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
+use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
     RTCConfigurationBuilder, RTCIceGatheringState, RTCIceServer, RTCPeerConnectionState,
     RTCSessionDescription, register_default_interceptors,
 };
+use webrtc::rtp_transceiver::RtpSender;
 
+pub use discovery::discover;
+pub use files::received_dir;
+use files::{Incoming, create_unique, file_done, sanitize};
 use input::Rect;
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub const DEFAULT_PORT: u16 = 8080;
 pub const DISCOVERY_PORT: u16 = 8081;
-const PROBE: &[u8] = b"REMOTEDESK?";
-const RELEASE_ALL: &str = r#"{"t":"release_all"}"#;
-const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_FAILS: u32 = 5;
-const LOCKOUT: Duration = Duration::from_secs(60);
+/// How long `discover` listens for replies (PROTOCOL §2).
+pub const DISCOVER_TIMEOUT: Duration = Duration::from_millis(1200);
 const MAX_FILE: u64 = 4 << 30;
 const MAX_CHAT: usize = 4096;
-/// Data channel messages top out at 256 KB (the SCTP max-message-size we advertise, and Chrome's).
-const MAX_CLIP: usize = 200_000;
-/// SDP offer cap, for the HTTP body and the relayed `sdp` alike.
-const MAX_BODY: usize = 64 * 1024;
+/// Device and viewer names, in characters.
+const MAX_NAME: usize = 64;
+/// Every data channel message, as serialized UTF-8 (PROTOCOL §3; the SCTP max-message-size we
+/// advertise, and Chrome's).
+const MAX_MSG: usize = 256 * 1024;
 /// Non-trickle answers wait for gathering; an unreachable STUN/TURN server must not stall the viewer.
 const GATHER_TIMEOUT: Duration = Duration::from_secs(5);
-static INDEX: &str = include_str!("../static/index.html");
+/// Encoded frames waiting for the network; capture blocks (and so drops frames) beyond this.
+const FRAME_QUEUE: usize = 8;
+/// Host pointer poll: ≤ 30 cursor messages per second.
+const CURSOR_EVERY: Duration = Duration::from_millis(33);
+/// Host clipboard poll, in cursor ticks (~500 ms).
+const CLIP_EVERY_TICKS: u64 = 15;
+/// Interceptor slot for KeyframeRequests: after every built-in one (the highest is 13_000), so they
+/// have all seen the RTCP first.
+const KEYFRAME_SLOT: usize = 14_000;
 
 // ---- public types (serde shapes are the PROTOCOL.md §4 contract) ----
 
@@ -104,11 +118,14 @@ pub struct Online {
     pub error: Option<String>,
 }
 
+/// A viewer waiting for the host user's Accept/Decline.
 #[derive(Serialize, Clone, Debug)]
-pub struct Request {
+pub struct ApprovalRequest {
     pub name: String,
     pub ip: String,
     pub via: Via,
+    /// When the request is declined by itself (unix ms).
+    pub expires_ms: u64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -130,7 +147,11 @@ pub struct Peer {
 #[derive(Serialize, Clone, Debug)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HostEvent {
-    Request { name: String, ip: String, via: Via },
+    Request { name: String, ip: String, via: Via, expires_ms: u64 },
+    /// The pending request ended: answered, timed out, or the host stopped.
+    RequestClosed,
+    /// Sharing stopped outside the UI. Only the embedder emits this; the engine never does.
+    Stopped,
     Connected { name: String, ip: String, via: Via },
     Disconnected,
     Chat { text: String },
@@ -143,14 +164,33 @@ pub fn device_name() -> String {
     std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or("This PC".into())
 }
 
-/// Where received files go: `Downloads\RemoteDesk`.
-pub fn received_dir() -> PathBuf {
-    dirs::download_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("Downloads")).join("RemoteDesk")
+/// `s` without control characters or the invisible format characters that change how text reads
+/// (a right-to-left override shows "invoice\u{202E}fdp.exe" as "invoiceexe.pdf"), at most `max` chars.
+fn clean(s: &str, max: usize) -> String {
+    let format = |c: char| matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}');
+    s.chars().filter(|&c| !c.is_control() && !format(c)).take(max).collect()
 }
 
-/// Host clipboard as text ("" if empty or not text).
-pub fn clipboard_text() -> String {
-    arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default()
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Host clipboard text (None if empty of text).
+pub fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok()
+}
+
+/// The clipboard's change counter, so pollers read the text only after it changed. None where the
+/// OS has no cheap counter: read every time.
+pub fn clipboard_seq() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        // SAFETY: no arguments or preconditions. 0 means the counter is unavailable.
+        let n = unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+        (n != 0).then_some(n)
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 pub fn set_clipboard_text(text: &str) -> Result<(), String> {
@@ -161,7 +201,7 @@ pub fn set_clipboard_text(text: &str) -> Result<(), String> {
 
 struct Pending {
     id: u64,
-    req: Request,
+    req: ApprovalRequest,
     tx: mpsc::Sender<bool>,
 }
 
@@ -172,23 +212,25 @@ struct Shared {
     perms: Mutex<Perms>,
     pending: Mutex<Option<Pending>>,
     session: Mutex<Option<Arc<Live>>>,
-    limiter: Mutex<Limiter>,
+    limiter: Mutex<signal::Limiter>,
+    resumes: Mutex<signal::Resumes>,
     online: Mutex<Online>,
     kick: Notify,
-    input: mpsc::Sender<(String, Rect)>,
+    input: mpsc::Sender<(input::Msg, Rect)>,
     on_event: Box<dyn Fn(HostEvent) + Send + Sync>,
 }
 
 impl Shared {
-    fn new(token: String, port: u16, opts: HostOptions, on_event: Box<dyn Fn(HostEvent) + Send + Sync>, input: mpsc::Sender<(String, Rect)>) -> Self {
+    fn new(token: String, port: u16, opts: HostOptions, perms: Perms, on_event: Box<dyn Fn(HostEvent) + Send + Sync>, input: mpsc::Sender<(input::Msg, Rect)>) -> Self {
         Shared {
             token,
             port,
             opts: Mutex::new(opts),
-            perms: Mutex::default(),
+            perms: Mutex::new(perms),
             pending: Mutex::default(),
             session: Mutex::default(),
             limiter: Mutex::default(),
+            resumes: Mutex::default(),
             online: Mutex::default(),
             kick: Notify::new(),
             input,
@@ -209,7 +251,7 @@ impl Shared {
     }
 
     fn release_all(&self) {
-        _ = self.input.send((RELEASE_ALL.into(), Rect::default()));
+        _ = self.input.send((input::Msg::ReleaseAll, Rect::default()));
     }
 
     fn set_online(&self, o: Online) {
@@ -231,25 +273,34 @@ struct Live {
     quality: AtomicUsize,
     rect: Mutex<Rect>,
     stop: AtomicBool,
+    /// The viewer asked for a keyframe (RTCP PLI/FIR): capture encodes the next frame as an IDR.
+    want_idr: AtomicBool,
     /// Last clipboard text seen or set by the viewer, so we don't echo it back.
     last_clip: Mutex<String>,
+    /// This session's resume token (`hello.resume`); registered in `Shared::resumes` once connected.
+    resume: String,
+    /// The resume token this session was accepted with, used up when it connects.
+    resumed_with: Option<String>,
 }
 
 impl Live {
-    fn new(Request { name, ip, via }: Request, monitor: usize) -> Self {
+    fn new(ApprovalRequest { name, ip, via, .. }: ApprovalRequest, monitor: usize) -> Self {
         let (out, rx) = tmpsc::unbounded_channel();
         Live {
             name,
             ip,
             via,
-            since_ms: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
+            since_ms: now_ms(),
             out,
             out_rx: Mutex::new(Some(rx)),
             monitor: AtomicUsize::new(monitor),
             quality: AtomicUsize::new(capture::DEFAULT_QUALITY),
             rect: Mutex::default(),
             stop: AtomicBool::new(false),
+            want_idr: AtomicBool::new(false),
             last_clip: Mutex::default(),
+            resume: format!("{:032x}", rand::random::<u128>()),
+            resumed_with: None,
         }
     }
 
@@ -257,6 +308,11 @@ impl Live {
     fn send(&self, v: Value) {
         _ = self.out.send(v.to_string());
     }
+}
+
+/// `{"t":"clip"}` for `text`, unless it is over MAX_MSG once serialized (escaping can grow text a lot).
+fn clip_msg(text: &str) -> Option<String> {
+    Some(json!({"t": "clip", "text": text}).to_string()).filter(|m| m.len() <= MAX_MSG)
 }
 
 /// Ends a session: stop capture, release held keys, clear it from `Shared` and tell the embedder.
@@ -267,6 +323,8 @@ impl Drop for Guard {
         let Guard(sh, live) = self;
         live.stop.store(true, Ordering::Relaxed);
         sh.release_all();
+        // A kicked session's token is already revoked; one that dropped gets its grace period.
+        sh.resumes.lock().unwrap().ended(&live.resume, Instant::now());
         let mine = {
             let mut s = sh.session.lock().unwrap();
             let mine = s.as_ref().is_some_and(|l| Arc::ptr_eq(l, live));
@@ -277,50 +335,6 @@ impl Drop for Guard {
         };
         if mine {
             sh.emit(HostEvent::Disconnected);
-        }
-    }
-}
-
-// ---- auth ----
-
-#[derive(Debug, PartialEq)]
-enum Auth {
-    Code,
-    Password,
-}
-
-/// Length leaks, contents don't: no early exit on the first differing byte.
-fn ct_eq(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-fn check_secret(secret: &str, token: &str, password: Option<&str>) -> Option<Auth> {
-    let code = ct_eq(secret, token);
-    let pw = password.is_some_and(|p| ct_eq(secret, p));
-    if pw {
-        Some(Auth::Password)
-    } else if code {
-        Some(Auth::Code)
-    } else {
-        None
-    }
-}
-
-/// Wrong secrets per IP: (count, window start). The 5th failure restarts the clock as a 60 s lockout.
-#[derive(Default)]
-struct Limiter(HashMap<IpAddr, (u32, Instant)>);
-
-impl Limiter {
-    fn blocked(&self, ip: IpAddr, now: Instant) -> bool {
-        self.0.get(&ip).is_some_and(|&(n, t)| n >= MAX_FAILS && now.duration_since(t) < LOCKOUT)
-    }
-
-    fn fail(&mut self, ip: IpAddr, now: Instant) {
-        self.0.retain(|_, (_, t)| now.duration_since(*t) < LOCKOUT);
-        let e = self.0.entry(ip).or_insert((0, now));
-        e.0 += 1;
-        if e.0 == MAX_FAILS {
-            e.1 = now;
         }
     }
 }
@@ -340,17 +354,11 @@ pub fn validate_options(mut opts: HostOptions) -> Result<HostOptions, String> {
             return Err("server must be an http:// or https:// URL".into());
         }
     }
-    opts.device_name = opts.device_name.trim().chars().take(64).collect();
+    opts.device_name = clean(opts.device_name.trim(), MAX_NAME).trim().to_owned();
     if opts.device_name.is_empty() {
         opts.device_name = device_name();
     }
     Ok(opts)
-}
-
-/// Query parameter, url-decoded (`+` = space, as URLSearchParams encodes it).
-fn param(query: &str, key: &str) -> Option<String> {
-    let v = query.split('&').find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v))?;
-    Some(percent_encoding::percent_decode_str(&v.replace('+', " ")).decode_utf8_lossy().into_owned())
 }
 
 // ---- WebRTC ----
@@ -375,10 +383,59 @@ fn ice_servers(v: &Value) -> Vec<RTCIceServer> {
         .collect()
 }
 
+/// Passes the viewer's keyframe requests (RTCP PLI/FIR) up to the session, which answers with an
+/// IDR. webrtc-rs ends inbound RTCP at the end of the interceptor chain unless an interceptor marks
+/// it `DeliverToApplication`; this one sits last (KEYFRAME_SLOT) and marks only keyframe requests.
+#[derive(Default)]
+struct KeyframeRequests {
+    read: VecDeque<TaggedPacket>,
+    write: VecDeque<TaggedPacket>,
+}
+
+impl Protocol<TaggedPacket, TaggedPacket, ()> for KeyframeRequests {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = rtc::shared::error::Error;
+    type Time = Instant;
+
+    fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
+        if let Packet::Rtcp(packets) = &mut msg.message.packet {
+            packets.retain(|p| p.as_any().is::<PictureLossIndication>() || p.as_any().is::<FullIntraRequest>());
+            if packets.is_empty() {
+                return Ok(()); // reports, NACKs...: the interceptors before us already acted on them
+            }
+            msg.message.add(Attribute::DeliverToApplication);
+        }
+        self.read.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_read(&mut self) -> Option<TaggedPacket> {
+        self.read.pop_front()
+    }
+
+    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        self.write.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_write(&mut self) -> Option<TaggedPacket> {
+        self.write.pop_front()
+    }
+}
+
+impl Interceptor for KeyframeRequests {
+    fn bind_local_stream(&mut self, _: &StreamInfo) {}
+    fn unbind_local_stream(&mut self, _: &StreamInfo) {}
+    fn bind_remote_stream(&mut self, _: &StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
+}
+
 struct Handler {
     gathered: tmpsc::Sender<()>,
-    connected: tmpsc::Sender<()>,
-    done: tmpsc::Sender<()>,
+    /// true = connected, false = this session is over (connection failed/closed, data channel closed).
+    up: tmpsc::Sender<bool>,
     sh: Arc<Shared>,
     live: Arc<Live>,
 }
@@ -392,28 +449,30 @@ impl PeerConnectionEventHandler for Handler {
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
-        println!("connection: {state}");
+        log::info!("connection: {state}");
+        // Not Disconnected: that is often a short network blip ICE recovers from (back to
+        // Connected); if it doesn't, webrtc-rs moves on to Failed by itself.
         match state {
-            RTCPeerConnectionState::Connected => _ = self.connected.try_send(()),
-            RTCPeerConnectionState::Failed
-            | RTCPeerConnectionState::Disconnected
-            | RTCPeerConnectionState::Closed => _ = self.done.try_send(()),
+            RTCPeerConnectionState::Connected => _ = self.up.try_send(true),
+            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => _ = self.up.try_send(false),
             _ => {}
         }
     }
 
     async fn on_data_channel(&self, dc: Arc<dyn DataChannel>) {
-        tokio::spawn(channel_task(dc, self.sh.clone(), self.live.clone()));
+        tokio::spawn(channel_task(dc, self.sh.clone(), self.live.clone(), self.up.clone()));
     }
 }
 
-async fn channel_task(dc: Arc<dyn DataChannel>, sh: Arc<Shared>, live: Arc<Live>) {
+async fn channel_task(dc: Arc<dyn DataChannel>, sh: Arc<Shared>, live: Arc<Live>, up: tmpsc::Sender<bool>) {
     // The outgoing queue drains in its own task, so no send is ever cancelled half-way.
     let sender = live.out_rx.lock().unwrap().take().map(|mut rx| {
         let dc = dc.clone();
         tokio::spawn(async move {
             while let Some(s) = rx.recv().await {
-                _ = dc.send_text(&s).await;
+                if let Err(e) = dc.send_text(&s).await {
+                    log::warn!("data channel send: {e}");
+                }
             }
         })
     });
@@ -434,6 +493,8 @@ async fn channel_task(dc: Arc<dyn DataChannel>, sh: Arc<Shared>, live: Arc<Live>
         s.abort();
     }
     sh.release_all(); // never leave remote keys/buttons held down
+    // The viewer closed its side: end the session now rather than when ICE times out.
+    _ = up.try_send(false);
 }
 
 fn hello(sh: &Shared, live: &Live) -> Value {
@@ -444,32 +505,7 @@ fn hello(sh: &Shared, live: &Live) -> Value {
         "monitor": live.monitor.load(Ordering::Relaxed),
         "quality": capture::QUALITIES[live.quality.load(Ordering::Relaxed)].0,
         "perms": sh.perms(),
-    })
-}
-
-/// A file being received. Dropping it before `done` deletes the partial file.
-struct Incoming {
-    id: u64,
-    path: PathBuf,
-    file: Option<File>,
-    size: u64,
-    got: u64,
-    done: bool,
-}
-
-impl Drop for Incoming {
-    fn drop(&mut self) {
-        if !self.done {
-            drop(self.file.take()); // close before delete (Windows)
-            _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
-fn file_done(id: u64, error: Option<&str>) -> Option<Value> {
-    Some(match error {
-        None => json!({"t": "file_done", "id": id, "ok": true}),
-        Some(e) => json!({"t": "file_done", "id": id, "ok": false, "error": e}),
+        "resume": live.resume,
     })
 }
 
@@ -498,19 +534,21 @@ fn route(sh: &Shared, live: &Live, file: &mut Option<Incoming>, is_text: bool, d
     let t = v["t"].as_str()?;
     match t {
         "move" | "btn" | "wheel" | "key" | "release_all" => {
+            let msg = input::Msg::deserialize(&v).ok()?;
             let rect = *live.rect.lock().unwrap();
             // No rect yet = capture hasn't opened the monitor; a move would land at (0,0).
             if (perms.control || t == "release_all") && !(t == "move" && rect.w == 0) {
-                _ = sh.input.send((String::from_utf8_lossy(data).into_owned(), rect));
+                _ = sh.input.send((msg, rect));
             }
             None
         }
         "clip" => {
             let text = v["text"].as_str()?;
-            if perms.clipboard && text.len() <= MAX_CLIP {
+            // The data channel caps what arrives at MAX_MSG already; this keeps the cap explicit.
+            if perms.clipboard && data.len() <= MAX_MSG {
                 *live.last_clip.lock().unwrap() = text.to_owned();
                 if let Err(e) = set_clipboard_text(text) {
-                    eprintln!("clipboard: {e}");
+                    log::warn!("clipboard: {e}");
                 }
             }
             None
@@ -545,7 +583,7 @@ fn route(sh: &Shared, live: &Live, file: &mut Option<Incoming>, is_text: bool, d
             }
             match create_unique(&received_dir(), &sanitize(v["name"].as_str().unwrap_or(""))) {
                 Ok((path, f)) => {
-                    *file = Some(Incoming { id, path, file: Some(f), size, got: 0, done: false });
+                    *file = Some(Incoming::new(id, path, f, size));
                     None
                 }
                 Err(e) => file_done(id, Some(&e.to_string())),
@@ -556,6 +594,10 @@ fn route(sh: &Shared, live: &Live, file: &mut Option<Incoming>, is_text: bool, d
             let mut f = file.take_if(|f| f.id == id)?;
             if f.got != f.size {
                 return file_done(id, Some("incomplete file"));
+            }
+            // The last buffered megabyte is still in memory: only a flushed file is done.
+            if f.file.as_mut().is_none_or(|w| w.flush().is_err()) {
+                return file_done(id, Some("write failed"));
             }
             f.done = true;
             let name = f.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -571,65 +613,41 @@ fn route(sh: &Shared, live: &Live, file: &mut Option<Incoming>, is_text: bool, d
     }
 }
 
-/// A viewer-supplied file name made safe: last path component only, no characters Windows rejects,
-/// no reserved device names.
-fn sanitize(name: &str) -> String {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
-    let clean: String = base.chars().filter(|c| !c.is_control() && !r#"<>:"/\|?*"#.contains(*c)).take(200).collect();
-    let clean = clean.trim().trim_end_matches(['.', ' ']);
-    if clean.is_empty() {
-        return "file".into();
-    }
-    let stem = clean.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit());
-    if device { format!("_{clean}") } else { clean.to_owned() }
-}
-
-/// Create `dir/name`, or `name (1).ext`, `name (2).ext`... if taken. create_new makes it race-free.
-fn create_unique(dir: &Path, name: &str) -> std::io::Result<(PathBuf, File)> {
-    std::fs::create_dir_all(dir)?;
-    let p = Path::new(name);
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
-    let ext = p.extension().and_then(|e| e.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
-    for n in 0..1000 {
-        let path = dir.join(if n == 0 { name.to_owned() } else { format!("{stem} ({n}){ext}") });
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(f) => return Ok((path, f)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(std::io::Error::other("too many files with this name"))
-}
-
 /// Per-session thread: host pointer (≤ 30/s, only on change) and host clipboard (every ~500 ms).
 fn poll_host(sh: &Shared, live: &Live) {
     use enigo::Mouse;
     let enigo = enigo::Enigo::new(&enigo::Settings::default()).ok();
     let mut clip = arboard::Clipboard::new().ok();
     *live.last_clip.lock().unwrap() = clip.as_mut().and_then(|c| c.get_text().ok()).unwrap_or_default();
-    let mut last_cursor = String::new();
+    let mut clip_seq = clipboard_seq();
+    let mut last_cursor = None;
     for tick in 0u64.. {
-        std::thread::sleep(Duration::from_millis(33));
+        std::thread::sleep(CURSOR_EVERY);
         if live.stop.load(Ordering::Relaxed) {
             break;
         }
         if let Some(pos) = enigo.as_ref().and_then(|e| e.location().ok()) {
-            let m = cursor_msg(pos, *live.rect.lock().unwrap()).to_string();
-            if m != last_cursor {
-                _ = live.out.send(m.clone());
-                last_cursor = m;
+            let key = cursor_key(pos, *live.rect.lock().unwrap());
+            if last_cursor != Some(key) {
+                live.send(cursor_msg(key));
+                last_cursor = Some(key);
             }
         }
-        if tick % 15 == 0
-            && sh.perms().clipboard
-            && let Some(text) = clip.as_mut().and_then(|c| c.get_text().ok())
-        {
+        if tick % CLIP_EVERY_TICKS != 0 || !sh.perms().clipboard {
+            continue;
+        }
+        // Read the text only when the clipboard changed (always, where there's no counter).
+        let seq = clipboard_seq();
+        if seq.is_some() && seq == clip_seq {
+            continue;
+        }
+        clip_seq = seq;
+        if let Some(text) = clip.as_mut().and_then(|c| c.get_text().ok()) {
             let mut last = live.last_clip.lock().unwrap();
             if *last != text {
-                if text.len() <= MAX_CLIP {
-                    live.send(json!({"t": "clip", "text": text}));
+                match clip_msg(&text) {
+                    Some(m) => _ = live.out.send(m),
+                    None => log::info!("clipboard not sent to the viewer: too big"),
                 }
                 *last = text;
             }
@@ -637,18 +655,28 @@ fn poll_host(sh: &Shared, live: &Live) {
     }
 }
 
-fn cursor_msg((px, py): (i32, i32), r: Rect) -> Value {
-    let v = px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h;
-    let n = |p: i32, o: i32, s: i32| if v { f64::from(p - o) / f64::from((s - 1).max(1)) } else { 0.0 };
-    json!({"t": "cursor", "x": n(px, r.x, r.w), "y": n(py, r.y, r.h), "v": v})
+/// What the viewer's cursor depends on: the pointer if it's on the streamed monitor, and that monitor.
+type CursorKey = (Option<(i32, i32)>, Rect);
+
+fn cursor_key((px, py): (i32, i32), r: Rect) -> CursorKey {
+    let inside = px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h;
+    (inside.then_some((px, py)), r)
+}
+
+fn cursor_msg((pos, r): CursorKey) -> Value {
+    let n = |p: i32, o: i32, s: i32| f64::from(p - o) / f64::from((s - 1).max(1));
+    match pos {
+        Some((px, py)) => json!({"t": "cursor", "x": n(px, r.x, r.w), "y": n(py, r.y, r.h), "v": true}),
+        None => json!({"t": "cursor", "x": 0.0, "y": 0.0, "v": false}),
+    }
 }
 
 /// Answers one viewer offer and starts streaming once connected. Returns the answer JSON.
-/// ponytail: one viewer at a time, a new offer kicks the previous one; multi-viewer needs a session map.
+/// ponytail: one viewer at a time, a newly connected one replaces the previous one; multi-viewer needs a session map.
 /// `ice` is empty on the LAN, else the STUN/TURN servers the connection server handed out.
-async fn answer(sh: Arc<Shared>, offer: &str, viewer: Request, ice: Vec<RTCIceServer>) -> Res<String> {
+/// `resumed` is the resume token the offer was accepted with, if any.
+async fn answer(sh: Arc<Shared>, offer: &str, viewer: ApprovalRequest, resumed: Option<String>, ice: Vec<RTCIceServer>) -> Res<String> {
     let offer: RTCSessionDescription = serde_json::from_str(offer)?;
-    sh.kick.notify_waiters();
 
     let codec = RTCRtpCodec {
         mime_type: MIME_TYPE_H264.to_owned(),
@@ -660,16 +688,17 @@ async fn answer(sh: Arc<Shared>, offer: &str, viewer: Request, ice: Vec<RTCIceSe
     };
     let mut media = MediaEngine::default();
     media.register_codec(
-        RTCRtpCodecParameters { rtp_codec: codec.clone(), payload_type: 102, ..Default::default() },
+        RTCRtpCodecParameters { rtp_codec: codec.clone(), payload_type: 102 },
         RtpCodecKind::Video,
     )?;
-    let registry = register_default_interceptors(Registry::new(), &mut media)?;
+    // The defaults negotiate `nack pli` on our codec, so the viewer does send PLIs.
+    let registry = register_default_interceptors(Registry::new(), &mut media)?
+        .with(Slot::from(KEYFRAME_SLOT), KeyframeRequests::default());
 
-    let live = Arc::new(Live::new(viewer, capture::primary_index()));
+    let live = Arc::new(Live { resumed_with: resumed, ..Live::new(viewer, capture::primary_index()) });
     let (gathered, mut gathered_rx) = tmpsc::channel(1);
-    let (connected, mut connected_rx) = tmpsc::channel(1);
-    let (done, mut done_rx) = tmpsc::channel(1);
-    let handler = Handler { gathered, connected, done, sh: sh.clone(), live: live.clone() };
+    let (up, up_rx) = tmpsc::channel(4);
+    let handler = Handler { gathered, up, sh: sh.clone(), live: live.clone() };
 
     // 256 KB data channel messages (default 64 KB) so clipboard text fits in one `clip`.
     let pc = PeerConnectionBuilder::new()
@@ -707,236 +736,90 @@ async fn answer(sh: Arc<Shared>, offer: &str, viewer: Request, ice: Vec<RTCIceSe
     _ = tokio::time::timeout(GATHER_TIMEOUT, gathered_rx.recv()).await;
     let local = pc.local_description().await.ok_or("no local description")?;
 
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = connected_rx.recv() => {}
-            _ = done_rx.recv() => { _ = pc.close().await; return; }
-            _ = sh.kick.notified() => { _ = pc.close().await; return; }
-        }
-        *sh.session.lock().unwrap() = Some(live.clone());
-        let guard = Guard(sh.clone(), live.clone());
-        sh.emit(HostEvent::Connected { name: live.name.clone(), ip: live.ip.clone(), via: live.via });
-
-        let pt = match sender.get_parameters().await.ok().and_then(|p| p.rtp_parameters.codecs.first().map(|c| c.payload_type)) {
-            Some(pt) => pt,
-            None => { eprintln!("no negotiated H.264 codec"); _ = pc.close().await; return; }
-        };
-        // Capture runs on its own thread; frames come back over a channel (blocking_send errors
-        // instead of panicking once this task is gone).
-        let (frame_tx, mut frames) = tmpsc::channel::<(Vec<u8>, Duration)>(8);
-        let l = live.clone();
-        std::thread::spawn(move || {
-            let res = capture::stream(&l.stop, &l.monitor, &l.quality, &l.rect, |data, duration| _ = frame_tx.blocking_send((data, duration)));
-            if let Err(e) = res {
-                eprintln!("capture stopped: {e}");
-            }
-        });
-        let (s, l) = (sh.clone(), live.clone());
-        std::thread::spawn(move || poll_host(&s, &l));
-
-        // One Notified registered up front, so a kick can't slip in between loop iterations.
-        let kicked = sh.kick.notified();
-        tokio::pin!(kicked);
-        kicked.as_mut().enable();
-        loop {
-            tokio::select! {
-                f = frames.recv() => match f {
-                    Some((data, duration)) => {
-                        let sample = Sample { data: data.into(), duration, ..Sample::new(Instant::now()) };
-                        if let Err(e) = track.sample_writer(ssrc, pt).write_sample(&sample).await {
-                            eprintln!("write_sample: {e}");
-                        }
-                    }
-                    None => break, // capture thread ended
-                },
-                _ = done_rx.recv() => break,
-                _ = &mut kicked => break,
-            }
-        }
-        _ = pc.close().await;
-        drop(guard);
-    });
-
+    tokio::spawn(stream_session(sh, live, pc, track, sender, ssrc, up_rx));
     Ok(serde_json::to_string(&local)?)
 }
 
-// ---- HTTP signaling ----
-
-fn header(h: &str) -> tiny_http::Header {
-    h.parse().unwrap()
-}
-
-fn serve(server: &tiny_http::Server, sh: Arc<Shared>, rt: tokio::runtime::Handle) {
-    for req in server.incoming_requests() {
-        let (sh, h) = (sh.clone(), rt.clone());
-        // Own thread per request: an offer can wait 30 s for the host user's approval.
-        // ponytail: unbounded thread-per-request; fine on a LAN, use a pool if ever exposed wider.
-        std::thread::spawn(move || respond(req, &sh, &h));
+/// The session behind one answer: once the viewer connects, it replaces the current one and
+/// streams until the viewer leaves, the host user disconnects it, or a newer viewer replaces it.
+async fn stream_session(
+    sh: Arc<Shared>,
+    live: Arc<Live>,
+    pc: impl PeerConnection,
+    track: Arc<TrackLocalStaticSample>,
+    sender: Arc<dyn RtpSender>,
+    ssrc: u32,
+    mut up: tmpsc::Receiver<bool>,
+) {
+    tokio::select! {
+        u = up.recv() => if u != Some(true) { _ = pc.close().await; return; },
+        _ = sh.kick.notified() => { _ = pc.close().await; return; }
     }
-}
-
-fn respond(mut req: tiny_http::Request, sh: &Arc<Shared>, rt: &tokio::runtime::Handle) {
-    let url = req.url().to_owned();
-    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
-    let resp = match (req.method(), path) {
-        (tiny_http::Method::Get, "/") => {
-            tiny_http::Response::from_string(INDEX).with_header(header("Content-Type: text/html; charset=utf-8"))
-        }
-        (tiny_http::Method::Options, "/offer") => tiny_http::Response::from_string("").with_status_code(204),
-        (tiny_http::Method::Post, "/offer") => match offer(&mut req, query, sh, rt) {
-            Ok(json) => tiny_http::Response::from_string(json).with_header(header("Content-Type: application/json")),
-            Err((code, msg)) => tiny_http::Response::from_string(msg).with_status_code(code),
-        },
-        _ => tiny_http::Response::from_string("not found").with_status_code(404),
-    };
-    // CORS: the desktop app's viewer runs on its own origin. The secret is the access control.
-    let cors = [
-        header("Access-Control-Allow-Origin: *"),
-        header("Access-Control-Allow-Methods: POST"),
-        header("Access-Control-Allow-Headers: Content-Type"),
-        header("Access-Control-Allow-Private-Network: true"),
-    ];
-    let resp = cors.into_iter().fold(resp, |r, h| r.with_header(h));
-    _ = req.respond(resp);
-}
-
-fn offer(req: &mut tiny_http::Request, query: &str, sh: &Arc<Shared>, rt: &tokio::runtime::Handle) -> Result<String, (u16, String)> {
-    let ip = req.remote_addr().map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |a| a.ip());
-    let mut body = String::new();
-    // One byte over the cap is enough for handle_offer to see the body is too big.
-    req.as_reader().take(MAX_BODY as u64 + 1).read_to_string(&mut body).map_err(|_| (400, "bad body".to_string()))?;
-    let secret = param(query, "token").unwrap_or_default();
-    let name = param(query, "name").unwrap_or_default();
-    handle_offer(sh, rt, &secret, &name, ip, Via::Lan, &body, vec![])
-}
-
-/// The one offer path for both transports (HTTP §1, relay §5.1), so their auth can't drift apart:
-/// rate limit, secret, body cap, approval, then answer. Blocks for up to the 30 s approval wait,
-/// so call it from a plain thread, never an async worker.
-#[allow(clippy::too_many_arguments)]
-fn handle_offer(
-    sh: &Arc<Shared>,
-    rt: &tokio::runtime::Handle,
-    secret: &str,
-    name: &str,
-    ip: IpAddr,
-    via: Via,
-    body: &str,
-    ice: Vec<RTCIceServer>,
-) -> Result<String, (u16, String)> {
-    let name: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
-    let name = Some(name.trim().to_owned()).filter(|n| !n.is_empty()).unwrap_or("Unknown device".into());
-
-    let ask = {
-        let mut lim = sh.limiter.lock().unwrap();
-        let now = Instant::now();
-        if lim.blocked(ip, now) {
-            return Err((429, "too many attempts".into()));
-        }
-        let opts = sh.opts.lock().unwrap();
-        match check_secret(secret, &sh.token, opts.password.as_deref()) {
-            Some(Auth::Password) => false,
-            Some(Auth::Code) => opts.require_approval,
-            None => {
-                lim.fail(ip, now);
-                return Err((401, "bad token".into()));
-            }
-        }
-    };
-
-    // Trust boundary: cap the SDP size.
-    if body.len() > MAX_BODY {
-        return Err((413, "body too big".into()));
-    }
-    let viewer = Request { name, ip: ip.to_string(), via };
-    if ask && !approve(sh, viewer.clone()) {
-        return Err((403, "declined".into()));
-    }
-    rt.block_on(answer(sh.clone(), body, viewer, ice)).map_err(|e| {
-        eprintln!("offer failed: {e}");
-        (500, e.to_string())
-    })
-}
-
-/// Ask the host user. One request at a time; false on decline, timeout or another pending request.
-fn approve(sh: &Shared, req: Request) -> bool {
-    let (tx, rx) = mpsc::channel();
-    let id = rand::random::<u64>();
+    // Single-use: a second session racing in with the same token (or one revoked meanwhile) stays out.
+    if let Some(t) = &live.resumed_with
+        && !sh.resumes.lock().unwrap().consume(t)
     {
-        let mut p = sh.pending.lock().unwrap();
-        if p.is_some() {
-            return false;
+        _ = pc.close().await;
+        return;
+    }
+    // Connected: only now replace the current viewer, so a newcomer whose ICE fails leaves a working
+    // session alone. No .await until `kicked` is enabled: a Disconnect click must reach either the
+    // replaced session or this one, never fall in between.
+    sh.kick.notify_waiters();
+    let kicked = sh.kick.notified();
+    tokio::pin!(kicked);
+    kicked.as_mut().enable();
+    *sh.session.lock().unwrap() = Some(live.clone());
+    sh.resumes.lock().unwrap().add(&live.resume);
+    let guard = Guard(sh.clone(), live.clone());
+    sh.emit(HostEvent::Connected { name: live.name.clone(), ip: live.ip.clone(), via: live.via });
+
+    let pt = match sender.get_parameters().await.ok().and_then(|p| p.rtp_parameters.codecs.first().map(|c| c.payload_type)) {
+        Some(pt) => pt,
+        None => { log::error!("no negotiated H.264 codec"); _ = pc.close().await; return; }
+    };
+    // Capture runs on its own thread; frames come back over a channel (blocking_send errors
+    // instead of panicking once this task is gone).
+    let (frame_tx, mut frames) = tmpsc::channel::<(Vec<u8>, Duration)>(FRAME_QUEUE);
+    let l = live.clone();
+    std::thread::spawn(move || {
+        let res = capture::stream(&l.stop, &l.monitor, &l.quality, &l.rect, &l.want_idr, |data, duration| _ = frame_tx.blocking_send((data, duration)));
+        if let Err(e) = res {
+            log::error!("capture stopped: {e}");
         }
-        *p = Some(Pending { id, req: req.clone(), tx });
-    }
-    sh.emit(HostEvent::Request { name: req.name, ip: req.ip, via: req.via });
-    let ok = rx.recv_timeout(APPROVAL_TIMEOUT).unwrap_or(false);
-    let mut p = sh.pending.lock().unwrap();
-    if p.as_ref().is_some_and(|p| p.id == id) {
-        *p = None;
-    }
-    ok
-}
-
-// ---- LAN discovery ----
-
-fn discovery_responder(sock: UdpSocket, sh: Arc<Shared>, stop: Arc<AtomicBool>) {
-    _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
-    let mut buf = [0u8; 64];
-    while !stop.load(Ordering::Relaxed) {
-        if let Ok((n, from)) = sock.recv_from(&mut buf)
-            && &buf[..n] == PROBE
-        {
-            let name = sh.opts.lock().unwrap().device_name.clone();
-            _ = sock.send_to(json!({"name": name, "port": sh.port, "v": 2}).to_string().as_bytes(), from);
-        }
-    }
-}
-
-fn parse_reply(buf: &[u8], ip: IpAddr) -> Option<Peer> {
-    #[derive(Deserialize)]
-    struct Reply {
-        name: String,
-        port: u16,
-    }
-    let r: Reply = serde_json::from_slice(buf).ok()?;
-    Some(Peer { name: r.name.chars().filter(|c| !c.is_control()).take(64).collect(), address: ip.to_string(), port: r.port })
-}
-
-/// Find hosts on the LAN: broadcast `REMOTEDESK?` and collect replies for `timeout`.
-pub fn discover(timeout: Duration) -> Vec<Peer> {
-    let mut peers: Vec<Peer> = Vec::new();
-    let Ok(sock) = UdpSocket::bind(("0.0.0.0", 0)) else { return peers };
-    _ = sock.set_broadcast(true);
-    let directed = local_ipv4().into_iter().map(|ip| {
-        let [a, b, c, _] = ip.octets();
-        Ipv4Addr::new(a, b, c, 255) // ponytail: assumes /24 subnets; read real masks if users have bigger LANs
     });
-    for target in std::iter::once(Ipv4Addr::BROADCAST).chain(directed) {
-        _ = sock.send_to(PROBE, (target, DISCOVERY_PORT));
-    }
-    let deadline = Instant::now() + timeout;
-    let mut buf = [0u8; 512];
-    while let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
-        _ = sock.set_read_timeout(Some(left));
-        if let Ok((n, from)) = sock.recv_from(&mut buf)
-            && let Some(p) = parse_reply(&buf[..n], from.ip())
-            && !peers.iter().any(|q| q.address == p.address)
-        {
-            peers.push(p);
+    let (s, l) = (sh.clone(), live.clone());
+    std::thread::spawn(move || poll_host(&s, &l));
+    // Only keyframe requests get through KeyframeRequests, so any RTCP here asks for an IDR.
+    let (t, l) = (track.clone(), live.clone());
+    let pli = tokio::spawn(async move {
+        while let Some(TrackLocalEvent::OnRtcpPacket(_)) = t.poll().await {
+            l.want_idr.store(true, Ordering::Relaxed);
         }
-    }
-    peers
-}
+    });
 
-/// Every IPv4 address of this PC (LAN, VPN, ...). Resolving our own hostname lists them without a crate.
-fn local_ipv4() -> Vec<Ipv4Addr> {
-    let mut ips: Vec<Ipv4Addr> = (device_name().as_str(), 0)
-        .to_socket_addrs()
-        .map(|it| it.filter_map(|a| match a.ip() { IpAddr::V4(v) if !v.is_loopback() => Some(v), _ => None }).collect())
-        .unwrap_or_default();
-    ips.dedup();
-    ips
+    let was_kicked = loop {
+        tokio::select! {
+            f = frames.recv() => match f {
+                Some((data, duration)) => {
+                    let sample = Sample { data: data.into(), duration, ..Sample::new(Instant::now()) };
+                    if let Err(e) = track.sample_writer(ssrc, pt).write_sample(&sample).await {
+                        log::warn!("write_sample: {e}");
+                    }
+                }
+                None => break false, // capture thread ended
+            },
+            u = up.recv() => if u != Some(true) { break false }, // true again = recovered from a blip
+            _ = &mut kicked => break true,
+        }
+    };
+    pli.abort();
+    if was_kicked {
+        // Replaced or disconnected by the host user: this viewer must not come back on its own.
+        sh.resumes.lock().unwrap().revoke(&live.resume);
+    }
+    _ = pc.close().await;
+    drop(guard);
 }
 
 // ---- Host ----
@@ -957,21 +840,22 @@ pub struct Host {
 }
 
 impl Host {
-    /// `on_event` is called from engine threads; keep it quick and don't call back into `Host` from it.
-    pub fn start(port: u16, opts: HostOptions, on_event: impl Fn(HostEvent) + Send + Sync + 'static) -> Result<Host, String> {
+    /// Listens on `port`, or the next free one of the ten from it (see `Host::port`). `perms` apply
+    /// from the first viewer on. `on_event` is called from engine threads; keep it quick and don't
+    /// call back into `Host` from it.
+    pub fn start(port: u16, opts: HostOptions, perms: Perms, on_event: impl Fn(HostEvent) + Send + Sync + 'static) -> Result<Host, String> {
         let opts = validate_options(opts)?;
         #[cfg(windows)]
         let _ = enigo::set_dpi_awareness(); // pixel-exact absolute moves at 125%/150% scaling
-        let server = Arc::new(
-            tiny_http::Server::http(("0.0.0.0", port)).map_err(|e| format!("port {port} unavailable: {e}"))?,
-        );
+        let (server, port) = signal::bind_http(port)?;
+        let server = Arc::new(server);
         let token = format!("{:016x}", rand::random::<u64>());
 
-        let (input_tx, input_rx) = mpsc::channel::<(String, Rect)>();
+        let (input_tx, input_rx) = mpsc::channel::<(input::Msg, Rect)>();
         std::thread::spawn(move || {
             let mut inj = match input::Injector::new() {
                 Ok(i) => i,
-                Err(e) => return eprintln!("input disabled: {e}"),
+                Err(e) => return log::error!("input disabled: {e}"),
             };
             for (msg, rect) in input_rx {
                 inj.handle(&msg, rect);
@@ -979,22 +863,20 @@ impl Host {
         });
 
         let relay_server = opts.server.clone();
-        let sh = Arc::new(Shared::new(token.clone(), port, opts, Box::new(on_event), input_tx));
+        let sh = Arc::new(Shared::new(token.clone(), port, opts, perms, Box::new(on_event), input_tx));
         let stop = Arc::new(AtomicBool::new(false));
         let rt = tokio::runtime::Runtime::new().map_err(|e| format!("tokio runtime: {e}"))?;
         let (srv, s, h) = (server.clone(), sh.clone(), rt.handle().clone());
-        let mut threads = vec![std::thread::spawn(move || serve(&srv, s, h))];
+        let mut threads = vec![std::thread::spawn(move || signal::serve(&srv, s, h))];
         match UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)) {
             Ok(sock) => {
                 let (s, st) = (sh.clone(), stop.clone());
-                threads.push(std::thread::spawn(move || discovery_responder(sock, s, st)));
+                threads.push(std::thread::spawn(move || discovery::discovery_responder(sock, s, st)));
             }
-            Err(e) => eprintln!("LAN discovery off (UDP {DISCOVERY_PORT}: {e})"),
+            Err(e) => log::warn!("LAN discovery off (UDP {DISCOVERY_PORT}: {e})"),
         }
-        let mut addresses: Vec<String> = local_ipv4().iter().map(|ip| ip.to_string()).collect();
-        if addresses.is_empty() {
-            addresses.push("<this-pc-ip>".into());
-        }
+        // Empty when the PC has no LAN address: the UI says so rather than showing a fake one.
+        let addresses: Vec<String> = discovery::local_ipv4().iter().map(|ip| ip.to_string()).collect();
         let host = Host { token, port, addresses, sh, server: Some(server), stop, threads, rt: Some(rt), relay: Mutex::default() };
         host.restart_relay(relay_server);
         Ok(host)
@@ -1054,7 +936,7 @@ impl Host {
     }
 
     /// The viewer waiting for Accept/Decline, if any.
-    pub fn pending(&self) -> Option<Request> {
+    pub fn pending(&self) -> Option<ApprovalRequest> {
         self.sh.pending.lock().unwrap().as_ref().map(|p| p.req.clone())
     }
 
@@ -1077,7 +959,10 @@ impl Host {
         }
     }
 
+    /// Ends the session (and any viewer still connecting), and revokes every resume token so
+    /// nobody comes back without asking again.
     pub fn disconnect_viewer(&self) {
+        self.sh.resumes.lock().unwrap().clear();
         self.sh.kick.notify_waiters();
     }
 }
@@ -1121,99 +1006,75 @@ mod tests {
     fn stop_frees_the_port() {
         let opts = HostOptions { device_name: "t".into(), password: None, require_approval: false, server: None };
         for _ in 0..2 {
-            drop(Host::start(18080, opts.clone(), |_| {}).expect("start"));
-            std::net::TcpListener::bind(("0.0.0.0", 18080)).expect("port still bound after Host drop");
+            let host = Host::start(18080, opts.clone(), Perms::default(), |_| {}).expect("start");
+            let port = host.port;
+            drop(host);
+            std::net::TcpListener::bind(("0.0.0.0", port)).expect("port still bound after Host drop");
         }
     }
 
     #[test]
-    fn secret_and_rate_limit() {
-        assert_eq!(check_secret("abc", "abc", None), Some(Auth::Code));
-        assert_eq!(check_secret("password1", "abc", Some("password1")), Some(Auth::Password));
-        assert_eq!(check_secret("abd", "abc", Some("password1")), None);
-        assert_eq!(check_secret("", "abc", None), None);
-        assert_eq!(param("token=a%2Bb+c&name=Bob%27s%20PC", "token").as_deref(), Some("a+b c"));
-        assert_eq!(param("token=a%2Bb+c&name=Bob%27s%20PC", "name").as_deref(), Some("Bob's PC"));
-        assert!(validate_options(HostOptions { device_name: "x".into(), password: Some("short".into()), require_approval: true, server: None }).is_err());
-        assert_eq!(validate_options(HostOptions { device_name: " ".into(), password: Some("".into()), require_approval: true, server: None }).unwrap().password, None);
-
-        let (ip, other) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
-        let t0 = Instant::now();
-        let mut l = Limiter::default();
-        for _ in 0..4 {
-            l.fail(ip, t0);
-        }
-        assert!(!l.blocked(ip, t0));
-        l.fail(ip, t0 + Duration::from_secs(30));
-        assert!(l.blocked(ip, t0 + Duration::from_secs(31)));
-        assert!(!l.blocked(other, t0 + Duration::from_secs(31)));
-        assert!(l.blocked(ip, t0 + Duration::from_secs(89)));
-        assert!(!l.blocked(ip, t0 + Duration::from_secs(90)));
-        // Failures spread beyond the window don't add up.
-        let mut l = Limiter::default();
-        for i in 0..5 {
-            l.fail(other, t0 + Duration::from_secs(61 * i));
-        }
-        assert!(!l.blocked(other, t0 + Duration::from_secs(61 * 4)));
+    fn clean_strips_controls_and_bidi() {
+        assert_eq!(clean("invoice\u{202E}fdp.exe", 64), "invoicefdp.exe");
+        assert_eq!(clean("a\u{200B}b\u{200F}c\u{2066}d\u{2069}e\u{FEFF}f\u{061C}g", 64), "abcdefg");
+        assert_eq!(clean("tab\there\nnul\u{0}del\u{7F}", 64), "tabherenuldel");
+        assert_eq!(clean("Zoë's PC — 日本", 64), "Zoë's PC — 日本");
+        assert_eq!(clean("\u{202E}abcdef", 3), "abc", "max counts kept characters");
+        let opts = HostOptions { device_name: " \u{202E}PC ".into(), password: None, require_approval: true, server: None };
+        assert_eq!(validate_options(opts).unwrap().device_name, "PC");
     }
 
     #[test]
-    fn filenames() {
-        assert_eq!(sanitize("../../etc/passwd"), "passwd");
-        assert_eq!(sanitize(r"C:\Users\x\a?b*.txt"), "ab.txt");
-        assert_eq!(sanitize("con.txt"), "_con.txt");
-        assert_eq!(sanitize("LPT1"), "_LPT1");
-        assert_eq!(sanitize(" .. "), "file");
-        assert_eq!(sanitize("x. "), "x");
-        assert_eq!(sanitize("a\u{0}b\nc.png"), "abc.png");
-
-        let dir = std::env::temp_dir().join(format!("rd-test-{}", rand::random::<u32>()));
-        let names: Vec<String> = (0..3)
-            .map(|_| create_unique(&dir, "a.txt").unwrap().0.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, ["a.txt", "a (1).txt", "a (2).txt"]);
-        assert_eq!(create_unique(&dir, ".env").unwrap().0.file_name().unwrap(), ".env");
-        assert_eq!(create_unique(&dir, ".env").unwrap().0.file_name().unwrap(), ".env (1)");
-        std::fs::remove_dir_all(dir).unwrap();
+    fn clip_fits_serialized() {
+        assert!(clip_msg(&"a".repeat(200_000)).is_some());
+        // 140 KB of quotes escape to 280 KB: over the limit though the raw text is well under it.
+        assert!(clip_msg(&"\"".repeat(140_000)).is_none());
+        let fits = MAX_MSG - r#"{"t":"clip","text":""}"#.len();
+        assert_eq!(clip_msg(&"x".repeat(fits)).map(|m| m.len()), Some(MAX_MSG));
+        assert!(clip_msg(&"x".repeat(fits + 1)).is_none());
     }
 
     #[test]
-    fn discovery_reply() {
-        let ip: IpAddr = "192.168.1.7".parse().unwrap();
-        let p = parse_reply(br#"{"name":"HOST-PC","port":8080,"v":2}"#, ip).unwrap();
-        assert_eq!(p, Peer { name: "HOST-PC".into(), address: "192.168.1.7".into(), port: 8080 });
-        assert_eq!(parse_reply(b"REMOTEDESK?", ip), None);
-        assert_eq!(parse_reply(br#"{"name":"x","port":70000}"#, ip), None);
+    fn cursor_changes() {
+        let r = Rect { x: 100, y: 0, w: 101, h: 101 };
+        assert_eq!(cursor_key((150, 50), r), cursor_key((150, 50), r));
+        assert_ne!(cursor_key((150, 50), r), cursor_key((151, 50), r));
+        // Off the streamed monitor, moving around sends nothing new...
+        assert_eq!(cursor_key((5, 50), r), cursor_key((7, 900), r));
+        // ...but switching monitors does, even with the pointer standing still.
+        assert_ne!(cursor_key((150, 50), r), cursor_key((150, 50), Rect { x: 0, ..r }));
+        assert_eq!(cursor_msg(cursor_key((150, 50), r)), json!({"t":"cursor","x":0.5,"y":0.5,"v":true}));
+        assert_eq!(cursor_msg(cursor_key((5, 50), r))["v"], false);
     }
 
     #[test]
     fn routing_survives_bad_input() {
         let (tx, rx) = mpsc::channel();
         let opts = HostOptions { device_name: "T".into(), password: None, require_approval: true, server: None };
-        let sh = Shared::new("t".into(), 0, opts, Box::new(|_| {}), tx);
-        let live = Live::new(Request { name: "v".into(), ip: "1.2.3.4".into(), via: Via::Lan }, 0);
+        let sh = Shared::new("t".into(), 0, opts, Perms::default(), Box::new(|_| {}), tx);
+        let live = Live::new(ApprovalRequest { name: "v".into(), ip: "1.2.3.4".into(), via: Via::Lan, expires_ms: 0 }, 0);
         *live.rect.lock().unwrap() = Rect { x: 0, y: 0, w: 100, h: 100 };
         let mut f = None;
-        let junk: [&[u8]; 12] = [
+        let junk: [&[u8]; 14] = [
             b"", b"\xff\xfe", b"null", b"[1]", b"5", br#"{"t":5}"#, br#"{"t":"chat","text":7}"#,
             br#"{"t":"file_start","id":-1}"#, br#"{"t":"file_end","id":3}"#, br#"{"t":"quality","q":"ultra"}"#,
-            br#"{"t":"clip"}"#, br#"{"t":"nope","x":{}}"#,
+            br#"{"t":"clip"}"#, br#"{"t":"nope","x":{}}"#, br#"{"t":"move","x":"a"}"#, br#"{"t":"key","code":5,"down":true}"#,
         ];
         for m in junk {
             assert!(route(&sh, &live, &mut f, true, m).is_none(), "{m:?}");
         }
         assert!(route(&sh, &live, &mut f, false, b"chunk without a file").is_none());
+        assert!(rx.try_recv().is_err(), "malformed input reaches the injector");
 
-        // Input is forwarded only while control is allowed.
+        // Input is forwarded (parsed) only while control is allowed.
         route(&sh, &live, &mut f, true, br#"{"t":"move","x":0.5,"y":0.5}"#);
-        assert!(rx.try_recv().is_ok());
+        assert_eq!(rx.try_recv().unwrap().0, input::Msg::Move { x: 0.5, y: 0.5 });
         *sh.perms.lock().unwrap() = Perms { control: false, clipboard: false, files: false };
         route(&sh, &live, &mut f, true, br#"{"t":"move","x":0.5,"y":0.5}"#);
         assert!(rx.try_recv().is_err());
+        route(&sh, &live, &mut f, true, br#"{"t":"release_all"}"#);
+        assert_eq!(rx.try_recv().unwrap().0, input::Msg::ReleaseAll);
         let r = route(&sh, &live, &mut f, true, br#"{"t":"file_start","id":9,"name":"a","size":1}"#).unwrap();
         assert_eq!(r, json!({"t":"file_done","id":9,"ok":false,"error":"file transfer disabled"}));
-
-        assert_eq!(cursor_msg((150, 50), Rect { x: 100, y: 0, w: 101, h: 101 }), json!({"t":"cursor","x":0.5,"y":0.5,"v":true}));
-        assert_eq!(cursor_msg((5, 50), Rect { x: 100, y: 0, w: 101, h: 101 })["v"], false);
     }
 }

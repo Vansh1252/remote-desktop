@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useState } from 'react';
 import {
   deviceName, disconnectViewer, errText, hostStatus, onHostEvent, openFolder, respondRequest, sendChat, setPermissions,
-  startHosting, stopHosting, updateHostOptions, type HostStatus,
+  startHosting, stopHosting, updateHostOptions, type HostEvent, type HostStatus,
 } from './api';
 import { baseUrl, classify, fmtId } from './rtc';
 import Viewer from './Viewer';
@@ -9,13 +9,13 @@ import Book from './app/Book';
 import ConnectPage from './app/Connect';
 import History from './app/History';
 import Home from './app/Home';
-import { ChatPanel, ControlBanner, RequestModal, Toasts, type Msg } from './app/Host';
+import { ControlBanner, RequestModal } from './app/Host';
 import {
   DEFAULT_SETTINGS, fmtSize, hostOpts, uid, useStored,
-  type Device, type Page, type Recent, type Session, type Settings, type Target, type Toast,
+  type Device, type HistoryEntry, type Msg, type Page, type Recent, type Settings, type Target, type Toast,
 } from './app/lib';
 import SettingsPage from './app/Settings';
-import { Icon, Logo, type IconName } from './app/ui';
+import { ChatPanel, Icon, Logo, Toasts, type IconName } from './app/ui';
 
 const NAV: [Page, string, IconName][] = [
   ['home', 'Home', 'home'],
@@ -24,14 +24,20 @@ const NAV: [Page, string, IconName][] = [
   ['history', 'History', 'clock'],
   ['settings', 'Settings', 'sliders'],
 ];
+// Host events report every status change; this poll only catches one that got lost, and only while sharing.
+const STATUS_POLL_MS = 15000;
+// Settings the engine must accept (and validate) before they're saved.
+const HOST_KEYS: (keyof Settings)[] = ['deviceName', 'password', 'requireApproval', 'server'];
+// Older versions stored the session code in each Recent entry.
+const scrubRecent = (rs: Recent[]) => rs.map(({ address, name, lastUsed }) => ({ address, name, lastUsed }));
 let toastSeq = 0;
 
 export default function App() {
   const [storedSettings, setSettings] = useStored<Settings>('remotedesk.settings', DEFAULT_SETTINGS);
   const settings = { ...DEFAULT_SETTINGS, ...storedSettings };
-  const [recent, setRecent] = useStored<Recent[]>('remotedesk.recent', []);
+  const [recent, setRecent] = useStored<Recent[]>('remotedesk.recent', [], scrubRecent);
   const [book, setBook] = useStored<Device[]>('remotedesk.book', []);
-  const [history, setHistory] = useStored<Session[]>('remotedesk.history', []);
+  const [history, setHistory] = useStored<HistoryEntry[]>('remotedesk.history', []);
   const [status, setStatus] = useState<HostStatus | null>(null);
   const [engineErr, setEngineErr] = useState('');
   const [page, setPage] = useState<Page>('home');
@@ -40,37 +46,69 @@ export default function App() {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [chat, setChat] = useState<Msg[]>([]);
   const [chatOpen, setChatOpen] = useState(false);
-  const [readAt, setReadAt] = useState(0);
+  const [unread, setUnread] = useState(0);
 
   const name = settings.deviceName || status?.device_name || 'This PC';
   const session = status?.session ?? null;
 
-  const toast = useCallback((t: Omit<Toast, 'id'>) => {
-    const id = ++toastSeq;
-    setToasts(ts => [...ts.slice(-3), { ...t, id }]);
-    setTimeout(() => setToasts(ts => ts.filter(x => x.id !== id)), t.tone === 'error' ? 10000 : 6000);
-  }, []);
+  const toast = useCallback((t: Omit<Toast, 'id'>) => setToasts(ts => [...ts.slice(-3), { ...t, id: ++toastSeq }]), []);
+  const dismiss = useCallback((id: number) => setToasts(ts => ts.filter(t => t.id !== id)), []);
   const fail = useCallback((e: unknown) => toast({ text: errText(e), tone: 'error' }), [toast]);
-  const refresh = useCallback(() => hostStatus().then(s => { setStatus(s); setEngineErr(''); }, e => setEngineErr(errText(e))), []);
+  const gotStatus = useCallback((s: HostStatus) => { setStatus(s); setEngineErr(''); }, []);
+  const refresh = useCallback(() => hostStatus().then(gotStatus, e => setEngineErr(errText(e))), [gotStatus]);
 
-  // Polled on every screen so the "being controlled" banner and approval dialog can't be hidden by the Viewer.
+  const onEvent = useEffectEvent((e: HostEvent) => {
+    const closeOpenIncoming = (h: HistoryEntry[], end: number) => h.map(x => (x.dir === 'in' && !x.end ? { ...x, end } : x));
+    switch (e.kind) {
+      case 'connected': {
+        const now = Date.now();
+        setHistory(h => [{ id: uid(), dir: 'in' as const, name: e.name, address: e.ip, start: now }, ...closeOpenIncoming(h, now)].slice(0, 200));
+        setChat([]);
+        setUnread(0);
+        toast({ text: `${e.name} connected to this PC`, tone: 'alarm' });
+        break;
+      }
+      case 'disconnected':
+        setHistory(h => closeOpenIncoming(h, Date.now()));
+        setChatOpen(false);
+        toast({ text: 'Remote session ended' });
+        break;
+      case 'chat':
+        setChat(c => [...c, { me: false, text: e.text, at: Date.now() }]);
+        if (!chatOpen) setUnread(n => n + 1);
+        return;
+      case 'file':
+        toast({ text: `Received ${e.name} (${fmtSize(e.size)})`, action: { label: 'Show in folder', run: () => { openFolder('received').catch(fail); } } });
+        return;
+    }
+    refresh(); // every other event changed the status
+  });
+
+  // Subscribed on every screen so the "being controlled" banner and approval dialog can't be hidden by the Viewer.
   useEffect(() => {
-    refresh();
-    const t = setInterval(refresh, 1000);
-    return () => clearInterval(t);
+    const un = onHostEvent(e => onEvent(e));
+    un.catch(() => {}); // not running inside Tauri (plain browser dev): no events, nothing to do
+    refresh(); // after subscribing, so a change in between isn't missed
+    return () => { un.then(f => f(), () => {}); };
   }, [refresh]);
 
-  // First run: default device name from the OS, then optional auto-start.
+  const hosting = !!status?.hosting;
   useEffect(() => {
-    (async () => {
-      let n = settings.deviceName;
-      if (!n) {
-        n = await deviceName().catch(() => '');
-        if (n) setSettings(s => ({ ...s, deviceName: n }));
-      }
-      if (settings.autoStart) startHosting(hostOpts({ ...settings, deviceName: n })).then(setStatus, fail);
-    })();
-  }, []);
+    if (!hosting) return;
+    const t = setInterval(refresh, STATUS_POLL_MS);
+    return () => clearInterval(t);
+  }, [hosting, refresh]);
+
+  // First run: default device name from the OS, then optional auto-start. Reads the settings as loaded.
+  const firstRun = useEffectEvent(async () => {
+    let n = settings.deviceName;
+    if (!n) {
+      n = await deviceName().catch(() => '');
+      if (n) setSettings(s => ({ ...s, deviceName: n }));
+    }
+    if (settings.autoStart) startHosting(hostOpts({ ...settings, deviceName: n })).then(gotStatus, fail);
+  });
+  useEffect(() => { firstRun(); }, []);
 
   useEffect(() => {
     const mq = matchMedia('(prefers-color-scheme: light)');
@@ -82,53 +120,23 @@ export default function App() {
     return () => mq.removeEventListener('change', apply);
   }, [settings.theme]);
 
-  useEffect(() => {
-    const closeOpenIncoming = (h: Session[], end: number) => h.map(x => (x.dir === 'in' && !x.end ? { ...x, end } : x));
-    const un = onHostEvent(e => {
-      switch (e.kind) {
-        case 'request': refresh(); break;
-        // Apply right away; the 1 s poll would show it too, just later.
-        case 'online': setStatus(s => s && { ...s, online: { state: e.state, id: e.id, error: e.error } }); break;
-        case 'connected': {
-          const now = Date.now();
-          setHistory(h => [{ id: uid(), dir: 'in' as const, name: e.name, address: e.ip, start: now }, ...closeOpenIncoming(h, now)].slice(0, 200));
-          setChat([]);
-          toast({ text: `${e.name} connected to this PC`, tone: 'alarm' });
-          refresh();
-          break;
-        }
-        case 'disconnected':
-          setHistory(h => closeOpenIncoming(h, Date.now()));
-          setChatOpen(false);
-          toast({ text: 'Remote session ended' });
-          refresh();
-          break;
-        case 'chat': setChat(c => [...c, { me: false, text: e.text, at: Date.now() }]); break;
-        case 'file':
-          toast({ text: `Received ${e.name} (${fmtSize(e.size)})`, action: { label: 'Show in folder', run: () => { openFolder('received').catch(fail); } } });
-          break;
-      }
-    });
-    un.catch(() => {}); // not running inside Tauri (plain browser dev): no events, nothing to do
-    return () => { un.then(f => f(), () => {}); };
-  }, [refresh, toast, fail, setHistory]);
-
-  useEffect(() => { if (chatOpen) setReadAt(Date.now()); }, [chatOpen, chat.length]);
-  const unread = chat.filter(m => !m.me && m.at > readAt).length;
-
   const nav = (p: Page) => { setPrefill(null); setPage(p); };
   const goConnect = (t: Target) => { setPrefill(p => ({ t, n: (p?.n ?? 0) + 1 })); setPage('connect'); };
 
-  const updateSettings = (patch: Partial<Settings>) => {
+  // The engine checks host options even when not sharing (e.g. a too-short password) and rejects with the
+  // message to show; only accepted values are saved, so the next Start sharing can't fail on them.
+  const updateSettings = async (patch: Partial<Settings>) => {
     const next = { ...settings, ...patch };
+    if (HOST_KEYS.some(k => k in patch)) {
+      await updateHostOptions(hostOpts(next, status?.device_name));
+      refresh();
+    }
     setSettings(next);
-    if (status?.hosting && ('deviceName' in patch || 'password' in patch || 'requireApproval' in patch || 'server' in patch))
-      updateHostOptions(hostOpts(next, status.device_name)).then(refresh, fail);
   };
 
   const toggleSharing = () => status?.hosting
     ? stopHosting().then(refresh, fail)
-    : startHosting(hostOpts(settings, status?.device_name)).then(s => { setStatus(s); setEngineErr(''); }, fail);
+    : startHosting(hostOpts(settings, status?.device_name)).then(gotStatus, fail);
 
   const connect = (t: Target): string | null => {
     const { kind, address } = classify(t.address), code = t.code.trim();
@@ -139,7 +147,7 @@ export default function App() {
     }
     if (!code) return 'Enter the session code or password shown on the other PC.';
     const label = t.name || book.find(d => d.address === address)?.name;
-    setRecent(r => [{ address, code, name: label, lastUsed: Date.now() }, ...r.filter(x => x.address !== address)].slice(0, 8));
+    setRecent(r => [{ address, name: label, lastUsed: Date.now() }, ...r.filter(x => x.address !== address)].slice(0, 8));
     const histId = uid();
     setHistory(h => [{ id: histId, dir: 'out' as const, name: label || fmtId(address), address, start: Date.now() }, ...h].slice(0, 200));
     setTarget({ address, code, name: label, histId });
@@ -175,12 +183,12 @@ export default function App() {
         <ControlBanner session={session} unread={unread} chatOpen={chatOpen}
           onDisconnect={() => disconnectViewer().then(refresh, fail)}
           onPerms={p => setPermissions(p).then(refresh, fail)}
-          onChat={() => setChatOpen(o => !o)} />
+          onChat={() => { setChatOpen(o => !o); setUnread(0); }} />
       )}
       {target ? (
         <div className="viewer-wrap">
           <Viewer address={target.address} server={settings.server} code={target.code} label={target.name || fmtId(target.address)}
-            myName={name} quality={settings.quality} onExit={exitViewer} />
+            myName={name} quality={settings.quality} toast={toast} onExit={exitViewer} />
         </div>
       ) : (
         <div className="shell">
@@ -219,12 +227,14 @@ export default function App() {
           </main>
         </div>
       )}
-      {session && chatOpen && <ChatPanel peer={session.name} msgs={chat} onSend={sendMsg} onClose={() => setChatOpen(false)} />}
+      {session && chatOpen && (
+        <ChatPanel className="chat-float" peer={session.name} msgs={chat} onSend={sendMsg} onClose={() => setChatOpen(false)} />
+      )}
       {status?.pending && (
-        <RequestModal key={`${status.pending.name}|${status.pending.ip}`} req={status.pending}
+        <RequestModal key={`${status.pending.name}|${status.pending.ip}|${status.pending.expires_ms}`} req={status.pending}
           onRespond={a => respondRequest(a).then(refresh, fail)} />
       )}
-      <Toasts toasts={toasts} dismiss={id => setToasts(ts => ts.filter(t => t.id !== id))} />
+      <Toasts toasts={toasts} dismiss={dismiss} />
     </div>
   );
 }

@@ -1,5 +1,6 @@
-import { useEffect, useState, type Ref } from 'react';
-import { clipboardWrite } from '../api';
+import { useEffect, useRef, useState, type Ref } from 'react';
+import { clipboardWrite, MAX_CHAT, utf8Len } from '../api';
+import type { Msg, Toast } from './lib';
 
 const circle = (cx: number, cy: number, r: number) => `M${cx - r} ${cy}a${r} ${r} 0 1 0 ${2 * r} 0a${r} ${r} 0 1 0 ${-2 * r} 0`;
 const PATHS = {
@@ -27,6 +28,17 @@ const PATHS = {
   clipboard: 'M9 4h6v3H9zM9 5H6a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-3',
   file: 'M6 3h8l5 5v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM14 3v5h5',
   shield: 'M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6z',
+  // viewer toolbar
+  gauge: 'M4 16a8 8 0 1 1 16 0M12 16l4-5',
+  keyboard: 'M3 6h18v12H3zM7 10h.01M11 10h.01M15 10h.01M7 14h10',
+  upload: 'M12 16V4M7 9l5-5 5 5M4 20h16',
+  camera: `M4 8h3l2-3h6l2 3h3v11H4z${circle(12, 13.5, 3.5)}`,
+  activity: 'M3 12h4l3 7 4-14 3 7h4',
+  expand: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5',
+  shrink: 'M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5',
+  pin: 'M9 4h6l-1 6 4 3H6l4-3zM12 13v7',
+  power: 'M12 3v9M6.3 7a8 8 0 1 0 11.4 0',
+  check: 'M5 12l5 5 9-10',
 };
 export type IconName = keyof typeof PATHS;
 
@@ -107,5 +119,78 @@ export function ConfirmButton({ label, confirm, onConfirm }: { label: string; co
       onClick={() => (armed ? (setArmed(false), onConfirm()) : setArmed(true))}>
       {armed ? confirm : label}
     </button>
+  );
+}
+
+export function Toasts({ toasts, dismiss }: { toasts: Toast[]; dismiss: (id: number) => void }) {
+  return (
+    <div className="toasts" role="status" aria-live="polite">
+      {toasts.map(t => <ToastItem key={t.id} t={t} dismiss={dismiss} />)}
+    </div>
+  );
+}
+
+function ToastItem({ t, dismiss }: { t: Toast; dismiss: (id: number) => void }) {
+  // Errors and toasts with a button stay longer: there's something to read or do.
+  useEffect(() => {
+    const timer = setTimeout(() => dismiss(t.id), t.tone === 'error' || t.action ? 10000 : 6000);
+    return () => clearTimeout(timer);
+  }, [t, dismiss]);
+  return (
+    <div className={`toast${t.tone ? ` toast-${t.tone}` : ''}`}>
+      <div className="toast-text">
+        <p>{t.text}</p>
+        {t.detail && <p className="toast-detail" title={t.detail}>{t.detail}</p>}
+      </div>
+      {t.action && <button className="btn btn-sm" onClick={() => { t.action!.run(); dismiss(t.id); }}>{t.action.label}</button>}
+      <button className="btn btn-quiet btn-icon" aria-label="Dismiss" onClick={() => dismiss(t.id)}><Icon name="x" size={14} /></button>
+    </div>
+  );
+}
+
+const msgTime = (t: number) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+/** Chat with the other side, for both the host banner and the viewer. `disabled` says why sending isn't possible. */
+export function ChatPanel({ peer, msgs, onSend, onClose, disabled, className }: {
+  peer: string; msgs: Msg[]; onSend: (t: string) => boolean | Promise<boolean>; onClose: () => void;
+  disabled?: string | null; className: string;
+}) {
+  const [draft, setDraft] = useState('');
+  const log = useRef<HTMLOListElement>(null);
+  const tooLong = utf8Len(draft) > MAX_CHAT;
+  // scrollTop, not scrollIntoView: that can scroll the page too (and returns a Promise in new Chromium).
+  useEffect(() => {
+    if (log.current) log.current.scrollTop = log.current.scrollHeight;
+  }, [msgs.length]);
+
+  const submit = async (e: { preventDefault(): void }) => {
+    e.preventDefault();
+    const t = draft.trim();
+    if (t && !tooLong && !disabled && (await onSend(t))) setDraft('');
+  };
+  return (
+    <aside className={`chat ${className}`} aria-label={`Chat with ${peer}`} onKeyDown={e => { if (e.key === 'Escape') onClose(); }}>
+      <header className="chat-head">
+        <h2>Chat with {peer}</h2>
+        <button type="button" className="btn btn-quiet btn-icon" aria-label="Close chat" onClick={onClose}><Icon name="x" size={16} /></button>
+      </header>
+      <ol className="chat-log" ref={log} role="log" aria-live="polite">
+        {msgs.length === 0 && <li className="chat-empty">Messages you send appear on {peer}'s screen.</li>}
+        {msgs.map((m, i) => (
+          <li key={i} className={`bubble${m.me ? ' me' : ''}`}>
+            <p>{m.text}</p>
+            <time>{m.me ? 'You' : peer}, {msgTime(m.at)}</time>
+          </li>
+        ))}
+      </ol>
+      <form className="chat-send" onSubmit={submit}>
+        {disabled && <p className="chat-note">{disabled}</p>}
+        {tooLong && <p className="chat-note error" role="alert">Too long to send. Messages are limited to {MAX_CHAT / 1024} KB.</p>}
+        <textarea aria-label="Message" rows={1} autoFocus value={draft} placeholder="Type a message" disabled={!!disabled}
+          onChange={e => setDraft(e.target.value)}
+          onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) submit(e); }} />
+        <button type="submit" className="btn btn-primary" disabled={!!disabled || tooLong || !draft.trim()}>Send</button>
+      </form>
+    </aside>
   );
 }

@@ -1,6 +1,24 @@
 use host::HostEvent;
 
+/// Engine logs to stderr: ours from Info, the libraries' (webrtc-rs is chatty) from Warn.
+struct Stderr;
+
+impl log::Log for Stderr {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Warn || m.target().starts_with("host")
+    }
+
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            eprintln!("[{} {}] {}", r.level(), r.target(), r.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 fn main() {
+    _ = log::set_logger(&Stderr).map(|()| log::set_max_level(log::LevelFilter::Info));
     // `--server <url>`: also register with a connection server (§5) and print this PC's ID.
     let mut args = std::env::args().skip(1);
     let mut server = None;
@@ -14,7 +32,7 @@ fn main() {
         }
     }
     let opts = host::HostOptions { device_name: host::device_name(), password: None, require_approval: false, server };
-    let host = host::Host::start(host::DEFAULT_PORT, opts, |ev| match ev {
+    let host = host::Host::start(host::DEFAULT_PORT, opts, host::Perms::default(), |ev| match ev {
         HostEvent::Connected { name, ip, via } => {
             println!(">>> {name} ({ip}, {via:?}) CONNECTED - your screen is being shared and controlled")
         }
@@ -24,12 +42,16 @@ fn main() {
         HostEvent::Online { state, id, error } => {
             println!("[internet] {state:?} id={} {}", id.as_deref().unwrap_or("-"), error.as_deref().unwrap_or(""))
         }
-        HostEvent::Request { .. } => {} // never: require_approval is off
+        // Never: require_approval is off, and only an embedder emits Stopped.
+        HostEvent::Request { .. } | HostEvent::RequestClosed | HostEvent::Stopped => {}
     })
     .unwrap_or_else(|e| panic!("{e}"));
     println!("Host ready. On the controller PC open the link for the network it shares with this PC:\n");
     for ip in &host.addresses {
         println!("  http://{ip}:{}/?token={}", host.port, host.token);
+    }
+    if host.addresses.is_empty() {
+        println!("  http://<this-pc-ip>:{}/?token={}  (no LAN address found)", host.port, host.token);
     }
     println!("\n  (same PC test: http://localhost:{}/?token={})\n", host.port, host.token);
     println!("Session code (also for internet connects by ID): {}", host.token);

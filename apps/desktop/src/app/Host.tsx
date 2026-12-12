@@ -1,11 +1,9 @@
-// Everything about *this* PC being viewed: the red banner, the approval dialog, chat, and toasts.
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import type { HostStatus, Perms, Via } from '../api';
-import { fmtDuration, useNow, type Toast } from './lib';
+// *This* PC being viewed: the red banner and the approval dialog.
+import { useEffect, useRef, useState } from 'react';
+import { APPROVAL_S, type HostSession, type Pending, type Perms, type Via } from '../api';
+import { fmtDuration, secondsLeft, useNow } from './lib';
 import { Icon, type IconName } from './ui';
 
-type Session = NonNullable<HostStatus['session']>;
-export type Msg = { me: boolean; text: string; at: number };
 // So the user can tell a request from across the room from one across the world.
 const viaText = (via: Via) => (via === 'internet' ? 'Over the internet' : 'On your network');
 
@@ -16,7 +14,7 @@ const PERMS: [keyof Perms, string, IconName][] = [
 ];
 
 export function ControlBanner({ session, onDisconnect, onPerms, unread, chatOpen, onChat }: {
-  session: Session; onDisconnect: () => void; onPerms: (p: Perms) => void; unread: number; chatOpen: boolean; onChat: () => void;
+  session: HostSession; onDisconnect: () => void; onPerms: (p: Perms) => void; unread: number; chatOpen: boolean; onChat: () => void;
 }) {
   const now = useNow();
   return (
@@ -43,13 +41,13 @@ export function ControlBanner({ session, onDisconnect, onPerms, unread, chatOpen
   );
 }
 
-export function RequestModal({ req, onRespond }: { req: { name: string; ip: string; via: Via }; onRespond: (accept: boolean) => Promise<unknown> }) {
+export function RequestModal({ req, onRespond }: { req: Pending; onRespond: (accept: boolean) => Promise<unknown> }) {
   const ref = useRef<HTMLDialogElement>(null);
   const declineRef = useRef<HTMLButtonElement>(null);
-  const [start] = useState(Date.now);
   const [busy, setBusy] = useState(false);
+  // Counts down to the host's own deadline, so Accept can't outlive the request.
   const now = useNow();
-  const left = Math.max(0, 30 - Math.floor((now - start) / 1000));
+  const left = secondsLeft(req.expires_ms, now);
 
   useEffect(() => {
     const d = ref.current!;
@@ -71,63 +69,12 @@ export function RequestModal({ req, onRespond }: { req: { name: string; ip: stri
       <p id="req-desc"><strong>{req.name}</strong> wants to view and control this PC.</p>
       <p className="muted small">{viaText(req.via)}, from <span className="addr">{req.ip}</span></p>
       <p className="muted small">Only accept if you know who this is. You can disconnect at any time.</p>
-      <div className="countdown" aria-hidden="true"><span style={{ width: `${(left / 30) * 100}%` }} /></div>
+      <div className="countdown" aria-hidden="true"><span style={{ width: `${Math.min(1, left / APPROVAL_S) * 100}%` }} /></div>
       <p className="muted small">{left > 0 ? `Declines automatically in ${left} s` : 'Request expired'}</p>
       <div className="modal-actions">
         <button ref={declineRef} className="btn" disabled={busy} onClick={() => answer(false)}>Decline</button>
         <button className="btn btn-primary" disabled={busy || left === 0} onClick={() => answer(true)}>Accept</button>
       </div>
     </dialog>
-  );
-}
-
-export function ChatPanel({ peer, msgs, onSend, onClose }: {
-  peer: string; msgs: Msg[]; onSend: (t: string) => Promise<boolean>; onClose: () => void;
-}) {
-  const [text, setText] = useState('');
-  const end = useRef<HTMLDivElement>(null);
-  const input = useRef<HTMLInputElement>(null);
-  useEffect(() => { input.current?.focus(); }, []);
-  useEffect(() => { end.current?.scrollIntoView({ block: 'end' }); }, [msgs.length]);
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    const t = text.trim();
-    if (t && (await onSend(t))) setText('');
-  };
-  return (
-    <aside className="chat" aria-label={`Chat with ${peer}`} onKeyDown={e => e.key === 'Escape' && onClose()}>
-      <div className="chat-head">
-        <strong>Chat with {peer}</strong>
-        <span className="grow" />
-        <button className="btn btn-quiet btn-icon" aria-label="Close chat" onClick={onClose}><Icon name="x" size={16} /></button>
-      </div>
-      <div className="chat-log" role="log" aria-live="polite">
-        {msgs.length === 0 && <p className="muted empty">Messages you send appear on {peer}'s screen.</p>}
-        {msgs.map((m, i) => (
-          <div key={i} className={`bubble${m.me ? ' me' : ''}`}>
-            <span className="sr-only">{m.me ? 'You' : peer}: </span>{m.text}
-          </div>
-        ))}
-        <div ref={end} />
-      </div>
-      <form className="chat-send" onSubmit={submit}>
-        <input ref={input} aria-label="Message" placeholder="Write a message" maxLength={4000} value={text} onChange={e => setText(e.target.value)} />
-        <button className="btn btn-primary btn-icon" type="submit" aria-label="Send"><Icon name="send" size={16} /></button>
-      </form>
-    </aside>
-  );
-}
-
-export function Toasts({ toasts, dismiss }: { toasts: Toast[]; dismiss: (id: number) => void }) {
-  return (
-    <div className="toasts" role="status" aria-live="polite">
-      {toasts.map(t => (
-        <div key={t.id} className={`toast${t.tone ? ` toast-${t.tone}` : ''}`}>
-          <span className="toast-text">{t.text}</span>
-          {t.action && <button className="btn btn-sm" onClick={() => { t.action!.run(); dismiss(t.id); }}>{t.action.label}</button>}
-          <button className="btn btn-quiet btn-icon" aria-label="Dismiss" onClick={() => dismiss(t.id)}><Icon name="x" size={14} /></button>
-        </div>
-      ))}
-    </div>
   );
 }

@@ -1,60 +1,120 @@
 # RemoteDesk
 
-Windows host streams its primary screen over WebRTC (H.264) to another PC on the same network, and takes mouse and keyboard input back. The viewer can be the RemoteDesk desktop app or a plain browser.
+An AnyDesk-style remote desktop for Windows. A host PC streams its screen over WebRTC (H.264) and
+takes mouse and keyboard input back.
+
+- **On the same network**, connect by address or pick the PC from the list. No server is needed.
+- **Over the internet**, connect by a 9-digit device ID through a connection server you run
+  yourself. A TURN relay is used only when the two PCs can't reach each other directly.
+
+The viewer is the RemoteDesk desktop app. On a LAN, a plain Chrome or Edge tab also works as a
+basic viewer.
 
 ## Features
-- **Share this PC:** session code, Accept/Decline prompt for every request (on by default), optional unattended-access password, lockout after 5 wrong codes, a red frame and banner while controlled, live permission toggles (mouse & keyboard / clipboard / files), chat, and Disconnect. Closing the window while sharing keeps it in the tray.
-- **Connect:** finds RemoteDesk PCs on your network automatically, plus recent connections and an address book with favorites. Connection history for both directions.
-- **In a session:** monitor switching, quality presets (Best quality / Balanced / Fastest), Fit or 1:1 view, a view-only mode, special keys (Win, Alt+Tab, Task Manager…), two-way clipboard sync, chat, file sending (button or drag-and-drop, saved to `Downloads\RemoteDesk` on the other PC), screenshots (`Pictures\RemoteDesk`), the remote cursor, live stats and auto-reconnect.
-- The protocol is documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
-```
-apps/desktop/         RemoteDesk desktop app (Tauri 2 + React): "Share this PC" and "Connect to a PC"
-host/                 Rust host engine (library + small CLI)
-  src/lib.rs          Host::start: HTTP (viewer page + POST /offer), WebRTC session
-  src/main.rs         CLI wrapper that prints the links
-  src/capture.rs      primary-monitor capture + OpenH264 encode
-  src/input.rs        mouse/keyboard injection (enigo), releases held keys on disconnect
-  static/index.html   controller/viewer (plain browser page, served by the host)
-```
+**Sharing this PC**
+- A session code that changes every time you start sharing.
+- An Accept/Decline prompt for each request (on by default), with a 30 s timeout.
+- An optional unattended-access password (at least 8 characters).
+- A 60 s lockout after 5 wrong codes from one IP.
+- A red banner while someone is in control, with live toggles for mouse and keyboard, clipboard and
+  file transfer, plus chat and Disconnect.
+- Closing the window while sharing keeps it running in the tray.
 
-## Build requirements (Windows)
-- Rust (`winget install Rustlang.Rustup`)
-- VS 2022 Build Tools with the C++ workload (OpenH264 is compiled from source)
-- NASM on PATH (`winget install NASM.NASM`). Without it OpenH264 quietly builds without its SIMD assembly and encodes about 4× slower.
-- For the desktop app, also Node.js and pnpm.
+**Connecting**
+- LAN discovery, connecting by address or pasted link, or by device ID over the internet.
+- Recent connections, an address book with favorites and saved passwords, and history for both
+  directions.
 
-## Run the desktop app
+**In a session**
+- **Display:** pick which monitor to view, with the remote cursor drawn over the video. Fit or 1:1
+  view, and fullscreen.
+- **Quality:** three presets (12 / 6 / 2.5 Mbps), and an automatic step down when packets are being
+  lost.
+- **Input:** a view-only mode, and special keys (Win, Alt+Tab, Task Manager and more).
+- **Clipboard:** two-way text sync.
+- **Chat.**
+- **Files:** send files to the other PC with the button or by drag and drop. They are saved to
+  `Downloads\RemoteDesk` there.
+- **Screenshots:** saved to `Pictures\RemoteDesk`.
+- **Stats:** fps, bitrate, round trip, packet loss, and whether the route is direct or relayed.
+- **Auto-reconnect:** after a network drop, without asking the host to approve again (resume
+  token).
 
-```
+## Quick start
+
+**Build requirements (Windows):**
+- Rust (`winget install Rustlang.Rustup`).
+- VS 2022 Build Tools with the C++ workload, because OpenH264 is compiled from source.
+- NASM on PATH (`winget install NASM.NASM`). Without it, encoding is about 4× slower.
+- Node.js 24+ and pnpm.
+
+```sh
 cd apps/desktop
 pnpm install
 pnpm tauri dev      # development
 pnpm tauri build    # installer in target/release/bundle/
 ```
 
-On the PC to be controlled, click **Share this PC** and give the other person the code and address. On the other PC, open **Connect to a PC** and enter them, or paste the link. A red banner appears on the shared PC while someone is connected, with a Disconnect button.
+**On the same network:**
+1. On the PC to be controlled, turn on **Share this PC**.
+2. On the other PC, open **Connect**, pick the PC from "On your network" (or enter its address),
+   and type the session code.
+3. Allow the Windows Firewall prompt (private networks) the first time.
 
-## Run the host without the app (CLI)
+**Over the internet:**
+1. Deploy the connection server ([docs/DEPLOY.md](docs/DEPLOY.md)), or run it locally:
+   `cd server && pnpm install && node src/index.js`.
+2. Set **Settings → Connection server** on both PCs.
+3. The host shows **Your ID**. Connect with that ID plus the session code.
 
-On the PC to be controlled:
+**Without the app (CLI host):**
+1. Run `cd host && cargo run --release`. Add `-- --server <url>` to register an ID as well.
+2. It prints a link like `http://192.168.1.20:8080/?token=...`. Open it in Chrome or Edge on the
+   other PC.
+
+The CLI host doesn't ask for approval: anyone with the link controls the PC.
+
+## Known limits
+
+**What it can't do**
+- No audio. Files go only from the viewer to the host.
+- One viewer at a time: a new viewer replaces the current one.
+- The host is Windows-only, and so is keyboard injection.
+- UAC prompts and Ctrl+Alt+Del can't be seen or controlled, because the host runs as the
+  logged-in user, not as a service.
+
+**Video**
+- Software H.264 (OpenH264), up to 30 fps. A still screen sends almost nothing.
+- After packet loss, the picture recovers on the next keyframe. The viewer asks for one, and one is
+  sent at least every 2 s.
+
+**Security**
+- On the LAN, the code or password travels over plain HTTP. The video is still encrypted (DTLS-SRTP).
+- The connection server sees session codes and passwords, and relays the SDP. Run your own.
+- The unattended password and saved passwords are stored in plain text in the app's local storage.
+
+**Browser viewer**
+- LAN only, with video and input only.
+- Win, Alt+Tab and Esc are captured only in fullscreen, and only on HTTPS or localhost.
+
+**Connection server**
+- A single instance (see [ARCHITECTURE.md §11](docs/ARCHITECTURE.md#11-scaling)).
+
+## Documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how it fits together, why it's built this way, how
+  errors are handled, the security model, scaling.
+- [docs/TESTING.md](docs/TESTING.md): automated suites, a manual checklist for each feature, and
+  testing the internet path locally.
+- [docs/PROTOCOL.md](docs/PROTOCOL.md): the wire contract between host, viewer, shell and server.
+- [docs/DEPLOY.md](docs/DEPLOY.md): running the connection server with TURN and HTTPS.
 
 ```
-cd host
-cargo run --release
+apps/desktop/src/        React UI (host screens + viewer)
+apps/desktop/src-tauri/  Tauri shell: commands, events, tray
+host/                    Rust engine (library + CLI) and the plain-browser viewer
+server/                  Node connection server (device IDs, offer relay, TURN credentials)
+deploy/                  docker-compose: server + coturn + Caddy
+docs/                    the documents above
 ```
-
-It prints a link like `http://192.168.1.20:8080/?token=...`. Open that link in Chrome or Edge on the other PC. Allow the Windows Firewall prompt (private networks) the first time.
-
-Anyone who has the link can control the PC. A new token is generated on every start.
-
-## Known limits (by design, for now)
-- LAN only. Connecting over the internet needs a signaling server and STUN/TURN, which aren't built yet.
-- No remote audio, and files only go from the viewer to the shared PC.
-- One viewer at a time, primary monitor only, software H.264, up to 30 fps at ~8 Mbps. Capture uses DXGI, so a still screen costs almost nothing.
-- Measured encode speed on this PC: about 25 ms per 1080p frame when the whole screen is moving.
-- The remote cursor isn't drawn into the video, because DXGI leaves it out. Your local pointer over the video stands in for it.
-- A keyframe is sent every 2 s instead of answering PLI requests, so after packet loss the picture recovers within about 2 s.
-- Alt+Tab, the Win key and Esc are captured only in fullscreen and only on HTTPS or localhost (browser Keyboard Lock). On plain LAN http they stay local.
-- UAC prompts and Ctrl+Alt+Del don't come through: the host runs as a normal user, not as a SYSTEM service.
-- For latency, fps and RTT details, use the stats in the viewer toolbar and `chrome://webrtc-internals`.

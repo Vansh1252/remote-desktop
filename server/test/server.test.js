@@ -2,6 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import WebSocket from 'ws';
 import { configFromEnv, createServer } from '../src/app.js';
 
@@ -154,6 +158,109 @@ test('504 when the host never answers', async (t) => {
   assert.equal(r.status, 504);
   assert.equal(await r.text(), 'timeout');
   h.close();
+});
+
+test('a late answer after 504 is ignored and the host stays connected', async (t) => {
+  const { base, wsUrl } = await start(t, { OFFER_TIMEOUT_MS: '100' });
+  const h = await registered(wsUrl);
+  const res = postOffer(base, h.id);
+  const { sid } = await h.next();
+  assert.equal((await res).status, 504);
+  h.json({ t: 'answer', sid, status: 200, body: '{}' });
+  // Still registered: the next offer is relayed to it.
+  const res2 = postOffer(base, h.id);
+  const o2 = await h.next();
+  h.json({ t: 'answer', sid: o2.sid, status: 401, body: 'bad token' });
+  assert.equal((await res2).status, 401);
+  h.close();
+});
+
+test("a replaced host's pending offers get 404", async (t) => {
+  const { base, wsUrl } = await start(t);
+  const a = await registered(wsUrl);
+  const res = postOffer(base, a.id);
+  await a.next();
+  const b = await registered(wsUrl, a.id, a.key);
+  assert.equal((await res).status, 404);
+  b.close();
+});
+
+test('a DB error costs one connection, not the process', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'rd-test-'));
+  const dbPath = join(dir, 'rd.db');
+  const { wsUrl, base } = await start(t, { DB_PATH: dbPath });
+  // Another connection holds the write lock longer than busy_timeout: the insert must fail.
+  const locker = new DatabaseSync(dbPath);
+  locker.exec('BEGIN IMMEDIATE');
+  t.after(() => {
+    locker.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const ws = await host(wsUrl);
+  ws.json({ t: 'register', v: 1, id: null, key: null });
+  await ws.closed;
+  assert.equal((await fetch(`${base}/health`)).status, 200);
+  locker.exec('ROLLBACK');
+  (await registered(wsUrl)).close();
+});
+
+test('identities persist in a file DB across restarts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rd-test-'));
+  const env = configFromEnv({ DB_PATH: join(dir, 'sub', 'rd.db') });
+  const run = async (fn) => {
+    const { server, close } = createServer(env);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      return await fn(`ws://127.0.0.1:${server.address().port}/host`);
+    } finally {
+      await close();
+    }
+  };
+  const a = await run(async (u) => { const h = await registered(u); h.close(); return h; });
+  await run(async (u) => { const h = await registered(u, a.id, a.key); assert.equal(h.id, a.id); h.close(); });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('one IP cannot open unlimited /host connections', async (t) => {
+  const { wsUrl } = await start(t, { WS_PER_MIN: '3' });
+  const socks = [];
+  for (let i = 0; i < 3; i++) socks.push(await host(wsUrl));
+  const ws = new WebSocket(wsUrl);
+  ws.on('error', () => {});
+  const [code] = await once(ws, 'close');
+  assert.equal(code, 1006); // terminated without a handshake reply
+  for (const s of socks) s.close();
+});
+
+test('one IP cannot mint unlimited device IDs', async (t) => {
+  const { wsUrl } = await start(t, { NEW_IDS_PER_HOUR: '2' });
+  const a = await registered(wsUrl);
+  const b = await registered(wsUrl);
+  const c = await host(wsUrl);
+  c.json({ t: 'register', v: 1, id: null, key: null });
+  await c.closed;
+  // Known identities still get in.
+  a.close();
+  await a.closed;
+  (await registered(wsUrl, a.id, a.key)).close();
+  b.close();
+});
+
+test('the .env.example TURN secret is refused', () => {
+  assert.throws(() => configFromEnv({ TURN_SECRET: 'change-me' }), /placeholder/);
+});
+
+test('a malformed URL is a 400, not a 500', async (t) => {
+  const { base } = await start(t);
+  const { request } = await import('node:http');
+  const u = new URL(base);
+  const status = await new Promise((resolve, reject) => {
+    const req = request({ host: u.hostname, port: u.port, path: '//[', method: 'GET' }, (r) => { r.resume(); resolve(r.statusCode); });
+    req.on('error', reject);
+    req.end();
+  });
+  assert.equal(status, 400);
 });
 
 test("a host cannot answer another host's offer", async (t) => {

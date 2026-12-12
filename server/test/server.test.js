@@ -1,0 +1,281 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { once } from 'node:events';
+import WebSocket from 'ws';
+import { configFromEnv, createServer } from '../src/app.js';
+
+const SDP = { type: 'offer', sdp: 'v=0\r\n' };
+
+/** Real server on a random port with an in-memory DB; closed when the test ends. */
+async function start(t, env = {}) {
+  const { server, close } = createServer(configFromEnv({ DB_PATH: ':memory:', ...env }));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(close);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  return { base, wsUrl: base.replace('http', 'ws') + '/host' };
+}
+
+/** Fake host: a ws client with a message queue. */
+async function host(wsUrl) {
+  const ws = new WebSocket(wsUrl);
+  const queue = [];
+  const waiters = [];
+  ws.on('message', (d) => {
+    const m = JSON.parse(d);
+    waiters.length ? waiters.shift()(m) : queue.push(m);
+  });
+  await once(ws, 'open');
+  ws.next = () => (queue.length ? Promise.resolve(queue.shift()) : new Promise((r) => waiters.push(r)));
+  ws.json = (m) => ws.send(JSON.stringify(m));
+  ws.closed = once(ws, 'close');
+  return ws;
+}
+
+async function registered(wsUrl, id = null, key = null) {
+  const ws = await host(wsUrl);
+  ws.json({ t: 'register', v: 1, id, key });
+  const m = await ws.next();
+  assert.equal(m.t, 'registered');
+  return Object.assign(ws, { id: m.id, key: m.key });
+}
+
+const postOffer = (base, id, { token = 'secret', name = 'Viewer', body = JSON.stringify(SDP) } = {}) =>
+  fetch(`${base}/d/${id}/offer?token=${encodeURIComponent(token)}&name=${encodeURIComponent(name)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body,
+  });
+
+test('register new, then reuse the same identity', async (t) => {
+  const { wsUrl } = await start(t);
+  const a = await registered(wsUrl);
+  assert.match(a.id, /^[1-9]\d{8}$/);
+  assert.match(a.key, /^[A-Za-z0-9_-]{43}$/);
+  a.close();
+  await a.closed;
+  const b = await registered(wsUrl, a.id, a.key);
+  assert.equal(b.id, a.id);
+  assert.equal(b.key, a.key);
+  b.close();
+});
+
+test('bad_key for a wrong key and for an unknown ID', async (t) => {
+  const { wsUrl } = await start(t);
+  const a = await registered(wsUrl);
+  a.close();
+  for (const [id, key] of [[a.id, 'x'.repeat(43)], ['123456789', a.key]]) {
+    const ws = await host(wsUrl);
+    ws.json({ t: 'register', v: 1, id, key });
+    assert.deepEqual(await ws.next(), { t: 'error', code: 'bad_key' });
+    await ws.closed;
+  }
+});
+
+test('bad_request for malformed register', async (t) => {
+  const { wsUrl } = await start(t);
+  const ws = await host(wsUrl);
+  ws.json({ t: 'register', v: 1, id: '123456789', key: null });
+  assert.deepEqual(await ws.next(), { t: 'error', code: 'bad_request' });
+  await ws.closed;
+});
+
+test('a second registration of the same ID replaces the first', async (t) => {
+  const { base, wsUrl } = await start(t);
+  const a = await registered(wsUrl);
+  const b = await registered(wsUrl, a.id, a.key);
+  assert.deepEqual(await a.next(), { t: 'error', code: 'replaced' });
+  await a.closed;
+  // Offers now go to b.
+  const res = postOffer(base, a.id);
+  const offer = await b.next();
+  b.json({ t: 'answer', sid: offer.sid, status: 401, body: 'bad token' });
+  assert.equal((await res).status, 401);
+  b.close();
+});
+
+test('offer is relayed and the 200 answer body passed through', async (t) => {
+  const { base, wsUrl } = await start(t);
+  const h = await registered(wsUrl);
+  const res = postOffer(base, h.id, { token: 'tok 1', name: 'Bob PC' });
+  const offer = await h.next();
+  assert.equal(offer.t, 'offer');
+  assert.match(offer.sid, /^[0-9a-f]{32}$/);
+  assert.equal(offer.token, 'tok 1');
+  assert.equal(offer.name, 'Bob PC');
+  assert.equal(offer.ip, '127.0.0.1');
+  assert.deepEqual(offer.sdp, SDP);
+  assert.ok(Array.isArray(offer.ice));
+  const answer = JSON.stringify({ type: 'answer', sdp: 'v=0\r\nanswer' });
+  h.json({ t: 'answer', sid: offer.sid, status: 200, body: answer });
+  const r = await res;
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get('access-control-allow-origin'), '*');
+  assert.match(r.headers.get('content-type'), /application\/json/);
+  assert.equal(await r.text(), answer);
+  h.close();
+});
+
+test('401 from the host passes through', async (t) => {
+  const { base, wsUrl } = await start(t);
+  const h = await registered(wsUrl);
+  const res = postOffer(base, h.id, { token: 'wrong' });
+  const offer = await h.next();
+  h.json({ t: 'answer', sid: offer.sid, status: 401, body: 'bad token' });
+  const r = await res;
+  assert.equal(r.status, 401);
+  assert.equal(await r.text(), 'bad token');
+  h.close();
+});
+
+test('404 offline for an unknown ID and for a host that drops mid-offer', async (t) => {
+  const { base, wsUrl } = await start(t);
+  const r1 = await postOffer(base, '987654321');
+  assert.equal(r1.status, 404);
+  assert.equal(await r1.text(), 'offline');
+  assert.equal((await postOffer(base, 'nonsense')).status, 404);
+
+  const h = await registered(wsUrl);
+  const res = postOffer(base, h.id);
+  await h.next();
+  h.terminate();
+  const r2 = await res;
+  assert.equal(r2.status, 404);
+  assert.equal(await r2.text(), 'offline');
+});
+
+test('504 when the host never answers', async (t) => {
+  const { base, wsUrl } = await start(t, { OFFER_TIMEOUT_MS: '150' });
+  const h = await registered(wsUrl);
+  const res = postOffer(base, h.id);
+  await h.next();
+  const r = await res;
+  assert.equal(r.status, 504);
+  assert.equal(await r.text(), 'timeout');
+  h.close();
+});
+
+test("a host cannot answer another host's offer", async (t) => {
+  const { base, wsUrl } = await start(t, { OFFER_TIMEOUT_MS: '300' });
+  const victim = await registered(wsUrl);
+  const evil = await registered(wsUrl);
+  const res = postOffer(base, victim.id);
+  const offer = await victim.next();
+  evil.json({ t: 'answer', sid: offer.sid, status: 200, body: '{"type":"answer","sdp":"evil"}' });
+  // The forged answer is ignored; the real host's answer still counts.
+  await new Promise((r) => setTimeout(r, 50));
+  victim.json({ t: 'answer', sid: offer.sid, status: 403, body: 'declined' });
+  const r = await res;
+  assert.equal(r.status, 403);
+  assert.equal(await r.text(), 'declined');
+  victim.close();
+  evil.close();
+});
+
+test('400 for a body that is not an SDP offer', async (t) => {
+  const { base, wsUrl } = await start(t);
+  const h = await registered(wsUrl);
+  assert.equal((await postOffer(base, h.id, { body: 'not json' })).status, 400);
+  assert.equal((await postOffer(base, h.id, { token: 'x'.repeat(300) })).status, 400);
+  h.close();
+});
+
+test('413 for a body over 64 KB', async (t) => {
+  const { base } = await start(t);
+  const r = await postOffer(base, '123456789', { body: 'x'.repeat(64 * 1024 + 1) });
+  assert.equal(r.status, 413);
+  assert.equal(r.headers.get('access-control-allow-origin'), '*');
+});
+
+test('429 after 20 offers per minute from one IP', async (t) => {
+  const { base } = await start(t);
+  for (let i = 0; i < 20; i++) assert.equal((await postOffer(base, '123456789')).status, 404);
+  const r = await postOffer(base, '123456789');
+  assert.equal(r.status, 429);
+});
+
+test('429 after 30 /ice per minute from one IP', async (t) => {
+  const { base } = await start(t);
+  for (let i = 0; i < 30; i++) assert.equal((await fetch(`${base}/ice`)).status, 200);
+  assert.equal((await fetch(`${base}/ice`)).status, 429);
+});
+
+test('X-Forwarded-For is used only with TRUST_PROXY=1', async (t) => {
+  for (const [trust, want] of [['1', '203.0.113.9'], ['', '127.0.0.1']]) {
+    const { base, wsUrl } = await start(t, { TRUST_PROXY: trust });
+    const h = await registered(wsUrl);
+    const res = fetch(`${base}/d/${h.id}/offer?token=t`, {
+      method: 'POST',
+      headers: { 'X-Forwarded-For': '6.6.6.6, 203.0.113.9' },
+      body: JSON.stringify(SDP),
+    });
+    const offer = await h.next();
+    assert.equal(offer.ip, want);
+    h.json({ t: 'answer', sid: offer.sid, status: 401, body: 'bad token' });
+    await res;
+    h.close();
+  }
+});
+
+test('/ice returns TURN credentials with a valid coturn HMAC', async (t) => {
+  const secret = 's3cret';
+  const { base } = await start(t, {
+    TURN_URLS: 'turn:turn.example.com:3478?transport=udp, turns:turn.example.com:5349?transport=tcp',
+    TURN_SECRET: secret,
+    STUN_URLS: 'stun:turn.example.com:3478',
+  });
+  const r = await fetch(`${base}/ice`);
+  assert.equal(r.headers.get('access-control-allow-origin'), '*');
+  const { iceServers } = await r.json();
+  assert.deepEqual(iceServers[0], { urls: ['stun:turn.example.com:3478'] });
+  const turn = iceServers[1];
+  assert.deepEqual(turn.urls, ['turn:turn.example.com:3478?transport=udp', 'turns:turn.example.com:5349?transport=tcp']);
+  const [expiry, suffix] = turn.username.split(':');
+  assert.equal(suffix, 'rd');
+  const ttl = Number(expiry) - Date.now() / 1000;
+  assert.ok(ttl > 86400 - 10 && ttl <= 86400, `ttl ${ttl}`);
+  assert.equal(turn.credential, createHmac('sha1', secret).update(turn.username).digest('base64'));
+});
+
+test('/ice is STUN only when TURN is not configured', async (t) => {
+  const { base } = await start(t, { TURN_SECRET: 'only-secret' });
+  const { iceServers } = await (await fetch(`${base}/ice`)).json();
+  assert.deepEqual(iceServers, [{ urls: ['stun:stun.l.google.com:19302'] }]);
+});
+
+test('/health, CORS preflight, unknown route', async (t) => {
+  const { base } = await start(t);
+  const h = await fetch(`${base}/health`);
+  assert.equal(h.status, 200);
+  assert.equal(await h.text(), 'ok');
+  const p = await fetch(`${base}/d/123456789/offer`, {
+    method: 'OPTIONS',
+    headers: { Origin: 'http://tauri.localhost', 'Access-Control-Request-Method': 'POST' },
+  });
+  assert.equal(p.status, 204);
+  assert.equal(p.headers.get('access-control-allow-origin'), '*');
+  assert.match(p.headers.get('access-control-allow-methods'), /POST/);
+  assert.equal((await fetch(`${base}/nope`)).status, 404);
+});
+
+test('a host that does not register in time is closed', async (t) => {
+  const { wsUrl } = await start(t, { REGISTER_TIMEOUT_MS: '100' });
+  const ws = await host(wsUrl);
+  const started = Date.now();
+  await ws.closed;
+  assert.ok(Date.now() - started < 2000);
+});
+
+test('close() drops hosts and answers pending viewers 404', async () => {
+  const { server, close } = createServer(configFromEnv({ DB_PATH: ':memory:' }));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const h = await registered(base.replace('http', 'ws') + '/host');
+  const res = postOffer(base, h.id);
+  await h.next();
+  await close();
+  assert.equal((await res).status, 404);
+  await h.closed;
+});

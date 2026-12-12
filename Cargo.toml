@@ -1,0 +1,10 @@
+[workspace]
+resolver = "3"
+members = ["host", "apps/desktop/src-tauri"]
+
+# C++ encoder is unusably slow unoptimized; keep it fast even in debug builds.
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+
+[profile.release]
+strip = true

@@ -1,0 +1,143 @@
+import { useState, type FormEvent, type ReactNode } from 'react';
+import { errText, openFolder, type Quality } from '../api';
+import { serverUrl } from '../rtc';
+import type { Settings, Theme, ToastFn } from './lib';
+import { Icon, SecretInput, Switch } from './ui';
+
+function Row({ id, title, desc, children }: { id: string; title: string; desc?: ReactNode; children: ReactNode }) {
+  return (
+    <div className="set-row">
+      <div className="set-text">
+        <div id={id} className="set-title">{title}</div>
+        {desc && <div className="set-desc">{desc}</div>}
+      </div>
+      <div className="set-control">{children}</div>
+    </div>
+  );
+}
+
+function Segmented<T extends string>({ name, labelledBy, value, options, onChange }: {
+  name: string; labelledBy: string; value: T; options: [T, string][]; onChange: (v: T) => void;
+}) {
+  return (
+    <div className="segmented" role="radiogroup" aria-labelledby={labelledBy}>
+      {options.map(([v, label]) => (
+        <label key={v} className={v === value ? 'is-on' : undefined}>
+          <input type="radio" name={name} value={v} checked={v === value} onChange={() => onChange(v)} />
+          {label}
+        </label>
+      ))}
+    </div>
+  );
+}
+
+export default function SettingsPage({ settings, update, toast, fail }: {
+  settings: Settings; update: (p: Partial<Settings>) => void; toast: ToastFn; fail: (e: unknown) => void;
+}) {
+  const [name, setName] = useState(settings.deviceName);
+  const [pw, setPw] = useState('');
+  const [pwErr, setPwErr] = useState('');
+  const [server, setServer] = useState(settings.server);
+  const [serverErr, setServerErr] = useState('');
+
+  const saveName = (e?: FormEvent) => {
+    e?.preventDefault();
+    const n = name.trim();
+    if (!n) return setName(settings.deviceName);
+    if (n !== settings.deviceName) { update({ deviceName: n }); toast({ text: 'Device name saved' }); }
+  };
+  const savePw = (e: FormEvent) => {
+    e.preventDefault();
+    if (pw.length < 8) return setPwErr('Use at least 8 characters.');
+    update({ password: pw });
+    setPw('');
+    toast({ text: 'Unattended access password saved' });
+  };
+
+  const saveServer = (e: FormEvent) => {
+    e.preventDefault();
+    let url: string;
+    try { url = serverUrl(server); } catch (err) { return setServerErr(errText(err)); }
+    setServer(url);
+    if (url === settings.server) return;
+    update({ server: url });
+    toast({ text: url ? 'Connection server saved' : 'Connection server removed. Internet connections are off.' });
+  };
+
+  return (
+    <div className="page">
+      <header className="page-head"><h1>Settings</h1></header>
+
+      <section className="card set-group" aria-labelledby="sg-device">
+        <h2 id="sg-device">This device</h2>
+        <Row id="s-name" title="Device name" desc="Shown to people who connect to this PC and on their network list.">
+          <form onSubmit={saveName}>
+            <input aria-labelledby="s-name" value={name} onChange={e => setName(e.target.value)} onBlur={() => saveName()} maxLength={64} />
+          </form>
+        </Row>
+        <Row id="s-auto" title="Start sharing when RemoteDesk opens">
+          <Switch label="Start sharing when RemoteDesk opens" checked={settings.autoStart} onChange={v => update({ autoStart: v })} />
+        </Row>
+      </section>
+
+      <section className="card set-group" aria-labelledby="sg-security">
+        <h2 id="sg-security">Security</h2>
+        <Row id="s-approve" title="Ask before accepting connections"
+          desc="Someone with the session code waits until you click Accept.">
+          <Switch label="Ask before accepting connections" checked={settings.requireApproval} onChange={v => update({ requireApproval: v })} />
+        </Row>
+        <Row id="s-pw" title="Unattended access password"
+          desc={<>
+            {settings.password ? <strong className="ok">A password is set.</strong> : 'No password set.'}{' '}
+            Anyone who knows this password can connect and control this PC without your approval, while sharing is on.
+          </>}>
+          <form className="pw-form" onSubmit={savePw}>
+            <SecretInput value={pw} onChange={v => { setPw(v); setPwErr(''); }} placeholder={settings.password ? 'New password' : 'At least 8 characters'} />
+            <button className="btn" type="submit">{settings.password ? 'Change' : 'Set password'}</button>
+            {settings.password && (
+              <button className="btn btn-quiet" type="button"
+                onClick={() => { update({ password: '' }); toast({ text: 'Unattended access password removed' }); }}>Remove</button>
+            )}
+          </form>
+          {pwErr && <p className="error" role="alert">{pwErr}</p>}
+        </Row>
+      </section>
+
+      <section className="card set-group" aria-labelledby="sg-net">
+        <h2 id="sg-net">Internet</h2>
+        <Row id="s-server" title="Connection server"
+          desc={<>Needed to connect over the internet by device ID, both ways. Leave empty to use only your local network.
+            Set up your own: see docs/DEPLOY.md.</>}>
+          <form className="pw-form" onSubmit={saveServer}>
+            <input aria-labelledby="s-server" inputMode="url" value={server} spellCheck={false} autoComplete="off"
+              placeholder="https://connect.example.com" onChange={e => { setServer(e.target.value); setServerErr(''); }} />
+            <button className="btn" type="submit">Save</button>
+          </form>
+          {serverErr && <p className="error" role="alert">{serverErr}</p>}
+        </Row>
+      </section>
+
+      <section className="card set-group" aria-labelledby="sg-view">
+        <h2 id="sg-view">Viewing</h2>
+        <Row id="s-quality" title="Default connection quality" desc="You can still change it during a session.">
+          <Segmented<Quality> name="quality" labelledBy="s-quality" value={settings.quality} onChange={v => update({ quality: v })}
+            options={[['quality', 'Best quality'], ['balanced', 'Balanced'], ['speed', 'Fastest']]} />
+        </Row>
+        <Row id="s-theme" title="Theme">
+          <Segmented<Theme> name="theme" labelledBy="s-theme" value={settings.theme} onChange={v => update({ theme: v })}
+            options={[['dark', 'Dark'], ['light', 'Light'], ['system', 'System']]} />
+        </Row>
+      </section>
+
+      <section className="card set-group" aria-labelledby="sg-files">
+        <h2 id="sg-files">Folders</h2>
+        <Row id="s-recv" title="Received files" desc="Files sent to this PC during a session.">
+          <button className="btn" onClick={() => openFolder('received').catch(fail)}><Icon name="folder" size={16} />Open folder</button>
+        </Row>
+        <Row id="s-shots" title="Screenshots" desc="Screenshots you take while viewing another PC.">
+          <button className="btn" onClick={() => openFolder('screenshots').catch(fail)}><Icon name="folder" size={16} />Open folder</button>
+        </Row>
+      </section>
+    </div>
+  );
+}

@@ -1,0 +1,267 @@
+//! Remote input: JSON messages from the viewer's data channel -> enigo.
+use std::collections::HashSet;
+
+use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use serde::Deserialize;
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(tag = "t", rename_all = "snake_case")]
+enum Msg {
+    Move { x: f64, y: f64 },
+    Btn { b: u8, down: bool },
+    Wheel { dx: f64, dy: f64 },
+    Key { code: String, down: bool },
+    ReleaseAll,
+}
+
+/// How one physical key gets injected on Windows.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum PhysKey {
+    /// Set-1 scan code via `raw()`: layout independent, i.e. true physical key.
+    Scan(u16),
+    /// Virtual key via `Key::Other`. Used for E0-extended and numpad keys because enigo 0.6.1's
+    /// `raw()` derives the extended flag from MapVirtualKey: E0 keys (and its `EXT` 0xFF00 prefix)
+    /// lose the flag, and numpad scan codes (0x47..0x53 map to VK_LEFT etc.) wrongly gain it.
+    Vk(u32),
+}
+use PhysKey::{Scan, Vk};
+
+/// W3C `KeyboardEvent.code` -> Windows key. Values are Windows-specific.
+fn phys_key(code: &str) -> Option<PhysKey> {
+    Some(match code {
+        "Escape" => Scan(0x01),
+        "Digit1" => Scan(0x02),
+        "Digit2" => Scan(0x03),
+        "Digit3" => Scan(0x04),
+        "Digit4" => Scan(0x05),
+        "Digit5" => Scan(0x06),
+        "Digit6" => Scan(0x07),
+        "Digit7" => Scan(0x08),
+        "Digit8" => Scan(0x09),
+        "Digit9" => Scan(0x0A),
+        "Digit0" => Scan(0x0B),
+        "Minus" => Scan(0x0C),
+        "Equal" => Scan(0x0D),
+        "Backspace" => Scan(0x0E),
+        "Tab" => Scan(0x0F),
+        "KeyQ" => Scan(0x10),
+        "KeyW" => Scan(0x11),
+        "KeyE" => Scan(0x12),
+        "KeyR" => Scan(0x13),
+        "KeyT" => Scan(0x14),
+        "KeyY" => Scan(0x15),
+        "KeyU" => Scan(0x16),
+        "KeyI" => Scan(0x17),
+        "KeyO" => Scan(0x18),
+        "KeyP" => Scan(0x19),
+        "BracketLeft" => Scan(0x1A),
+        "BracketRight" => Scan(0x1B),
+        "Enter" => Scan(0x1C),
+        "ControlLeft" => Scan(0x1D),
+        "KeyA" => Scan(0x1E),
+        "KeyS" => Scan(0x1F),
+        "KeyD" => Scan(0x20),
+        "KeyF" => Scan(0x21),
+        "KeyG" => Scan(0x22),
+        "KeyH" => Scan(0x23),
+        "KeyJ" => Scan(0x24),
+        "KeyK" => Scan(0x25),
+        "KeyL" => Scan(0x26),
+        "Semicolon" => Scan(0x27),
+        "Quote" => Scan(0x28),
+        "Backquote" => Scan(0x29),
+        "ShiftLeft" => Scan(0x2A),
+        "Backslash" => Scan(0x2B),
+        "KeyZ" => Scan(0x2C),
+        "KeyX" => Scan(0x2D),
+        "KeyC" => Scan(0x2E),
+        "KeyV" => Scan(0x2F),
+        "KeyB" => Scan(0x30),
+        "KeyN" => Scan(0x31),
+        "KeyM" => Scan(0x32),
+        "Comma" => Scan(0x33),
+        "Period" => Scan(0x34),
+        "Slash" => Scan(0x35),
+        "ShiftRight" => Scan(0x36),
+        "AltLeft" => Scan(0x38),
+        "Space" => Scan(0x39),
+        "CapsLock" => Scan(0x3A),
+        "F1" => Scan(0x3B),
+        "F2" => Scan(0x3C),
+        "F3" => Scan(0x3D),
+        "F4" => Scan(0x3E),
+        "F5" => Scan(0x3F),
+        "F6" => Scan(0x40),
+        "F7" => Scan(0x41),
+        "F8" => Scan(0x42),
+        "F9" => Scan(0x43),
+        "F10" => Scan(0x44),
+        "IntlBackslash" => Scan(0x56),
+        "F11" => Scan(0x57),
+        "F12" => Scan(0x58),
+        // E0-extended keys: virtual keys (enigo sets the extended flag for these VKs itself).
+        "ControlRight" => Vk(0xA3),
+        "AltRight" => Vk(0xA5),
+        "MetaLeft" => Vk(0x5B),
+        "MetaRight" => Vk(0x5C),
+        "ContextMenu" => Vk(0x5D),
+        "PrintScreen" => Vk(0x2C),
+        "Insert" => Vk(0x2D),
+        "Delete" => Vk(0x2E),
+        "Home" => Vk(0x24),
+        "End" => Vk(0x23),
+        "PageUp" => Vk(0x21),
+        "PageDown" => Vk(0x22),
+        "ArrowLeft" => Vk(0x25),
+        "ArrowUp" => Vk(0x26),
+        "ArrowRight" => Vk(0x27),
+        "ArrowDown" => Vk(0x28),
+        // Numpad: virtual keys. ponytail: digits are always digits (host NumLock ignored) and
+        // NumpadEnter is plain Enter; send raw SendInput ourselves if nav-on-numpad ever matters.
+        "NumLock" => Vk(0x90),
+        "Numpad0" => Vk(0x60),
+        "Numpad1" => Vk(0x61),
+        "Numpad2" => Vk(0x62),
+        "Numpad3" => Vk(0x63),
+        "Numpad4" => Vk(0x64),
+        "Numpad5" => Vk(0x65),
+        "Numpad6" => Vk(0x66),
+        "Numpad7" => Vk(0x67),
+        "Numpad8" => Vk(0x68),
+        "Numpad9" => Vk(0x69),
+        "NumpadMultiply" => Vk(0x6A),
+        "NumpadAdd" => Vk(0x6B),
+        "NumpadSubtract" => Vk(0x6D),
+        "NumpadDecimal" => Vk(0x6E),
+        "NumpadDivide" => Vk(0x6F),
+        "NumpadEnter" => Vk(0x0D),
+        _ => return None,
+    })
+}
+
+/// Normalized [0,1] -> pixel in [0, size-1]. NaN -> 0.
+fn to_px(norm: f64, size: i32) -> i32 {
+    (norm.clamp(0.0, 1.0) * f64::from(size - 1)).round() as i32
+}
+
+/// The streamed monitor in virtual-desktop pixels (physical: the process is per-monitor DPI aware,
+/// which makes xcap's DEVMODE rect, GetCursorPos and SendInput all agree).
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+fn dir(down: bool) -> Direction {
+    if down { Direction::Press } else { Direction::Release }
+}
+
+pub struct Injector {
+    enigo: Enigo,
+    keys: HashSet<PhysKey>,
+    buttons: HashSet<Button>,
+}
+
+impl Injector {
+    pub fn new() -> Result<Self, String> {
+        let enigo = Enigo::new(&Settings::default()).map_err(|e| e.to_string())?;
+        Ok(Self { enigo, keys: HashSet::new(), buttons: HashSet::new() })
+    }
+
+    pub fn handle(&mut self, msg: &str, rect: Rect) {
+        let m: Msg = match serde_json::from_str(msg) {
+            Ok(m) => m,
+            Err(e) => return eprintln!("input: ignoring {msg:?}: {e}"),
+        };
+        let res = match m {
+            // ponytail: enigo's Abs move normalizes against the primary monitor without
+            // MOUSEEVENTF_VIRTUALDESK and relies on Windows extrapolating past 0..65535 for other
+            // monitors (enigo's own relative moves rely on the same); call SetCursorPos if a
+            // multi-monitor layout ever lands the pointer a pixel or two off.
+            Msg::Move { x, y } => {
+                self.enigo.move_mouse(rect.x + to_px(x, rect.w), rect.y + to_px(y, rect.h), Coordinate::Abs)
+            }
+            Msg::Btn { b, down } => {
+                let btn = match b {
+                    0 => Button::Left,
+                    1 => Button::Middle,
+                    2 => Button::Right,
+                    _ => return eprintln!("input: unknown button {b}"),
+                };
+                if down { self.buttons.insert(btn) } else { self.buttons.remove(&btn) };
+                self.enigo.button(btn, dir(down))
+            }
+            Msg::Wheel { dx, dy } => {
+                // Clamp: enigo multiplies by WHEEL_DELTA and would overflow on huge values.
+                let (dx, dy) = (dx.clamp(-50.0, 50.0) as i32, dy.clamp(-50.0, 50.0) as i32);
+                let r = if dy != 0 { self.enigo.scroll(dy, Axis::Vertical) } else { Ok(()) };
+                r.and_then(|()| if dx != 0 { self.enigo.scroll(dx, Axis::Horizontal) } else { Ok(()) })
+            }
+            Msg::Key { code, down } => {
+                if cfg!(not(windows)) {
+                    return eprintln!("input: keyboard injection is Windows-only (scan codes)");
+                }
+                let Some(k) = phys_key(&code) else {
+                    return eprintln!("input: unmapped key code {code:?}");
+                };
+                if down { self.keys.insert(k) } else { self.keys.remove(&k) };
+                self.key(k, dir(down))
+            }
+            Msg::ReleaseAll => return self.release_all(),
+        };
+        if let Err(e) = res {
+            eprintln!("input: injection failed for {msg:?}: {e}");
+        }
+    }
+
+    pub fn release_all(&mut self) {
+        for k in std::mem::take(&mut self.keys) {
+            if let Err(e) = self.key(k, Direction::Release) {
+                eprintln!("input: release {k:?} failed: {e}");
+            }
+        }
+        for b in std::mem::take(&mut self.buttons) {
+            if let Err(e) = self.enigo.button(b, Direction::Release) {
+                eprintln!("input: release {b:?} failed: {e}");
+            }
+        }
+    }
+
+    fn key(&mut self, k: PhysKey, d: Direction) -> enigo::InputResult<()> {
+        match k {
+            Scan(s) => self.enigo.raw(s, d),
+            Vk(v) => self.enigo.key(Key::Other(v), d),
+        }
+    }
+}
+
+impl Drop for Injector {
+    fn drop(&mut self) {
+        self.release_all()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapping_and_math() {
+        assert_eq!(phys_key("KeyA"), Some(Scan(0x1E)));
+        assert_eq!(phys_key("ArrowLeft"), Some(Vk(0x25)));
+        assert_eq!(phys_key("Numpad4"), Some(Vk(0x64)));
+        assert_eq!(phys_key("Bogus"), None);
+        assert_eq!(to_px(0.0, 1920), 0);
+        assert_eq!(to_px(1.0, 1920), 1919);
+        assert_eq!(to_px(0.5, 1921), 960);
+        assert_eq!(to_px(7.0, 1080), 1079);
+        assert_eq!(to_px(-1.0, 1080), 0);
+        assert_eq!(to_px(f64::NAN, 1080), 0);
+        let m: Msg = serde_json::from_str(r#"{"t":"release_all"}"#).unwrap();
+        assert_eq!(m, Msg::ReleaseAll);
+        let m: Msg = serde_json::from_str(r#"{"t":"wheel","dx":0,"dy":-3}"#).unwrap();
+        assert_eq!(m, Msg::Wheel { dx: 0.0, dy: -3.0 });
+    }
+}

@@ -1,0 +1,70 @@
+# RemoteDesk connection server + TURN relay + TLS. Run from this directory: docker compose up -d
+services:
+  server:
+    build: ../server
+    restart: unless-stopped
+    environment:
+      TRUST_PROXY: "1" # only Caddy can reach it (no published port)
+      STUN_URLS: stun:${DOMAIN}:3478
+      TURN_URLS: turn:${DOMAIN}:3478?transport=udp,turn:${DOMAIN}:3478?transport=tcp,turns:${DOMAIN}:5349?transport=tcp
+      TURN_SECRET: ${TURN_SECRET:?set TURN_SECRET in .env}
+    volumes:
+      - data:/data
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    # Gets a Let's Encrypt cert for DOMAIN and proxies HTTP + WebSocket, setting X-Forwarded-For.
+    command: caddy reverse-proxy --from ${DOMAIN:?set DOMAIN in .env} --to server:8090
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy:/data
+
+  coturn:
+    image: coturn/coturn:4
+    restart: unless-stopped
+    # Host networking: publishing thousands of relay ports through Docker's proxy is slow.
+    network_mode: host
+    # Root only to read Caddy's cert (0600); coturn drops to nobody after start-up.
+    user: "0:0"
+    volumes:
+      - caddy:/certs:ro
+    command:
+      - -n
+      - --log-file=stdout
+      - --listening-port=3478
+      - --tls-listening-port=5349
+      - --fingerprint
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SECRET}
+      - --realm=${DOMAIN}
+      - --min-port=49152
+      - --max-port=49999
+      - --no-cli
+      - --no-multicast-peers
+      - --proc-user=nobody
+      - --proc-group=nogroup
+      - --cert=/certs/caddy/certificates/acme-v02.api.letsencrypt.org-directory/${DOMAIN}/${DOMAIN}.crt
+      - --pkey=/certs/caddy/certificates/acme-v02.api.letsencrypt.org-directory/${DOMAIN}/${DOMAIN}.key
+      # Never relay into private/internal networks (SSRF via TURN: the VPS, Docker, cloud metadata).
+      - --denied-peer-ip=0.0.0.0-0.255.255.255
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=100.64.0.0-100.127.255.255
+      - --denied-peer-ip=127.0.0.0-127.255.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.0.0.0-192.0.0.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+      - --denied-peer-ip=198.18.0.0-198.19.255.255
+      - --denied-peer-ip=224.0.0.0-255.255.255.255
+      - --denied-peer-ip=::-::ffff
+      - --denied-peer-ip=::ffff:0.0.0.0-::ffff:255.255.255.255
+      - --denied-peer-ip=64:ff9b::-64:ff9b::ffff:ffff
+      - --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+
+volumes:
+  data:
+  caddy:

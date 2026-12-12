@@ -1,0 +1,238 @@
+/* Remote session viewer. Everything is prefixed rv- so it can't collide with App.css. Tokens come from :root. */
+.rv {
+  --amber: #e6b422;
+  --display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  flex: 1; min-height: 0; height: 100%; display: flex; flex-direction: column; position: relative;
+  background: #000; color: var(--text);
+}
+
+/* ---- toolbar ---- */
+.rv-bar {
+  flex: none; position: relative; z-index: 30; display: flex; align-items: center; gap: 12px;
+  height: 52px; padding: 0 8px 0 16px; white-space: nowrap;
+  background: var(--panel); border-bottom: 1px solid var(--line);
+  transition: transform .18s ease, opacity .18s ease;
+}
+/* Fullscreen: the bar floats as a pill over the remote screen and slides away. */
+.rv.is-fs .rv-bar {
+  position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
+  max-width: calc(100% - 24px); border: 1px solid var(--line); border-radius: 14px;
+  background: color-mix(in srgb, var(--panel) 90%, transparent); backdrop-filter: blur(12px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .5);
+}
+.rv.is-fs.bar-hidden .rv-bar { transform: translate(-50%, calc(-100% - 16px)); opacity: 0; pointer-events: none; }
+.rv-notch {
+  position: absolute; z-index: 30; top: 0; left: 50%; transform: translateX(-50%);
+  width: 84px; height: 6px; padding: 0; border: 0; border-radius: 0 0 6px 6px;
+  background: color-mix(in srgb, var(--raise) 85%, transparent); cursor: pointer; transition: height .12s ease;
+}
+.rv-notch:hover, .rv-notch:focus-visible { height: 12px; }
+
+.rv-who { display: flex; align-items: center; gap: 10px; min-width: 0; flex: none; }
+.rv-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; max-width: 22ch; }
+.rv-timer { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.rv-dot {
+  --c: var(--amber);
+  flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--c);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--c) 22%, transparent);
+}
+.rv-dot.is-good { --c: var(--live); }
+.rv-dot.is-fair { --c: var(--amber); }
+.rv-dot.is-poor, .rv-dot.is-down { --c: var(--alarm); }
+.rv-dot.is-pending { animation: rv-pulse 1.2s ease-in-out infinite; }
+@keyframes rv-pulse { 50% { opacity: .3; } }
+
+.rv-tools { flex: 1; min-width: 0; display: flex; justify-content: center; gap: 2px; }
+.rv-end { flex: none; display: flex; align-items: center; gap: 2px; }
+
+.rv-tool {
+  position: relative; display: inline-flex; align-items: center; gap: 7px; height: 36px; padding: 0 10px;
+  font: inherit; font-size: 13px; font-weight: 500; color: var(--muted);
+  background: transparent; border: 0; border-radius: 8px; cursor: pointer;
+}
+.rv-tool:hover:not(:disabled) { background: var(--raise); color: var(--text); }
+.rv-tool.is-open, .rv-tool[aria-pressed="true"] { background: var(--raise); color: var(--text); }
+.rv-tool.is-on { color: var(--live); }
+.rv-tool.is-accent { color: var(--amber); }
+.rv-tool:disabled { opacity: .4; cursor: default; }
+.rv-tool-icon { width: 36px; padding: 0; justify-content: center; }
+.rv-badge {
+  min-width: 17px; height: 17px; padding: 0 5px; border-radius: 9px; font-size: 11px; font-weight: 700; line-height: 17px;
+  text-align: center; color: var(--bg); background: var(--focus); font-variant-numeric: tabular-nums;
+}
+
+/* ---- buttons ---- */
+.rv-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  font: inherit; font-weight: 600; color: var(--text); background: var(--raise);
+  border: 1px solid var(--line); border-radius: 8px; padding: 7px 14px; cursor: pointer;
+}
+.rv-btn:hover:not(:disabled) { background: #2a3a50; }
+.rv-btn:disabled { opacity: .45; cursor: default; }
+.rv-btn-primary { background: var(--text); color: var(--bg); border-color: var(--text); }
+.rv-btn-primary:hover:not(:disabled) { background: #fff; }
+.rv-btn-quiet { background: transparent; border-color: transparent; color: var(--muted); }
+.rv-btn-sm { padding: 3px 10px; font-size: 13px; }
+.rv-btn-end {
+  margin-left: 6px; color: #fff; font-size: 13px;
+  background: color-mix(in srgb, var(--alarm) 22%, var(--panel)); border-color: color-mix(in srgb, var(--alarm) 55%, var(--line));
+}
+.rv-btn-end:hover:not(:disabled) { background: var(--alarm); }
+.rv-icon-btn {
+  flex: none; display: inline-grid; place-items: center; width: 30px; height: 30px; padding: 0;
+  color: var(--muted); background: transparent; border: 0; border-radius: 8px; cursor: pointer;
+}
+.rv-icon-btn:hover { background: var(--raise); color: var(--text); }
+
+/* ---- popovers ---- */
+.rv-menu { position: relative; }
+.rv-pop {
+  position: absolute; top: calc(100% + 10px); z-index: 40; min-width: 270px; padding: 6px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, .5); white-space: normal;
+  animation: rv-pop .12s ease-out;
+}
+.rv-pop-mid { left: 50%; translate: -50% 0; }
+.rv-pop-start { left: 0; }
+.rv-pop-end { right: 0; }
+@keyframes rv-pop { from { opacity: 0; transform: translateY(-4px); } }
+.rv-pop-head { font-size: 12px; font-weight: 600; color: var(--muted); padding: 8px 10px 4px; }
+.rv-pop-head:not(:first-child) { margin-top: 4px; border-top: 1px solid var(--line); padding-top: 10px; }
+.rv-opt {
+  display: grid; grid-template-columns: 20px 1fr auto; align-items: center; gap: 8px; width: 100%;
+  padding: 8px 10px; font: inherit; color: var(--text); text-align: left;
+  background: transparent; border: 0; border-radius: 8px; cursor: pointer;
+}
+.rv-opt:hover:not(:disabled) { background: var(--raise); }
+.rv-opt:disabled { opacity: .45; cursor: default; }
+.rv-opt-check { color: var(--live); display: grid; }
+.rv-opt-text { display: flex; flex-direction: column; min-width: 0; }
+.rv-opt-hint { font-size: 12px; color: var(--muted); }
+.rv-opt kbd {
+  font: inherit; font-size: 12px; color: var(--muted); padding: 1px 7px;
+  background: var(--bg); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 6px;
+}
+.rv-note { font-size: 12.5px; color: var(--muted); padding: 8px 10px; max-width: 36ch; }
+.rv-note.is-error { color: var(--error); }
+.rv-stats {
+  margin: 0; padding: 8px 10px; display: grid; grid-template-columns: auto 1fr; gap: 7px 28px;
+  font-size: 13px; font-variant-numeric: tabular-nums;
+}
+.rv-stats dt { color: var(--muted); }
+.rv-stats dd { margin: 0; text-align: right; }
+.rv-stats dd.is-good { color: var(--live); }
+.rv-stats dd.is-fair, .rv-stats dd.is-pending { color: var(--amber); }
+.rv-stats dd.is-poor { color: var(--alarm); }
+
+/* ---- stage ---- */
+.rv-body { flex: 1; min-height: 0; display: flex; position: relative; }
+.rv-view { flex: 1; min-width: 0; position: relative; overflow: hidden; }
+.rv-stage { position: absolute; inset: 0; display: flex; overflow: hidden; outline: none; }
+.rv-stage.is-original { overflow: auto; }
+.rv-stage:focus-visible { box-shadow: inset 0 0 0 2px var(--focus); }
+.rv-screen { position: relative; flex: none; width: 100%; height: 100%; }
+.rv-stage.is-original .rv-screen { margin: auto; } /* centers when smaller, scrolls cleanly when larger */
+.rv-screen video { display: block; width: 100%; height: 100%; object-fit: contain; background: #000; touch-action: none; }
+.rv-cursor {
+  position: absolute; left: -1px; top: -1px; visibility: hidden; pointer-events: none; will-change: transform;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, .6)); transition: opacity .12s ease;
+}
+.rv-cursor path { fill: #fff; stroke: #000; stroke-width: 1.2; stroke-linejoin: round; }
+/* While you control and hover the screen, your own pointer stands in for the remote one. */
+.rv-screen.is-control:hover .rv-cursor { opacity: 0; }
+
+/* ---- overlays ---- */
+.rv-cover { position: absolute; inset: 0; z-index: 10; display: grid; place-items: center; padding: 24px; background: #000; }
+.rv-cover.is-dim { background: rgba(0, 0, 0, .62); backdrop-filter: blur(3px) grayscale(.6); }
+.rv-cover-card { display: flex; flex-direction: column; align-items: center; gap: 10px; max-width: 440px; text-align: center; }
+.rv-cover-title { font-family: var(--display); font-size: 21px; font-weight: 600; letter-spacing: -.01em; }
+.rv-cover-body { color: var(--muted); overflow-wrap: anywhere; }
+.rv-cover-actions { display: flex; gap: 8px; margin-top: 8px; }
+.rv-spinner {
+  flex: none; display: inline-block; width: 22px; height: 22px; border-radius: 50%;
+  border: 2px solid var(--line); border-top-color: var(--text); animation: rv-spin .8s linear infinite;
+}
+.rv-banner .rv-spinner { width: 14px; height: 14px; border-top-color: var(--amber); }
+@keyframes rv-spin { to { transform: rotate(1turn); } }
+.rv-banner {
+  position: absolute; z-index: 12; bottom: 18px; left: 50%; translate: -50% 0;
+  display: flex; align-items: center; gap: 10px; padding: 8px 16px; font-size: 13px;
+  background: var(--panel); border: 1px solid color-mix(in srgb, var(--amber) 45%, var(--line)); border-radius: 999px;
+}
+.rv-drop {
+  position: absolute; inset: 12px; z-index: 14; display: grid; place-items: center; pointer-events: none;
+  border: 2px dashed var(--focus); border-radius: 16px; background: color-mix(in srgb, var(--focus) 12%, transparent);
+  font-family: var(--display); font-size: 20px; font-weight: 600; text-align: center; padding: 24px;
+}
+.rv-drop.is-blocked { border-color: var(--error); background: color-mix(in srgb, var(--alarm) 12%, transparent); }
+.rv-flash { position: absolute; inset: 0; z-index: 13; background: #fff; pointer-events: none; opacity: 0; animation: rv-flash .32s ease-out; }
+@keyframes rv-flash { from { opacity: .45; } }
+
+.rv-toasts {
+  position: absolute; z-index: 16; left: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px;
+  width: min(440px, calc(100% - 32px)); margin: 0; padding: 0; list-style: none; pointer-events: none;
+}
+.rv-toast {
+  pointer-events: auto; display: flex; align-items: center; gap: 10px; padding: 10px 8px 10px 14px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 10px 28px rgba(0, 0, 0, .45);
+  animation: rv-pop .14s ease-out;
+}
+.rv-toast.is-error { border-color: color-mix(in srgb, var(--alarm) 60%, var(--line)); }
+.rv-toast-text { flex: 1; min-width: 0; }
+.rv-toast-text p { overflow-wrap: anywhere; }
+.rv-toast-detail { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; overflow-wrap: normal; }
+
+/* ---- side panels (chat, files) ---- */
+.rv-panel {
+  flex: none; width: 340px; min-height: 0; display: flex; flex-direction: column;
+  background: var(--panel); border-left: 1px solid var(--line);
+}
+.rv.is-fs:not(.bar-hidden) .rv-panel { padding-top: 66px; }
+.rv-panel-head { display: flex; align-items: center; gap: 8px; padding: 14px 10px 10px 18px; }
+.rv-panel-head h2 { flex: 1; min-width: 0; font-family: var(--display); font-size: 16px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.rv-chat { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 6px 16px 12px; list-style: none; display: flex; flex-direction: column; gap: 10px; }
+.rv-empty { color: var(--muted); text-align: center; padding: 32px 12px; max-width: 30ch; align-self: center; }
+.rv-bubble { align-self: flex-start; max-width: 86%; padding: 8px 12px; background: var(--raise); border-radius: 12px 12px 12px 4px; }
+.rv-bubble.is-me { align-self: flex-end; background: color-mix(in srgb, var(--focus) 24%, var(--panel)); border-radius: 12px 12px 4px 12px; }
+.rv-bubble p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.rv-bubble time { display: block; margin-top: 2px; font-size: 11px; color: var(--muted); }
+.rv-compose {
+  display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 8px;
+  padding: 12px 12px 14px; border-top: 1px solid var(--line);
+}
+.rv-compose .rv-note { grid-column: 1 / -1; padding: 0 2px; }
+.rv-compose textarea {
+  font: inherit; color: var(--text); background: var(--bg); resize: none; max-height: 160px; field-sizing: content;
+  border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px;
+}
+.rv-compose textarea:focus { border-color: var(--focus); outline: none; }
+
+.rv-files-actions { display: flex; gap: 8px; padding: 0 18px; }
+.rv-panel > .rv-note { padding: 10px 18px 4px; max-width: none; }
+.rv-files { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 4px 18px 18px; list-style: none; }
+.rv-file { display: flex; flex-direction: column; gap: 6px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.rv-file-row { display: flex; align-items: center; gap: 6px; min-height: 30px; }
+.rv-file-name { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rv-file-meta { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.rv-file.is-done .rv-file-meta { color: var(--live); }
+.rv-file.is-failed .rv-file-meta, .rv-file-err { color: var(--error); }
+.rv-file progress { width: 100%; height: 4px; appearance: none; border: 0; border-radius: 2px; overflow: hidden; background: var(--raise); }
+.rv-file progress::-webkit-progress-bar { background: var(--raise); }
+.rv-file progress::-webkit-progress-value { background: var(--live); transition: width .2s linear; }
+
+/* ---- narrow windows: labels go first, values last ---- */
+@media (max-width: 1360px) { .rv-tool:not(.has-value) .rv-tool-label { display: none; } }
+@media (max-width: 1000px) {
+  .rv-tool-label { display: none; }
+  .rv-name { max-width: 12ch; }
+  .rv-panel { width: 300px; }
+}
+@media (max-width: 720px) { .rv-timer { display: none; } .rv-btn-end { padding: 7px 9px; font-size: 0; gap: 0; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .rv-bar, .rv-notch, .rv-cursor { transition: none; }
+  .rv-pop, .rv-toast, .rv-dot.is-pending { animation: none; }
+  .rv-spinner { animation-duration: 2.4s; }
+  .rv-flash { display: none; }
+}

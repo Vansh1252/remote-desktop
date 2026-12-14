@@ -476,6 +476,71 @@ in either build.
 
 **Cost.** We own about 15 lines of packetizing that the sample track used to do for us.
 
+### 3.15 The host adapts its bitrate to what the viewer's browser reports
+
+**Decision.** The encoder's bitrate follows `Bwe` in `capture.rs`, up to the quality preset's
+bitrate. `Bwe` is the sender half of Google Congestion Control (draft-ietf-rmcat-gcc). The viewer's
+browser does the measuring; the host only reacts to what it reports:
+
+- **Loss (RTCP receiver reports, about once a second).**
+  - Over 10% lost: cut by half the loss fraction (20% lost means 10% lower).
+  - Under 2% lost: climb 8% a report.
+  - In between: hold.
+- **Delay (REMB, the browser's own estimate from rising queuing delay).** A *falling* REMB caps the
+  bitrate at the new value. A rising one is ignored.
+- **Bounds.** The result stays between `MIN_BPS` (300 kbps) and the preset. Capture applies it to
+  the running encoder (`set_bitrate`, openh264's `ENCODER_OPTION_BITRATE`), from the next frame.
+
+**Why.**
+
+- **The fixed bitrate overran weak links.** Before this, the host sent at the preset whatever the
+  link could take. On a slow uplink, queues filled, latency grew by seconds, then packets dropped
+  and the picture broke.
+- **The viewer's `adaptQuality` was too coarse.** It only steps down one preset after 3 s of loss
+  and never steps back up.
+- **Why the browser measures.** webrtc-rs 0.21 has a congestion-control framework but no estimator
+  (only a constant-bitrate example). The browser already runs a delay-based estimator on what it
+  receives; `goog-remb` asks it to send that estimate. The estimate is only good because RTP
+  timestamps are now correct (§3.14).
+- **Why delay as well as loss.** Loss only shows once the router's queue is full, by which point the
+  user has already felt the lag. REMB falls as soon as delay builds.
+- **Why only a falling REMB counts.** The browser caps its estimate at about 1.5× what it receives.
+  A quiet screen sends very little, so following REMB up and down would hold a sudden scroll to
+  what the quiet screen needed. A falling REMB means the browser saw queues build, which is
+  exactly the signal we want.
+
+**Measured.**
+
+| Check | Result |
+|---|---|
+| Unit test: bitrate change mid-stream | Output dropped from 182 KB to 22 KB per 20 frames (about 260 kbps against a 300 kbps target), from the first frame after the change |
+| Local link (no congestion) | Both reports arrive, loss stays 0%, target stays at the preset |
+
+**How to verify.**
+
+- **The feedback arrives.** The host logs, once each:
+  - `bandwidth: viewer sends receiver reports, loss N%`
+  - `bandwidth: viewer sends REMB, first N kbps`
+
+  If either line is missing, adaptation is blind on that signal.
+- **Backoff happens.** Every 10 s the `video:` line ends `N kbps of T target`. `bandwidth: down to
+  N kbps` marks each backoff of more than 10%.
+- **On a real weak link** (far from the Wi-Fi router, or a phone hotspot), the target should drop
+  within a few seconds. Latency should stay low instead of building up. The Stats bitrate should
+  then climb back over about 20 s once the link clears.
+
+**Cost and limits.**
+
+- **IDR bursts can trigger a backoff.** A 2 s IDR arrives as one burst. On a jittery link the
+  browser may read that burst as congestion. Climbing back from such a backoff takes about 20–30 s
+  (8% a second).
+  - ponytail: no pacing and no probing. Add a pacer that spreads each frame over its interval
+    if IDR bursts cause needless backoffs.
+- **Frame rate stays at the preset.** The encoder's frame rate doesn't change; at very low
+  bitrates the picture gets blurrier, not choppier.
+- **The two adaptations overlap.** The viewer's `adaptQuality` (5% loss, 3 s) still steps the preset
+  down as well. With host-side adaptation it is mostly redundant, and it sticks.
+
 ---
 
 ## 4. How errors are handled
@@ -1063,8 +1128,10 @@ fewer ICE servers rather than fail the session.
 - **Codec.** H.264 constrained baseline, `profile-level-id=42e01f`, `packetization-mode=1`, payload
   type 102. The code comment calls it "browser-decodable"; constrained baseline is the profile
   every WebRTC browser must support.
+- **RTCP feedback.** `goog-remb` on the codec, so the viewer's browser sends its bandwidth
+  estimate (§3.15).
 - **Interceptors.** The default ones (NACK, and RTCP feedback so the viewer sends PLIs), plus
-  `KeyframeRequests` at `KEYFRAME_SLOT`.
+  `ViewerFeedback` at `FEEDBACK_SLOT`.
 - **Data channel limit.** `SctpMaxMessageSize::Unbounded`, which is 256 KB in webrtc-rs and matches
   `MAX_MSG`.
 - **ICE servers.** Those from the relay, or none on the LAN.
@@ -1073,11 +1140,14 @@ It then sets the remote description, creates the answer, and waits up to `GATHER
 gathering. It spawns `stream_session` and returns the local description as JSON. Any error becomes
 a 500 with the error text, logged as `offer failed`.
 
-**`KeyframeRequests`** is an RTCP interceptor. webrtc-rs swallows inbound RTCP at the end of the
+**`ViewerFeedback`** is an RTCP interceptor. webrtc-rs swallows inbound RTCP at the end of the
 interceptor chain unless one marks it `DeliverToApplication`. This interceptor sits last and marks
-only PLI and FIR packets, so the session hears "send a keyframe" and nothing else. It is needed
-because without it the viewer's keyframe requests never reach the encoder, and after packet loss
-the picture would stay broken until the next timed keyframe.
+only the packets the session acts on:
+
+- **PLI and FIR.** Without them the viewer's keyframe requests never reach the encoder, and after
+  packet loss the picture would stay broken until the next timed keyframe.
+- **Receiver reports and REMB.** Bandwidth adaptation reads loss from the first and the
+  browser's bandwidth estimate from the second (§3.15).
 
 **`stream_session()`.** The life of one session:
 
@@ -1090,8 +1160,10 @@ the picture would stay broken until the next timed keyframe.
    `kicked` future *before any `.await`*, sets itself as `Shared::session`, registers its new resume
    token, creates the `Guard`, and emits `Connected`. The order matters: a Disconnect click must
    reach either the old session or this one, never land in between.
-4. **Stream.** It spawns the capture thread, `poll_host` and the keyframe-request task, then loops.
-   Each encoded frame is written as an RTP sample. The loop ends when:
+4. **Stream.** It spawns the capture thread, `poll_host` and the feedback task, then loops. The
+   feedback task turns keyframe requests into `want_idr`, and reports into `net_bps` (§3.15). Each
+   encoded frame is packetized and written as RTP, stamped with its encode time (§3.14). The loop
+   ends when:
    - the capture thread ends;
    - ICE fails or closes, or the data channel closes;
    - the session is kicked.

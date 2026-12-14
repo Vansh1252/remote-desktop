@@ -8,7 +8,7 @@ mod signal;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::net::{Ipv4Addr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,9 +17,11 @@ use rtc::peer_connection::configuration::media_engine::MIME_TYPE_H264;
 use rtc::peer_connection::configuration::setting_engine::{SctpMaxMessageSize, SettingEngineBuilder};
 use rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use rtc::rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
+use rtc::rtcp::receiver_report::ReceiverReport;
 use rtc::rtp_transceiver::rtp_sender::{
-    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
-    RtpCodecKind,
+    RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
+    RtpCodecKind, TYPE_RTCP_FB_GOOG_REMB,
 };
 use rtc::sansio::Protocol;
 use serde::{Deserialize, Serialize};
@@ -65,9 +67,9 @@ const RTP_MTU: usize = 1200;
 const CURSOR_EVERY: Duration = Duration::from_millis(33);
 /// Host clipboard poll, in cursor ticks (~500 ms).
 const CLIP_EVERY_TICKS: u64 = 15;
-/// Interceptor slot for KeyframeRequests: after every built-in one (the highest is 13_000), so they
+/// Interceptor slot for ViewerFeedback: after every built-in one (the highest is 13_000), so they
 /// have all seen the RTCP first.
-const KEYFRAME_SLOT: usize = 14_000;
+const FEEDBACK_SLOT: usize = 14_000;
 
 // ---- public types (serde shapes are the PROTOCOL.md §4 contract) ----
 
@@ -277,6 +279,9 @@ struct Live {
     stop: AtomicBool,
     /// The viewer asked for a keyframe (RTCP PLI/FIR): capture encodes the next frame as an IDR.
     want_idr: AtomicBool,
+    /// What bandwidth adaptation says the network takes, in bits/s (u32::MAX until the first report);
+    /// capture encodes at the lower of this and the quality preset.
+    net_bps: AtomicU32,
     /// Last clipboard text seen or set by the viewer, so we don't echo it back.
     last_clip: Mutex<String>,
     /// This session's resume token (`hello.resume`); registered in `Shared::resumes` once connected.
@@ -300,6 +305,7 @@ impl Live {
             rect: Mutex::default(),
             stop: AtomicBool::new(false),
             want_idr: AtomicBool::new(false),
+            net_bps: AtomicU32::new(u32::MAX),
             last_clip: Mutex::default(),
             resume: format!("{:032x}", rand::random::<u128>()),
             resumed_with: None,
@@ -385,16 +391,17 @@ fn ice_servers(v: &Value) -> Vec<RTCIceServer> {
         .collect()
 }
 
-/// Passes the viewer's keyframe requests (RTCP PLI/FIR) up to the session, which answers with an
-/// IDR. webrtc-rs ends inbound RTCP at the end of the interceptor chain unless an interceptor marks
-/// it `DeliverToApplication`; this one sits last (KEYFRAME_SLOT) and marks only keyframe requests.
+/// Passes the viewer's RTCP that the session acts on up to it: keyframe requests (PLI/FIR, answered
+/// with an IDR), and receiver reports and REMB (bandwidth adaptation, docs/ARCHITECTURE.md §3.15).
+/// webrtc-rs ends inbound RTCP at the end of the interceptor chain unless an interceptor marks it
+/// `DeliverToApplication`; this one sits last (FEEDBACK_SLOT) and marks only those.
 #[derive(Default)]
-struct KeyframeRequests {
+struct ViewerFeedback {
     read: VecDeque<TaggedPacket>,
     write: VecDeque<TaggedPacket>,
 }
 
-impl Protocol<TaggedPacket, TaggedPacket, ()> for KeyframeRequests {
+impl Protocol<TaggedPacket, TaggedPacket, ()> for ViewerFeedback {
     type Rout = TaggedPacket;
     type Wout = TaggedPacket;
     type Eout = ();
@@ -403,9 +410,15 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for KeyframeRequests {
 
     fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
         if let Packet::Rtcp(packets) = &mut msg.message.packet {
-            packets.retain(|p| p.as_any().is::<PictureLossIndication>() || p.as_any().is::<FullIntraRequest>());
+            packets.retain(|p| {
+                let p = p.as_any();
+                p.is::<PictureLossIndication>()
+                    || p.is::<FullIntraRequest>()
+                    || p.is::<ReceiverReport>()
+                    || p.is::<ReceiverEstimatedMaximumBitrate>()
+            });
             if packets.is_empty() {
-                return Ok(()); // reports, NACKs...: the interceptors before us already acted on them
+                return Ok(()); // NACKs, SDES...: the interceptors before us already acted on them
             }
             msg.message.add(Attribute::DeliverToApplication);
         }
@@ -427,7 +440,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for KeyframeRequests {
     }
 }
 
-impl Interceptor for KeyframeRequests {
+impl Interceptor for ViewerFeedback {
     fn bind_local_stream(&mut self, _: &StreamInfo) {}
     fn unbind_local_stream(&mut self, _: &StreamInfo) {}
     fn bind_remote_stream(&mut self, _: &StreamInfo) {}
@@ -686,7 +699,8 @@ async fn answer(sh: Arc<Shared>, offer: &str, viewer: ApprovalRequest, resumed: 
         channels: 0,
         sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
             .to_owned(),
-        rtcp_feedback: vec![],
+        // goog-remb: the viewer's browser sends its delay-based bandwidth estimate (§3.15).
+        rtcp_feedback: vec![RTCPFeedback { typ: TYPE_RTCP_FB_GOOG_REMB.to_owned(), parameter: String::new() }],
     };
     let mut media = MediaEngine::default();
     media.register_codec(
@@ -695,7 +709,7 @@ async fn answer(sh: Arc<Shared>, offer: &str, viewer: ApprovalRequest, resumed: 
     )?;
     // The defaults negotiate `nack pli` on our codec, so the viewer does send PLIs.
     let registry = register_default_interceptors(Registry::new(), &mut media)?
-        .with(Slot::from(KEYFRAME_SLOT), KeyframeRequests::default());
+        .with(Slot::from(FEEDBACK_SLOT), ViewerFeedback::default());
 
     let live = Arc::new(Live { resumed_with: resumed, ..Live::new(viewer, capture::primary_index()) });
     let (gathered, mut gathered_rx) = tmpsc::channel(1);
@@ -799,18 +813,49 @@ async fn stream_session(
     let start = Instant::now();
     let l = live.clone();
     std::thread::spawn(move || {
-        let res = capture::stream(&l.stop, &l.monitor, &l.quality, &l.rect, &l.want_idr, |data, at| _ = frame_tx.blocking_send((data, at)));
+        let res = capture::stream(&l.stop, &l.monitor, &l.quality, &l.rect, &l.want_idr, &l.net_bps, |data, at| _ = frame_tx.blocking_send((data, at)));
         if let Err(e) = res {
             log::error!("capture stopped: {e}");
         }
     });
     let (s, l) = (sh.clone(), live.clone());
     std::thread::spawn(move || poll_host(&s, &l));
-    // Only keyframe requests get through KeyframeRequests, so any RTCP here asks for an IDR.
+    // ViewerFeedback lets through keyframe requests and what bandwidth adaptation needs.
     let (t, l) = (track.clone(), live.clone());
-    let pli = tokio::spawn(async move {
-        while let Some(TrackLocalEvent::OnRtcpPacket(_)) = t.poll().await {
-            l.want_idr.store(true, Ordering::Relaxed);
+    let feedback = tokio::spawn(async move {
+        let mut bwe = capture::Bwe::default();
+        let (mut saw_rr, mut saw_remb) = (false, false); // logged once each: is the viewer's feedback arriving?
+        while let Some(TrackLocalEvent::OnRtcpPacket(packets)) = t.poll().await {
+            let cap = capture::QUALITIES[l.quality.load(Ordering::Relaxed).min(capture::QUALITIES.len() - 1)].1;
+            let before = l.net_bps.load(Ordering::Relaxed);
+            let mut bps = None;
+            for p in &packets {
+                let p = p.as_any();
+                if let Some(rr) = p.downcast_ref::<ReceiverReport>() {
+                    // We send one stream, so every report block is about it.
+                    for r in &rr.reports {
+                        if !saw_rr {
+                            saw_rr = true;
+                            log::info!("bandwidth: viewer sends receiver reports, loss {}%", u32::from(r.fraction_lost) * 100 / 256);
+                        }
+                        bps = Some(bwe.on_loss(f64::from(r.fraction_lost) / 256.0, cap));
+                    }
+                } else if let Some(remb) = p.downcast_ref::<ReceiverEstimatedMaximumBitrate>() {
+                    if !saw_remb {
+                        saw_remb = true;
+                        log::info!("bandwidth: viewer sends REMB, first {} kbps", remb.bitrate as u32 / 1000);
+                    }
+                    bps = Some(bwe.on_remb(f64::from(remb.bitrate), cap));
+                } else {
+                    l.want_idr.store(true, Ordering::Relaxed); // PLI or FIR
+                }
+            }
+            if let Some(bps) = bps {
+                if u64::from(bps) * 10 < u64::from(before.min(cap)) * 9 {
+                    log::info!("bandwidth: down to {} kbps", bps / 1000);
+                }
+                l.net_bps.store(bps, Ordering::Relaxed);
+            }
         }
     });
 
@@ -839,7 +884,7 @@ async fn stream_session(
             _ = &mut kicked => break true,
         }
     };
-    pli.abort();
+    feedback.abort();
     if was_kicked {
         // Replaced or disconnected by the host user: this viewer must not come back on its own.
         sh.resumes.lock().unwrap().revoke(&live.resume);

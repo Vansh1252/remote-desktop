@@ -1905,6 +1905,7 @@ dependencies = [
  "futures-util",
  "log",
  "openh264",
+ "openh264-sys2",
  "percent-encoding",
  "rand",
  "rtc",

@@ -12,6 +12,8 @@ enigo = "0.6.1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink"] }
 log = "0.4"
 openh264 = "0.9.10"
+# The raw SetOption constants for changing bitrate mid-stream; openh264's own dependency, same version.
+openh264-sys2 = "0.9.10"
 percent-encoding = "2"
 rand = "0.10.5"
 rtc = "0.21.3"

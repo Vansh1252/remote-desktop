@@ -147,6 +147,8 @@ To run one test: `cargo test -p host --lib resume_tokens`.
 | `files.rs` | `filenames` | Path traversal, Windows-illegal characters, reserved names, dots and spaces, control and bidi characters; `create_unique` gives `a (1).txt`, `a (2).txt`, and `.env (1)` |
 | `discovery.rs` | `discovery_reply` | Parses a reply; rejects the probe itself and an out-of-range port |
 | `capture.rs` | `first_frame_is_annexb_idr_with_baseline_sps` | First encoded frame is Annex-B, contains an IDR, and its SPS is constrained baseline |
+| `capture.rs` | `set_bitrate_shrinks_output_mid_stream` | Lowering a running encoder from 6 Mbps to 300 kbps shrinks scrolling-pattern frames over 3× |
+| `capture.rs` | `bwe_backs_off_on_loss_and_falling_remb_only` | Loss over 10 % backs off in proportion, 2–10 % holds, under 2 % climbs 8 %; first and rising REMB ignored, falling REMB caps; never below `MIN_BPS` or above the preset |
 | `input.rs` | `mapping_and_math` | Scan-code and virtual-key mapping, unknown codes, `to_px` clamping and NaN, message parsing |
 
 Not covered by unit tests: `handle_offer` end to end (approval wait, 403 on a second pending

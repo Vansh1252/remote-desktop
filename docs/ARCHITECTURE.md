@@ -432,6 +432,50 @@ would add a build step for about 20 types.
 
 **Cost.** The numbers can drift. TESTING.md lists the checks that catch this.
 
+### 3.14 RTP timestamps come from encode time, and both ends log where frame time goes
+
+**Decision.** The host packetizes H.264 itself (`TrackLocalStaticRTP` plus
+`rtc::rtp::packetizer::new_packetizer` in `lib.rs`). Each frame's RTP timestamp is
+`random start + (encoded_at − session start) × 90 kHz`, wrapping as RTP does.
+
+**Why.** We used to call `TrackLocalStaticSample::write_sample` with the time since the last
+frame. Inside webrtc-rs, the packetizer stamps a frame with its running total *before* adding
+that frame's duration (rtc-rtp 0.21.3, `packetizer/mod.rs`). So every frame carried the
+previous frame's time. Capture delivers frames only when the screen changes, so the gaps are
+uneven. Shifted by one frame, they look like network jitter, and the viewer's jitter buffer grows
+to cover it.
+
+We tried `prev_dropped_packets` and rejected it: it also skips sequence numbers, which the viewer
+reads as packet loss.
+
+**Measured** (6–12 min soak on one laptop: 1080p, motion 5 s on / 3 s off, viewer on the same
+machine):
+
+| | Old build | Fixed build |
+|---|---|---|
+| Jitter buffer, per frame | 120–240 ms (peaks 3.6 s) | 7–22 ms |
+| Dropped frames | 603 | 3 |
+| Keyframe requests (PLI) | 9 | 0 |
+| Viewer decode | 1–187 ms | about 1 ms |
+| Viewer fps in motion | 1–20 | 25–26 |
+
+Host memory stayed flat at 84–100 MB, with 21–23 threads and about 271 handles. We saw no leak
+in either build.
+
+**How to verify.**
+
+- **Host.** The host logs one line every 10 s (`STATS_EVERY` in `capture.rs`):
+  `video: fps | rgba->yuv ms | encode ms (max) | send wait ms | kbps | IDR`.
+  - A nonzero `send wait` means the 8-frame queue is full: the network side is the bottleneck.
+  - A high `encode` value at low fps means the CPU encoder is the bottleneck.
+- **Viewer.** The Stats menu shows Decode, Jitter buffer, Dropped frames and Keyframe requests,
+  read from `getStats()` in `rtc.ts`.
+  - On a LAN, the jitter buffer should stay in the low tens of ms.
+  - A jitter buffer in the hundreds of ms with no packet loss points to timestamps again.
+- **Ignore `freezeCount`.** A static screen counts as a freeze there, so it isn't shown.
+
+**Cost.** We own about 15 lines of packetizing that the sample track used to do for us.
+
 ---
 
 ## 4. How errors are handled
@@ -1511,8 +1555,10 @@ shared or run once per viewer.
 
 - **Static screen.** Frames arrive only when the screen changes, so a static screen sends only the
   2 s keyframe.
-- **Encode time.** About 25 ms per moving 1080p frame in camera mode with NASM (comment in
-  `new_encoder`). Without NASM, OpenH264 is about 4× slower.
+- **Encode time.** About 11–17 ms per moving 1080p frame in camera mode with NASM, measured on an
+  Intel laptop. Spikes reach 100+ ms, and the encode time can rise to about 45 ms when the CPU is
+  shared or clocked down. The host's `video:` log line shows it (§3.14). Without NASM, OpenH264 is
+  about 4× slower.
 - **Copying.** Each frame is still copied from the GPU to the CPU (`ponytail:` in `capture.rs`).
   Zero-copy would need a GPU encoder.
 - **Buffers.** Frame buffers (`FrameBufferPool`) and the YUV buffer are reused, not allocated per

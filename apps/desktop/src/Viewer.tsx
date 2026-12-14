@@ -452,6 +452,10 @@ export default function Viewer(props: {
                 <dt>Round trip</dt><dd>{stats.rtt != null ? `${stats.rtt} ms` : 'Unknown'}</dd>
                 <dt>Packets lost</dt><dd>{stats.lost} total, {stats.lossPct.toFixed(1)}% now</dd>
                 <dt>Route</dt><dd>{route || 'Unknown'}</dd>
+                <dt>Decode</dt><dd>{stats.decodeMs} ms a frame</dd>
+                <dt>Jitter buffer</dt><dd>{stats.jitterMs} ms</dd>
+                <dt>Dropped frames</dt><dd>{stats.dropped}</dd>
+                <dt>Keyframe requests</dt><dd>{stats.plis}</dd>
               </dl>
             ) : <p className="rv-note">Statistics appear once connected.</p>}
           </Menu>

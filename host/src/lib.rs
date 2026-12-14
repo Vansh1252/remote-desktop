@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rtc::interceptor::{Attribute, Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket};
-use rtc::media::Sample;
 use rtc::peer_connection::configuration::media_engine::MIME_TYPE_H264;
 use rtc::peer_connection::configuration::setting_engine::{SctpMaxMessageSize, SettingEngineBuilder};
 use rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
@@ -28,7 +27,8 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc as tmpsc};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::media_stream::MediaStreamTrack;
-use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
+use rtc::rtp::packetizer::Packetizer;
+use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
@@ -59,6 +59,8 @@ const MAX_MSG: usize = 256 * 1024;
 const GATHER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Encoded frames waiting for the network; capture blocks (and so drops frames) beyond this.
 const FRAME_QUEUE: usize = 8;
+/// RTP payload size cap, as webrtc-rs uses: fits a 1280-byte path MTU after IP/UDP/SRTP overhead.
+const RTP_MTU: usize = 1200;
 /// Host pointer poll: ≤ 30 cursor messages per second.
 const CURSOR_EVERY: Duration = Duration::from_millis(33);
 /// Host clipboard poll, in cursor ticks (~500 ms).
@@ -712,8 +714,21 @@ async fn answer(sh: Arc<Shared>, offer: &str, viewer: ApprovalRequest, resumed: 
         .await?;
 
     let ssrc = rand::random::<u32>();
-    let track = Arc::new(TrackLocalStaticSample::new(
+    // Our own packetizer rather than TrackLocalStaticSample's: that one stamps each frame with the
+    // sum of the *earlier* frames' durations, i.e. the previous frame's time. DXGI sends frames only
+    // when the screen changes, so the gaps are uneven, and an off-by-one-frame timestamp looks like
+    // network jitter: the viewer's jitter buffer (and latency) keeps growing. stream_session stamps
+    // each frame with its own time instead.
+    let packetizer = rtc::rtp::packetizer::new_packetizer(
         Instant::now(),
+        RTP_MTU,
+        0, // set per packet: the negotiated payload type
+        ssrc,
+        codec.payloader()?,
+        Box::new(rtc::rtp::sequence::new_random_sequencer()),
+        codec.clock_rate,
+    );
+    let track = Arc::new(TrackLocalStaticRTP::new(
         MediaStreamTrack::new(
             "screen".into(),
             "screen-video".into(),
@@ -725,7 +740,7 @@ async fn answer(sh: Arc<Shared>, offer: &str, viewer: ApprovalRequest, resumed: 
                 ..Default::default()
             }],
         ),
-    )?);
+    ));
     let sender = pc.add_track(track.clone() as Arc<dyn TrackLocal>).await?;
 
     pc.set_remote_description(offer).await?;
@@ -736,7 +751,7 @@ async fn answer(sh: Arc<Shared>, offer: &str, viewer: ApprovalRequest, resumed: 
     _ = tokio::time::timeout(GATHER_TIMEOUT, gathered_rx.recv()).await;
     let local = pc.local_description().await.ok_or("no local description")?;
 
-    tokio::spawn(stream_session(sh, live, pc, track, sender, ssrc, up_rx));
+    tokio::spawn(stream_session(sh, live, pc, track, packetizer, sender, up_rx));
     Ok(serde_json::to_string(&local)?)
 }
 
@@ -746,9 +761,9 @@ async fn stream_session(
     sh: Arc<Shared>,
     live: Arc<Live>,
     pc: impl PeerConnection,
-    track: Arc<TrackLocalStaticSample>,
+    track: Arc<TrackLocalStaticRTP>,
+    mut packetizer: impl Packetizer,
     sender: Arc<dyn RtpSender>,
-    ssrc: u32,
     mut up: tmpsc::Receiver<bool>,
 ) {
     tokio::select! {
@@ -780,10 +795,11 @@ async fn stream_session(
     };
     // Capture runs on its own thread; frames come back over a channel (blocking_send errors
     // instead of panicking once this task is gone).
-    let (frame_tx, mut frames) = tmpsc::channel::<(Vec<u8>, Duration)>(FRAME_QUEUE);
+    let (frame_tx, mut frames) = tmpsc::channel::<(Vec<u8>, Instant)>(FRAME_QUEUE);
+    let start = Instant::now();
     let l = live.clone();
     std::thread::spawn(move || {
-        let res = capture::stream(&l.stop, &l.monitor, &l.quality, &l.rect, &l.want_idr, |data, duration| _ = frame_tx.blocking_send((data, duration)));
+        let res = capture::stream(&l.stop, &l.monitor, &l.quality, &l.rect, &l.want_idr, |data, at| _ = frame_tx.blocking_send((data, at)));
         if let Err(e) = res {
             log::error!("capture stopped: {e}");
         }
@@ -801,10 +817,20 @@ async fn stream_session(
     let was_kicked = loop {
         tokio::select! {
             f = frames.recv() => match f {
-                Some((data, duration)) => {
-                    let sample = Sample { data: data.into(), duration, ..Sample::new(Instant::now()) };
-                    if let Err(e) = track.sample_writer(ssrc, pt).write_sample(&sample).await {
-                        log::warn!("write_sample: {e}");
+                Some((data, at)) => {
+                    // RTP time = when the frame was encoded, on the 90 kHz video clock (wraps, as RTP does).
+                    let ticks = (at.saturating_duration_since(start).as_secs_f64() * 90_000.0) as u64 as u32;
+                    let pkts = packetizer.packetize(at, &data.into(), 0).unwrap_or_else(|e| {
+                        log::warn!("packetize: {e}");
+                        vec![]
+                    });
+                    for mut p in pkts {
+                        p.header.payload_type = pt;
+                        p.header.timestamp = p.header.timestamp.wrapping_add(ticks);
+                        if let Err(e) = track.write_rtp(p).await {
+                            log::warn!("write_rtp: {e}");
+                            break;
+                        }
                     }
                 }
                 None => break false, // capture thread ended

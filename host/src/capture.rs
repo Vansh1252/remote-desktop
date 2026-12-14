@@ -18,6 +18,24 @@ const KEYFRAME_EVERY: Duration = Duration::from_secs(2);
 const FRAME_BUFFERS: usize = 3;
 /// How often to check `stop` and the switches while the screen is static.
 const FRAME_WAIT: Duration = Duration::from_millis(100);
+/// How often `stream` logs where each frame's time goes (docs/ARCHITECTURE.md §3.14 says how to read them).
+const STATS_EVERY: Duration = Duration::from_secs(10);
+
+/// Per-stage time over one STATS_EVERY window. `send` is time blocked handing the frame to the
+/// network task: nonzero means the 8-frame queue is full, i.e. the network side can't keep up.
+#[derive(Default)]
+struct Timing { frames: u32, idr: u32, bytes: usize, convert: Duration, encode: Duration, encode_max: Duration, send: Duration }
+
+impl Timing {
+    fn log(&self, secs: f32) {
+        let ms = |d: Duration| d.as_secs_f32() * 1000.0 / self.frames.max(1) as f32;
+        log::info!(
+            "video: {:.1} fps | rgba->yuv {:.1} ms | encode {:.1} ms (max {:.0}) | send wait {:.1} ms | {} kbps | {} IDR",
+            self.frames as f32 / secs, ms(self.convert), ms(self.encode), self.encode_max.as_secs_f32() * 1000.0,
+            ms(self.send), (self.bytes as f32 * 8.0 / secs / 1000.0) as u32, self.idr,
+        );
+    }
+}
 
 /// `(name, bits/s, fps)` per PROTOCOL §3 `quality`. Index 1 (balanced) is the default.
 pub const QUALITIES: [(&str, u32, u32); 3] = [("quality", 12_000_000, 30), ("balanced", 6_000_000, 30), ("speed", 2_500_000, 20)];
@@ -56,7 +74,7 @@ pub fn primary_index() -> usize {
 /// Capture monitor `monitor` and encode to H.264 Annex-B (constrained baseline, browser-decodable)
 /// at `QUALITIES[quality]`. Both may change mid-stream: capture and encoder restart (new IDR).
 /// Publishes the captured monitor's rect into `rect` for input mapping.
-/// Calls `send(frame_bytes, frame_duration)` once per encoded frame. Returns when `stop` becomes true
+/// Calls `send(frame_bytes, encoded_at)` once per encoded frame. Returns when `stop` becomes true
 /// or on error. IDR on the first frame, whenever `want_idr` is set, and every ~2 seconds.
 pub fn stream(
     stop: &AtomicBool,
@@ -64,12 +82,12 @@ pub fn stream(
     quality: &AtomicUsize,
     rect: &Mutex<Rect>,
     want_idr: &AtomicBool,
-    mut send: impl FnMut(Vec<u8>, Duration),
+    mut send: impl FnMut(Vec<u8>, Instant),
 ) -> Result<(), String> {
-    let mut last_sent = Instant::now();
     // Frames are 8 MB (1080p) to 33 MB (4K): reuse their buffers instead of allocating per frame.
     let pool = FrameBufferPool::new(FRAME_BUFFERS);
     let mut cropped = Vec::new(); // odd-sized monitors: the even-sized part of the frame
+    let (mut t, mut t_since) = (Timing::default(), Instant::now());
     while !stop.load(Ordering::Relaxed) {
         let (mi, qi) = (monitor.load(Ordering::Relaxed), quality.load(Ordering::Relaxed));
         let (_, bps, fps) = QUALITIES[qi.min(QUALITIES.len() - 1)];
@@ -125,9 +143,11 @@ pub fn stream(
                 yuv = YUVBuffer::new(ew as usize, eh as usize);
                 dims = (ew, eh);
                 last_idr = Instant::now(); // first frame of a new encoder is an IDR
+                t.idr += 1;
             } else if keyframe_due {
                 enc.force_intra_frame();
                 last_idr = Instant::now();
+                t.idr += 1;
             }
 
             let src = if (ew, eh) == (w, h) {
@@ -139,11 +159,23 @@ pub fn stream(
                 }
                 &cropped[..]
             };
+            let t0 = Instant::now();
             yuv.read_rgba8(RgbaSliceU8::new(src, (ew as usize, eh as usize)));
+            let t1 = Instant::now();
             let bytes = enc.encode(&yuv).map_err(|e| e.to_string())?.to_vec();
+            let t2 = Instant::now();
             if !bytes.is_empty() {
-                send(bytes, last_sent.elapsed());
-                last_sent = Instant::now();
+                t.bytes += bytes.len();
+                send(bytes, t2);
+            }
+            t.frames += 1;
+            t.convert += t1 - t0;
+            t.encode += t2 - t1;
+            t.encode_max = t.encode_max.max(t2 - t1);
+            t.send += t2.elapsed();
+            if t_since.elapsed() >= STATS_EVERY {
+                t.log(t_since.elapsed().as_secs_f32());
+                (t, t_since) = (Timing::default(), Instant::now());
             }
         }
         _ = recorder.stop();

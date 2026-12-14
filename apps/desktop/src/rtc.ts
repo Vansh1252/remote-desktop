@@ -16,6 +16,9 @@ const DOWNGRADE_TICKS = 3; // stats ticks of poor loss in a row before stepping 
 export type Stats = {
   width: number; height: number; fps: number; kbps: number;
   lost: number; lossPct: number; rtt: number | null; route: Route;
+  // Where frames go missing or slow down on this side (docs/ARCHITECTURE.md §3.14): decode and jitter
+  // buffer are per-frame averages over the last second; the rest are session totals.
+  decodeMs: number; jitterMs: number; dropped: number; plis: number;
 };
 // '' = no selected candidate pair yet.
 export type Route = 'direct' | 'relayed' | '';
@@ -161,7 +164,7 @@ export function connect(o: Opts): Session {
   dc.bufferedAmountLowThreshold = 256 * 1024;
   const subs = new Set<(m: HostMsg) => void>();
   let statsTimer = 0, dropTimer = 0, finished = false, input = true;
-  let lastBytes = 0, lastTs = 0, lastLost = 0, lastRecv = 0;
+  let lastBytes = 0, lastTs = 0, lastLost = 0, lastRecv = 0, lastDec = 0, lastDecT = 0, lastJb = 0, lastJbN = 0;
 
   // dc.send throws when the channel isn't open or the message is over MAX_MSG (callers that can be that big check fitsMsg first).
   const trySend = (f: () => void) => { try { f(); return true; } catch { return false; } };
@@ -277,8 +280,14 @@ export function connect(o: Opts): Session {
     });
     pair = selId ? rep.get(selId) : null;
     if (!pair) rep.forEach(s => { if (s.type === 'candidate-pair' && s.state === 'succeeded' && (s.nominated || !pair)) pair = s; });
-    let kbps = 0, lossPct = 0;
+    let kbps = 0, lossPct = 0, decodeMs = 0, jitterMs = 0;
     if (v) {
+      // Not in TS's lib.dom yet: the per-frame counters behind decode time and jitter buffer delay.
+      const x = v as RTCInboundRtpStreamStats & { totalDecodeTime?: number; jitterBufferDelay?: number; jitterBufferEmittedCount?: number };
+      const dec = x.framesDecoded ?? 0, decT = x.totalDecodeTime ?? 0, jb = x.jitterBufferDelay ?? 0, jbN = x.jitterBufferEmittedCount ?? 0;
+      if (dec > lastDec) decodeMs = Math.round((decT - lastDecT) * 1000 / (dec - lastDec));
+      if (jbN > lastJbN) jitterMs = Math.round((jb - lastJb) * 1000 / (jbN - lastJbN));
+      lastDec = dec; lastDecT = decT; lastJb = jb; lastJbN = jbN;
       const bytes = v.bytesReceived ?? 0, lost = v.packetsLost ?? 0, recv = v.packetsReceived ?? 0;
       const dl = lost - lastLost, dr = recv - lastRecv;
       if (lastTs) {
@@ -292,6 +301,7 @@ export function connect(o: Opts): Session {
       width: v?.frameWidth || 0, height: v?.frameHeight || 0, fps: Math.round(v?.framesPerSecond || 0), kbps,
       lost: v?.packetsLost || 0, lossPct,
       rtt: pair?.currentRoundTripTime != null ? Math.round(pair.currentRoundTripTime * 1000) : null,
+      decodeMs, jitterMs, dropped: v?.framesDropped ?? 0, plis: v?.pliCount ?? 0,
       route: routeOf(pair && rep.get(pair.localCandidateId)?.candidateType, pair && rep.get(pair.remoteCandidateId)?.candidateType),
     });
   }

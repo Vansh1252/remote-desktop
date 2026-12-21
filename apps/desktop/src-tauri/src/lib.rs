@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use host::{ApprovalRequest, Host, HostEvent, HostOptions, Online, Peer, Perms, SessionInfo};
@@ -31,6 +31,12 @@ struct HostStatus {
     online: Online,
     pending: Option<ApprovalRequest>,
     session: Option<SessionInfo>,
+}
+
+/// Locks `m` even if a panic poisoned it: the data (an engine handle, a few flags) stays valid, and a
+/// poisoned lock would otherwise turn every later command, and the window's close button, into a panic.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn status(h: Option<&Host>) -> HostStatus {
@@ -76,39 +82,39 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
 async fn start_hosting(app: AppHandle, opts: HostOptions) -> Result<HostStatus, String> {
     blocking(move || {
         let state = app.state::<AppState>();
-        if let Some(h) = &*state.host.lock().unwrap() {
+        if let Some(h) = &*lock(&state.host) {
             h.update_options(opts)?;
             return Ok(status(Some(h)));
         }
         // Started without holding the lock (binding ports and listing addresses takes a while),
         // so status polls and the window's close button never wait on it.
         let a = app.clone();
-        let host = Host::start(host::DEFAULT_PORT, opts, *state.perms.lock().unwrap(), move |ev| {
+        let host = Host::start(host::DEFAULT_PORT, opts, *lock(&state.perms), move |ev| {
             if matches!(ev, HostEvent::Request { .. }) {
                 show_main(&a);
             }
             _ = a.emit("host-event", ev);
         })?;
         let loser = {
-            let mut slot = state.host.lock().unwrap();
+            let mut slot = lock(&state.host);
             if slot.is_some() {
                 Some(host) // a concurrent start won; ours shuts down below, outside the lock
             } else {
                 // Permissions changed while we were starting reached nobody: apply the latest.
-                host.set_permissions(*state.perms.lock().unwrap());
+                host.set_permissions(*lock(&state.perms));
                 *slot = Some(host);
                 None
             }
         };
         drop(loser);
-        Ok(status(state.host.lock().unwrap().as_ref()))
+        Ok(status(lock(&state.host).as_ref()))
     })
     .await
 }
 
 #[tauri::command]
 fn update_host_options(state: State<AppState>, opts: HostOptions) -> Result<(), String> {
-    match &*state.host.lock().unwrap() {
+    match &*lock(&state.host) {
         Some(h) => h.update_options(opts),
         None => host::validate_options(opts).map(drop),
     }
@@ -116,7 +122,7 @@ fn update_host_options(state: State<AppState>, opts: HostOptions) -> Result<(), 
 
 /// Stops sharing; true if it was on. Blocks (joins the engine's threads), so call it off the UI thread.
 fn stop(state: &AppState) -> bool {
-    let old = state.host.lock().unwrap().take();
+    let old = lock(&state.host).take();
     let was = old.is_some();
     drop(old); // outside the lock
     was
@@ -133,34 +139,34 @@ async fn stop_hosting(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn host_status(state: State<AppState>) -> HostStatus {
-    status(state.host.lock().unwrap().as_ref())
+    status(lock(&state.host).as_ref())
 }
 
 #[tauri::command]
 fn disconnect_viewer(state: State<AppState>) {
-    if let Some(h) = &*state.host.lock().unwrap() {
+    if let Some(h) = &*lock(&state.host) {
         h.disconnect_viewer();
     }
 }
 
 #[tauri::command]
-fn respond_request(state: State<AppState>, accept: bool) {
-    if let Some(h) = &*state.host.lock().unwrap() {
-        h.respond(accept);
+fn respond_request(state: State<AppState>, id: u32, accept: bool) {
+    if let Some(h) = &*lock(&state.host) {
+        h.respond(id, accept);
     }
 }
 
 #[tauri::command]
 fn set_permissions(state: State<AppState>, perms: Perms) {
-    *state.perms.lock().unwrap() = perms;
-    if let Some(h) = &*state.host.lock().unwrap() {
+    *lock(&state.perms) = perms;
+    if let Some(h) = &*lock(&state.host) {
         h.set_permissions(perms);
     }
 }
 
 #[tauri::command]
 fn send_chat(state: State<AppState>, text: String) {
-    if let Some(h) = &*state.host.lock().unwrap() {
+    if let Some(h) = &*lock(&state.host) {
         h.send_chat(&text);
     }
 }
@@ -297,7 +303,7 @@ pub fn run() {
         .on_window_event(|w, ev| {
             // Closing while sharing hides to the tray instead of ending the session.
             if let WindowEvent::CloseRequested { api, .. } = ev
-                && w.state::<AppState>().host.lock().unwrap().is_some()
+                && lock(&w.state::<AppState>().host).is_some()
             {
                 api.prevent_close();
                 _ = w.hide();
@@ -321,4 +327,21 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_survives_poisoning() {
+        let m = Mutex::new(Perms::default());
+        _ = std::panic::catch_unwind(|| {
+            let _g = m.lock().unwrap();
+            panic!("poison it");
+        });
+        assert!(m.is_poisoned());
+        lock(&m).control = true;
+        assert!(lock(&m).control);
+    }
 }

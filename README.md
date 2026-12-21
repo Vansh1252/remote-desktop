@@ -85,7 +85,7 @@ The CLI host doesn't ask for approval: anyone with the link controls the PC.
   logged-in user, not as a service.
 
 **Video**
-- Software H.264 (OpenH264), up to 30 fps. A still screen sends almost nothing.
+- Software H.264 (OpenH264), up to 60 fps, encoded on all CPU cores. A still screen sends almost nothing.
 - After packet loss, the picture recovers on the next keyframe. The viewer asks for one, and one is
   sent at least every 2 s.
 

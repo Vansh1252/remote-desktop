@@ -1,7 +1,7 @@
 // Framework-free WebRTC viewer: video in, input + control messages over the 'input' data channel.
 // Wire protocol: docs/PROTOCOL.md §1 and §3; internet (by device ID) via the connection server, §5. v1 hosts (no `hello`) still get video + input.
 // '.ts' extension: rtc.test.ts runs this file directly in node.
-import { DEFAULT_PORT, QUALITIES, type Perms, type Quality } from './api.ts';
+import { DEFAULT_PORT, MAX_CHAT, QUALITIES, type Perms, type Quality } from './api.ts';
 
 const WAITING_AFTER_MS = 800; // an answer slower than this means the host user is being asked
 const GATHER_MS = { lan: 2000, id: 5000 }; // non-trickle ICE gathering; TURN allocations take a few round trips
@@ -9,7 +9,12 @@ const ICE_RECOVER_MS = 5000; // 'disconnected' ICE often recovers by itself
 const ICE_FETCH_TIMEOUT_MS = 10000; // a hung connection server must not hang "Connecting…"
 // The host holds the POST up to APPROVAL_S while its user decides; the connection server gives up at 45 s with a 504.
 const ANSWER_TIMEOUT_MS = { lan: 45000, id: 50000 };
+// After the answer: ICE that never reaches 'connected' (or 'failed') would leave "Connecting…" up forever.
+const ICE_CONNECT_MS = 30000;
+// Signaling replies (an SDP answer, ICE servers, an error page) are a few KB; the other end can't make us buffer more.
+const MAX_REPLY = 64 * 1024;
 const STATS_MS = 1000;
+const BUTTON_BIT = [1, 4, 2, 8, 16]; // MouseEvent.button -> its bit in MouseEvent.buttons
 const POOR_LOSS_PCT = 5; // above this the link is 'poor'
 const DOWNGRADE_TICKS = 3; // stats ticks of poor loss in a row before stepping quality down
 
@@ -31,16 +36,16 @@ export type HostMsg =
   | Hello
   | { t: 'perms'; perms: Perms }
   | { t: 'monitor'; i: number }
-  | { t: 'cursor'; x: number; y: number; v: boolean }
+  | { t: 'cursor'; x: number; y: number; v: boolean; s?: string }
   | { t: 'clip'; text: string }
   | { t: 'chat'; text: string }
   | { t: 'file_done'; id: number; ok: boolean; error?: string };
 
 export type Phase = 'connecting' | 'waiting' | 'connected' | 'interrupted' | 'failed';
-// auth=401, declined=403, locked=429, offline=404 (ID not online), timeout=504 (host never answered),
+// auth=401, intercepted=the answer didn't prove the secret (§1.1), declined=403, locked=429, offline=404 (ID not online), timeout=504 (host never answered),
 // unreachable=fetch failed (host, or the connection server), network=ICE failed, ended=host closed the channel.
 export type Failure = {
-  kind: 'auth' | 'declined' | 'locked' | 'offline' | 'timeout' | 'unreachable' | 'network' | 'ended' | 'other'; detail?: string;
+  kind: 'auth' | 'intercepted' | 'declined' | 'locked' | 'offline' | 'timeout' | 'unreachable' | 'network' | 'ended' | 'other'; detail?: string;
 };
 
 // Pure: maps a point in element coords to normalized coords of the object-fit:contain content rect.
@@ -53,11 +58,13 @@ export function toNorm(px: number, py: number, ew: number, eh: number, vw: numbe
   return { x: c(x), y: c(y), inside: x >= 0 && x <= 1 && y >= 0 && y <= 1 };
 }
 
-// Pure inverse of toNorm: normalized content coords -> element coords (object-fit:contain).
+// Pure inverse of toNorm: normalized content coords -> element coords (object-fit:contain). x/y are clamped
+// to [0,1] like toNorm's output: they come from the host.
 export function fromNorm(x: number, y: number, ew: number, eh: number, vw: number, vh: number) {
   if (!vw || !vh || !ew || !eh) return null;
   const s = Math.min(ew / vw, eh / vh), w = vw * s, h = vh * s;
-  return { x: (ew - w) / 2 + x * w, y: (eh - h) / 2 + y * h };
+  const c = (n: number) => Math.min(1, Math.max(0, n));
+  return { x: (ew - w) / 2 + c(x) * w, y: (eh - h) / 2 + c(y) * h };
 }
 
 // Pure: link health for the status dot. LAN is normally a few ms and ~0% loss.
@@ -106,13 +113,99 @@ export function serverUrl(input: string): string {
   try { u = new URL(t); } catch { /* reported below */ }
   if (!u || !/^https?:$/.test(u.protocol) || u.search || u.hash || u.username)
     throw new Error('Enter a URL starting with https:// (or http:// for testing), like https://connect.example.com');
+  if (u.protocol === 'http:' && !lanHost(u.hostname))
+    throw new Error('A server on the internet needs https:// (plain http:// is only for this network).');
   return (u.origin + u.pathname).replace(/\/+$/, '');
 }
+
+// Same rule as the host's validate_options: localhost, private / link-local / CGNAT (Tailscale) IPs, or a one-word LAN name.
+const lanHost = (h: string) => h === 'localhost' || (!h.includes('.') && !h.startsWith('['))
+  || /^(127|10)\.|^192\.168\.|^169\.254\.|^172\.(1[6-9]|2\d|3[01])\.|^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)
+  || /^\[(::1\]|f[cd]|fe[89ab])/i.test(h);
 
 // Pure: from the selected pair's candidate types. Media through TURN on either side is relayed.
 export function routeOf(local?: string, remote?: string): Route {
   if (local === 'relay' || remote === 'relay') return 'relayed';
   return local && remote ? 'direct' : '';
+}
+
+const isNum = (v: unknown) => typeof v === 'number' && Number.isFinite(v);
+const isStr = (v: unknown) => typeof v === 'string';
+const isBool = (v: unknown) => typeof v === 'boolean';
+const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object';
+const isPerms = (p: unknown) => isObj(p) && isBool(p.control) && isBool(p.clipboard) && isBool(p.files);
+const isMonitor = (x: unknown) => isObj(x) && isNum(x.i) && isStr(x.name) && isNum(x.w) && isNum(x.h) && isBool(x.primary);
+
+// Pure: a text message from the host -> HostMsg, or null if it isn't one. The host is untrusted: a wrong
+// type here (monitors: "x", error: {}) would otherwise reach React state and crash a render.
+export function parseHostMsg(data: string): HostMsg | null {
+  let m: unknown;
+  try { m = JSON.parse(data); } catch { return null; }
+  if (!isObj(m)) return null;
+  let ok = false;
+  switch (m.t) {
+    case 'hello': ok = Array.isArray(m.monitors) && m.monitors.every(isMonitor) && isNum(m.monitor) && isPerms(m.perms)
+      && (m.resume === undefined || isStr(m.resume)); break;
+    case 'perms': ok = isPerms(m.perms); break;
+    case 'monitor': ok = isNum(m.i); break;
+    case 'cursor': ok = isNum(m.x) && isNum(m.y) && isBool(m.v); break; // s: the Viewer only takes known names
+    case 'clip': ok = isStr(m.text); break;
+    case 'chat': ok = isStr(m.text) && (m.text as string).length <= MAX_CHAT; break; // chars <= bytes: never drops a legal one
+    case 'file_done': ok = isNum(m.id) && isBool(m.ok) && (m.error === undefined || isStr(m.error)); break;
+  }
+  return ok ? (m as HostMsg) : null;
+}
+
+// The body of `r` as text, failing once it passes `max` bytes. The fetch's abort signal still ends a stalled read.
+export async function readCapped(r: Response, max: number): Promise<string> {
+  const rd = r.body?.getReader(), dec = new TextDecoder();
+  let s = '', n = 0;
+  for (;;) {
+    const c = await rd?.read();
+    if (!c || c.done) return s + dec.decode();
+    if ((n += c.value.length) > max) { rd!.cancel().catch(() => {}); throw new Error('reply too large'); }
+    s += dec.decode(c.value, { stream: true });
+  }
+}
+
+// ---- Proof of the secret (docs/PROTOCOL.md §1.1) ----
+// The code/password never goes on the wire: whoever relays the SDP (the LAN, the connection server) could read it
+// and could swap the DTLS fingerprints to sit in the middle. Instead both sides MAC the fingerprints with a key
+// derived from the secret, so a swapped fingerprint or a missing secret fails the check.
+const enc = new TextEncoder();
+const hex = (b: ArrayBuffer) => Array.from(new Uint8Array(b), x => x.toString(16).padStart(2, '0')).join('');
+
+// Every a=fingerprint value, lowercased, sorted, deduped, '\n'-joined. '' = none (refused by both sides).
+export function fingerprints(sdp: string): string {
+  const fps = sdp.split('\n').map(l => l.trim()).filter(l => /^a=fingerprint:/i.test(l)).map(l => l.slice(14).trim().toLowerCase());
+  return [...new Set(fps)].sort().join('\n');
+}
+
+// PBKDF2 makes guessing a password from a recorded proof slow; a session code (64 random bits) needs no help.
+export async function authKey(secret: string): Promise<CryptoKey> {
+  const base = await crypto.subtle.importKey('raw', enc.encode(secret), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode('remotedesk-v3'), iterations: 100_000 },
+    base, { name: 'HMAC', hash: 'SHA-256', length: 256 }, false, ['sign', 'verify']);
+}
+
+// Sent as the `token` query param in place of the secret.
+export async function offerProof(k: CryptoKey, offerSdp: string, name: string): Promise<string> {
+  const fp = fingerprints(offerSdp);
+  if (!fp) throw new Error('the offer has no DTLS fingerprint');
+  return 'v3.' + hex(await crypto.subtle.sign('HMAC', k, enc.encode(`rd3|offer|${fp}|${name}`)));
+}
+
+// What the host puts in the answer's `mac` (only the tests compute it here).
+export async function answerMac(k: CryptoKey, offerSdp: string, answerSdp: string): Promise<string> {
+  return hex(await crypto.subtle.sign('HMAC', k, enc.encode(`rd3|answer|${fingerprints(offerSdp)}|${fingerprints(answerSdp)}`)));
+}
+
+// The answer came from a host that knows the secret and saw our fingerprints. verify() is constant-time.
+export async function answerOk(k: CryptoKey, offerSdp: string, answer: { sdp?: unknown; mac?: unknown }): Promise<boolean> {
+  const { sdp, mac } = answer;
+  if (typeof sdp !== 'string' || typeof mac !== 'string' || !/^[0-9a-f]{64}$/.test(mac) || !fingerprints(sdp)) return false;
+  const sig = new Uint8Array(mac.match(/../g)!.map(h => parseInt(h, 16)));
+  return crypto.subtle.verify('HMAC', k, sig, enc.encode(`rd3|answer|${fingerprints(offerSdp)}|${fingerprints(sdp)}`));
 }
 
 // A pasted share link "http://host:port/?token=abc" -> { address: "host:port", code: "abc" }, else null.
@@ -163,7 +256,7 @@ export function connect(o: Opts): Session {
   dc.binaryType = 'arraybuffer';
   dc.bufferedAmountLowThreshold = 256 * 1024;
   const subs = new Set<(m: HostMsg) => void>();
-  let statsTimer = 0, dropTimer = 0, finished = false, input = true;
+  let statsTimer = 0, dropTimer = 0, connectTimer = 0, finished = false, input = true;
   let lastBytes = 0, lastTs = 0, lastLost = 0, lastRecv = 0, lastDec = 0, lastDecT = 0, lastJb = 0, lastJbN = 0;
 
   // dc.send throws when the channel isn't open or the message is over MAX_MSG (callers that can be that big check fitsMsg first).
@@ -172,13 +265,14 @@ export function connect(o: Opts): Session {
   const state = (p: Phase) => { if (!signal.aborted && !finished) o.onState(p); };
   // Declared before fail(): it can run synchronously inside connect() (e.g. a bad address).
   let pendingMove: object | null = null, rafId = 0, dragging = false;
-  const releaseAll = () => { dragging = false; send({ t: 'release_all' }); };
+  const held = new Set<string>(); // key codes sent down: their keyup goes too, wherever focus moved meanwhile
+  const releaseAll = () => { dragging = false; held.clear(); send({ t: 'release_all' }); };
   // Stops input, timers and the connection. A failed session must be fully dead: if ICE recovered
   // behind the failure cover, keystrokes would otherwise still reach the host.
   const teardown = () => {
     releaseAll();
     ac.abort(); // removes every input listener (they're registered with this signal)
-    clearInterval(statsTimer); clearTimeout(dropTimer);
+    clearInterval(statsTimer); clearTimeout(dropTimer); clearTimeout(connectTimer);
     cancelAnimationFrame(rafId);
     pc.close();
   };
@@ -198,6 +292,7 @@ export function connect(o: Opts): Session {
     const s = pc.connectionState;
     clearTimeout(dropTimer);
     if (s === 'connected') {
+      clearTimeout(connectTimer);
       state('connected');
       clearInterval(statsTimer);
       statsTimer = window.setInterval(updateStats, STATS_MS);
@@ -207,10 +302,8 @@ export function connect(o: Opts): Session {
     } else if (s === 'failed') fail({ kind: 'network' });
   };
   dc.onmessage = e => {
-    if (typeof e.data !== 'string') return;
-    let m: HostMsg;
-    try { m = JSON.parse(e.data); } catch { return; }
-    if (m && typeof m.t === 'string') subs.forEach(f => f(m));
+    const m = typeof e.data === 'string' ? parseHostMsg(e.data) : null;
+    if (m) subs.forEach(f => f(m));
   };
   // Remote pc.close() aborts SCTP right away while ICE still looks fine: that's the host ending the session.
   dc.onclose = () => { if (pc.connectionState === 'connected') fail({ kind: 'ended' }); };
@@ -219,8 +312,9 @@ export function connect(o: Opts): Session {
   (async () => {
     try {
       const { to } = o, internet = to.kind === 'id';
-      let url = (internet ? `${to.server}/d/${to.id}` : baseUrl(to.address)) + '/offer?token=' + encodeURIComponent(o.code);
-      if (o.name) url += '&name=' + encodeURIComponent(o.name);
+      const base = internet ? `${to.server}/d/${to.id}` : baseUrl(to.address);
+      const keyP = authKey(o.code); // PBKDF2 runs while ICE gathers
+      keyP.catch(() => {}); // awaited below; don't report it unhandled if we fail first
       if (internet) {
         // STUN/TURN credentials are short-lived, so fetch them per attempt. Gathering hasn't started yet
         // (no local description), so setConfiguration still applies to this connection.
@@ -228,7 +322,7 @@ export function connect(o: Opts): Session {
         try {
           const r = await fetch(`${to.server}/ice`, { signal: AbortSignal.timeout(ICE_FETCH_TIMEOUT_MS) });
           if (!r.ok) throw new Error();
-          iceServers = (await r.json()).iceServers;
+          iceServers = JSON.parse(await readCapped(r, MAX_REPLY)).iceServers;
           if (!Array.isArray(iceServers)) throw new Error();
         } catch {
           throw { kind: 'unreachable' } satisfies Failure;
@@ -242,16 +336,21 @@ export function connect(o: Opts): Session {
         pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); res(); } });
       });
       if (signal.aborted) return;
+      const offerSdp = pc.localDescription!.sdp, key = await keyP;
+      let url = base + '/offer?token=' + encodeURIComponent(await offerProof(key, offerSdp, o.name));
+      if (o.name) url += '&name=' + encodeURIComponent(o.name);
+      if (signal.aborted) return;
       const fc = new AbortController();
       signal.addEventListener('abort', () => fc.abort());
       const waitT = setTimeout(() => state('waiting'), WAITING_AFTER_MS);
       const killT = setTimeout(() => fc.abort(), ANSWER_TIMEOUT_MS[to.kind]);
-      let r: Response;
+      let r: Response, body: string;
       try {
         r = await fetch(url, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ type: 'offer', sdp: pc.localDescription!.sdp }), signal: fc.signal,
+          body: JSON.stringify({ type: 'offer', sdp: offerSdp }), signal: fc.signal,
         });
+        body = await readCapped(r, MAX_REPLY); // still under killT: headers then a stalled body must not hang us
       } catch {
         throw { kind: 'unreachable' } satisfies Failure;
       } finally { clearTimeout(waitT); clearTimeout(killT); }
@@ -260,11 +359,15 @@ export function connect(o: Opts): Session {
       if (r.status === 429) throw { kind: 'locked' } satisfies Failure;
       if (internet && r.status === 404) throw { kind: 'offline' } satisfies Failure;
       if (internet && r.status === 504) throw { kind: 'timeout' } satisfies Failure;
-      if (!r.ok) throw { kind: 'other', detail: `${r.status} ${r.statusText} ${await r.text().catch(() => '')}`.trim() } satisfies Failure;
-      const ans = await r.json();
+      if (!r.ok) throw { kind: 'other', detail: `${r.status} ${r.statusText} ${body.slice(0, 200)}`.trim() } satisfies Failure;
+      const ans = JSON.parse(body);
+      // Never fall back to an unproven answer: a man in the middle would simply leave the mac out.
+      if (!isObj(ans) || !(await answerOk(key, offerSdp, ans))) throw { kind: 'intercepted' } satisfies Failure;
       if (signal.aborted) return;
       state('connecting');
-      await pc.setRemoteDescription({ type: 'answer', sdp: ans.sdp });
+      // Armed before ICE can start, so the 'connected' that clears it can't come first.
+      connectTimer = window.setTimeout(() => fail({ kind: 'network' }), ICE_CONNECT_MS);
+      await pc.setRemoteDescription({ type: 'answer', sdp: ans.sdp as string });
     } catch (err) {
       fail(err && typeof err === 'object' && 'kind' in err ? (err as Failure) : { kind: 'other', detail: err instanceof Error ? err.message : String(err) });
     }
@@ -316,6 +419,13 @@ export function connect(o: Opts): Session {
   video.addEventListener('pointermove', e => {
     if (!input) return;
     const n = norm(e);
+    // Another button pressed/released mid-drag ("chorded") comes as a pointermove, never pointerdown/up.
+    if (dragging && e.button >= 0) {
+      pendingMove = null;
+      if (n) send({ t: 'move', x: n.x, y: n.y });
+      send({ t: 'btn', b: e.button, down: (e.buttons & BUTTON_BIT[e.button]) !== 0 });
+      return;
+    }
     if (!n || (!n.inside && !dragging)) return; // ignore black bars unless a drag is in progress (then clamp)
     pendingMove = { t: 'move', x: n.x, y: n.y };
     if (!rafId) rafId = requestAnimationFrame(flushMove);
@@ -342,23 +452,28 @@ export function connect(o: Opts): Session {
   }, on);
   video.addEventListener('contextmenu', e => e.preventDefault(), on);
 
+  // Sent in 120ths of a notch (Windows' WHEEL_DELTA; 100 px = 1 notch), so a touchpad's small steps scroll
+  // smoothly instead of waiting for a whole notch. Older hosts drop the fractions and only see whole notches.
   let accX = 0, accY = 0;
   video.addEventListener('wheel', e => {
     if (!input) return; // view only: let the wheel scroll the 1:1 view locally
     e.preventDefault();
     const k = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1;
-    accX += e.deltaX * k; accY += e.deltaY * k;
-    const dx = Math.trunc(accX / 100), dy = Math.trunc(accY / 100);
-    if (dx || dy) { accX -= dx * 100; accY -= dy * 100; send({ t: 'wheel', dx, dy }); }
+    accX += e.deltaX * k * 1.2; accY += e.deltaY * k * 1.2;
+    const ux = Math.trunc(accX), uy = Math.trunc(accY);
+    if (ux || uy) { accX -= ux; accY -= uy; send({ t: 'wheel', dx: ux / 120, dy: uy / 120 }); }
   }, { passive: false, signal });
 
   // ---- keyboard ----
   // Sent when the stage has focus, or in fullscreen unless the key is aimed at our own UI.
   const onKey = (e: KeyboardEvent) => {
     if (!input || !e.code) return;
-    if (!(e.target === stage || (document.fullscreenElement && !isLocal(e.target)))) return;
+    const down = e.type === 'keydown';
+    const release = !down && held.delete(e.code); // a key we pressed: its keyup goes wherever focus is now
+    if (!release && !(e.target === stage || (document.fullscreenElement && !isLocal(e.target)))) return;
     e.preventDefault();
-    send({ t: 'key', code: e.code, down: e.type === 'keydown' });
+    if (down) held.add(e.code);
+    send({ t: 'key', code: e.code, down });
   };
   window.addEventListener('keydown', onKey, on);
   window.addEventListener('keyup', onKey, on);
@@ -375,13 +490,17 @@ export function connect(o: Opts): Session {
     sendBinary: b => trySend(() => dc.send(b)),
     isOpen: () => dc.readyState === 'open',
     drain: max => new Promise<void>((res, rej) => {
+      // Also on our own teardown: pc.close() closes the channel without a 'close' event.
       const check = () => {
-        if (dc.readyState !== 'open') { done(); rej(new Error('Connection lost')); }
+        if (signal.aborted || dc.readyState !== 'open') { done(); rej(new Error('Connection lost')); }
         else if (dc.bufferedAmount <= max) { done(); res(); }
       };
-      const done = () => { dc.removeEventListener('bufferedamountlow', check); dc.removeEventListener('close', check); };
+      const done = () => {
+        dc.removeEventListener('bufferedamountlow', check); dc.removeEventListener('close', check); signal.removeEventListener('abort', check);
+      };
       dc.addEventListener('bufferedamountlow', check);
       dc.addEventListener('close', check);
+      signal.addEventListener('abort', check);
       check();
     }),
     onMessage: cb => { subs.add(cb); return () => { subs.delete(cb); }; },

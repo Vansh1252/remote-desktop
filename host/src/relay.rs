@@ -250,7 +250,7 @@ mod tests {
             assert_eq!(next_json(&mut ws).await, json!({"t": "register", "v": 1, "id": null, "key": null}));
             let send = |v: Value| Message::text(v.to_string());
             ws.send(send(json!({"t": "registered", "id": "123456789", "key": "k".repeat(43)}))).await.unwrap();
-            let sdp = json!({"type": "offer", "sdp": "v=0"});
+            let sdp = json!({"type": "offer", "sdp": "v=0\r\na=fingerprint:sha-256 AA\r\n"});
             ws.send(send(json!({"t": "offer", "sid": "s1", "token": "wrong", "name": "V", "ip": "203.0.113.9", "sdp": sdp, "ice": []})))
                 .await
                 .unwrap();

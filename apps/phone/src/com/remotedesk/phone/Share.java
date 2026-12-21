@@ -123,22 +123,26 @@ public class Share extends Service {
                 PowerManager.SCREEN_DIM_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP, "phoneshare:screen");
         wake.acquire();
 
+        String ip = wifiIp();
         try {
-            server = bind();
+            server = bind(ip);
         } catch (IOException e) {
             stopSelf();
             return START_NOT_STICKY;
         }
-        url = "http://" + wifiIp() + ":" + server.getLocalPort() + "/?k=" + key;
+        url = "http://" + (ip != null ? ip : "PHONE-IP") + ":" + server.getLocalPort() + "/?k=" + key;
         new Thread(this::acceptLoop, "http").start();
         return START_NOT_STICKY;
     }
 
-    private static ServerSocket bind() throws IOException {
+    // Only on the Wi-Fi address: listening on every interface would also take connections over mobile
+    // data, where a public IPv6 address can make the page reachable from the internet.
+    private static ServerSocket bind(String ip) throws IOException {
+        InetAddress at = ip != null ? InetAddress.getByName(ip) : null; // null: no LAN address found, all interfaces
         try {
-            return new ServerSocket(PORT);
+            return new ServerSocket(PORT, 0, at);
         } catch (BindException busy) {
-            return new ServerSocket(0); // any free port; the URL on screen shows which
+            return new ServerSocket(0, 0, at); // any free port; the URL on screen shows which
         }
     }
 
@@ -235,6 +239,7 @@ public class Share extends Service {
     }
 
     // Prefer the Wi-Fi interface: mobile data can also have a private 10.x address the laptop can't reach.
+    // Null if there is no private IPv4 address at all.
     private static String wifiIp() {
         String any = null;
         try {
@@ -248,7 +253,7 @@ public class Share extends Service {
         } catch (IOException ignored) {
             // no interfaces readable; fall through
         }
-        return any != null ? any : "PHONE-IP";
+        return any;
     }
 
     @Override

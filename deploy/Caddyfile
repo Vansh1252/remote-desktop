@@ -1,0 +1,17 @@
+{
+	servers {
+		# Go's default is no limit and Caddy's is 1 min: slow-header clients shouldn't hold sockets that long.
+		timeouts {
+			read_header 10s
+		}
+	}
+}
+
+{$DOMAIN} {
+	# Deliberately no `log` directive: viewers send their session code / password as ?token= in
+	# the URL, and Caddy's access log would store it. If you enable it, delete the query string
+	# with the log `filter` encoder first.
+	header Strict-Transport-Security "max-age=31536000"
+	# Sets X-Forwarded-For to the real client (incoming XFF is not trusted), which TRUST_PROXY reads.
+	reverse_proxy server:8090
+}

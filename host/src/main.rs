@@ -42,6 +42,9 @@ fn main() {
         HostEvent::Online { state, id, error } => {
             println!("[internet] {state:?} id={} {}", id.as_deref().unwrap_or("-"), error.as_deref().unwrap_or(""))
         }
+        HostEvent::WrongSecrets { count, passwords_paused } => {
+            println!(">>> {count} wrong codes/passwords in the last minute{}", if passwords_paused { " (passwords paused)" } else { "" })
+        }
         // Never: require_approval is off, and only an embedder emits Stopped.
         HostEvent::Request { .. } | HostEvent::RequestClosed | HostEvent::Stopped => {}
     })

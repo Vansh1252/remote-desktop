@@ -11,7 +11,7 @@ import History from './app/History';
 import Home from './app/Home';
 import { ControlBanner, RequestModal } from './app/Host';
 import {
-  DEFAULT_SETTINGS, fmtSize, hostOpts, uid, useStored,
+  addMsg, DEFAULT_SETTINGS, fmtSize, hostOpts, uid, useStored,
   type Device, type HistoryEntry, type Msg, type Page, type Recent, type Settings, type Target, type Toast,
 } from './app/lib';
 import SettingsPage from './app/Settings';
@@ -74,11 +74,19 @@ export default function App() {
         toast({ text: 'Remote session ended' });
         break;
       case 'chat':
-        setChat(c => [...c, { me: false, text: e.text, at: Date.now() }]);
+        setChat(addMsg(false, e.text));
         if (!chatOpen) setUnread(n => n + 1);
         return;
       case 'file':
         toast({ text: `Received ${e.name} (${fmtSize(e.size)})`, action: { label: 'Show in folder', run: () => { openFolder('received').catch(fail); } } });
+        return;
+      case 'wrong_secrets':
+        toast({
+          text: `${e.count} wrong codes or passwords in the last minute`, tone: 'error',
+          detail: e.passwords_paused
+            ? 'Someone may be guessing. Password logins are paused for a minute; the session code still works.'
+            : "Someone may be guessing. Stop sharing if you don't expect anyone.",
+        });
         return;
     }
     refresh(); // every other event changed the status
@@ -170,7 +178,7 @@ export default function App() {
     toast({ text: `Saved ${d.name} to your address book`, action: { label: 'Open', run: () => nav('book') } });
   };
   const sendMsg = (text: string) => sendChat(text).then(() => {
-    setChat(c => [...c, { me: true, text, at: Date.now() }]);
+    setChat(addMsg(true, text));
     return true;
   }, e => { fail(e); return false; });
 
@@ -231,8 +239,8 @@ export default function App() {
         <ChatPanel className="chat-float" peer={session.name} msgs={chat} onSend={sendMsg} onClose={() => setChatOpen(false)} />
       )}
       {status?.pending && (
-        <RequestModal key={`${status.pending.name}|${status.pending.ip}|${status.pending.expires_ms}`} req={status.pending}
-          onRespond={a => respondRequest(a).then(refresh, fail)} />
+        <RequestModal key={status.pending.id} req={status.pending}
+          onRespond={a => respondRequest(status.pending!.id, a).then(refresh, fail)} />
       )}
       <Toasts toasts={toasts} dismiss={dismiss} />
     </div>

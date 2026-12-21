@@ -11,9 +11,9 @@ host anywhere by its 9-digit ID. `deploy/docker-compose.yml` runs three containe
 
 ## 1. DNS
 
-Create an `A` record for your hostname (IPv4 only: don't add an `AAAA` record. The rate limits key on
-the client address, and one IPv6 client controls billions of addresses), e.g.
-`connect.example.com`, pointing at the VPS. Wait until `dig +short connect.example.com` shows the
+Create an `A` record (and an `AAAA` record if the VPS has IPv6) for your hostname, e.g.
+`connect.example.com`, pointing at the VPS. IPv6 clients are rate-limited per /64 (new device IDs per
+/48), because one subscriber controls a whole prefix, not one address. Wait until `dig +short connect.example.com` shows the
 VPS IP. Caddy can't get a certificate before this works.
 
 ## 2. Firewall
@@ -50,13 +50,21 @@ sed -i "s/^TURN_SECRET=.*/TURN_SECRET=$(openssl rand -hex 32)/" .env
 nano .env        # set DOMAIN
 ```
 
-`.env` has only two settings: `DOMAIN` and `TURN_SECRET`. The server and coturn share the secret, so
-it never leaves the VPS. Clients get credentials that expire after 24 hours.
+`.env` has only two settings: `DOMAIN` and `TURN_SECRET` (the server refuses to start with the
+placeholder or anything under 16 characters). The server and coturn share the secret, so it never
+leaves the VPS. Clients get credentials that expire after 24 hours.
+
+`/ice` gives TURN credentials to anyone who asks (a viewer needs them before it can make an offer), so
+the relay is open to anyone willing to fetch them. What bounds abuse is coturn's config: no relaying
+into private networks, ~16 Mbit/s and 12 allocations per credential, and `--total-quota=1000`
+allocations in all. Lower `--total-quota` and add `--bps-capacity=<bytes/s>` to match what the VPS's
+bandwidth plan can afford. A shorter credential lifetime wouldn't help (anyone can fetch fresh ones),
+and coturn ends a relayed session when its credential expires, so it would cut long sessions.
 
 If the VPS sits behind 1:1 NAT (AWS, GCP, Azure: the public IP isn't on the network interface), add
 `--external-ip=<public ip>/<private ip>` to the `coturn` command in `docker-compose.yml`.
 
-Also add `--denied-peer-ip=<the VPS's public ip>` there. Without it, a TURN client can relay to the
+Also add `--denied-peer-ip=<the VPS's public ip>` there (each public IPv4 and IPv6 address). Without it, a TURN client can relay to the
 VPS itself, reaching services the firewall is meant to hide (the relay connects from inside).
 
 ## 4. Start
@@ -65,6 +73,7 @@ VPS itself, reaching services the firewall is meant to hide (the relay connects 
 docker compose up -d
 docker compose logs -f caddy     # wait for "certificate obtained successfully"
 docker compose restart coturn    # coturn reads the TLS cert only at start-up
+docker compose ps                # all three "running": coturn exits at once on an option it doesn't know
 ```
 
 coturn uses Caddy's certificate for TURN over TLS on port 5349. When Caddy renews it (about every
@@ -101,11 +110,22 @@ session code or password.
   If the DB is lost, hosts get new IDs.
 - **Update**: `git pull && docker compose up -d --build`. On SIGTERM the server closes all host
   connections, and hosts reconnect on their own.
-- **Logs**: `docker compose logs server` shows hosts coming online and going offline. Keys and
-  tokens are never logged. Each container keeps at most 3 × 10 MB of logs.
+- **Data retention**: a device ID unseen for `DEVICE_TTL_DAYS` (365) is deleted, so abandoned
+  installs and IDs minted by abusers don't pile up. A host that comes back after that gets a new ID.
+  `0` keeps IDs forever.
+- **Logs**: `docker compose logs server` shows hosts coming online and going offline, with their IP.
+  Keys and tokens are never logged. Caddy keeps no access log (viewers send their session code or
+  password in the URL query: see the comment in `Caddyfile` before turning it on). Each container
+  keeps at most 3 × 10 MB of logs.
 - **Abuse limits** (env on the `server` service): `WS_PER_MIN` (60) new host connections and
   `NEW_IDS_PER_HOUR` (30) new device IDs per IP; 200 open host connections per IP; 20 offers/min and
-  30 `/ice`/min per IP. coturn caps each TURN credential at 12 allocations and ~16 Mbit/s.
+  30 `/ice`/min per IP (IPv6: per /64). At most 10 wrong secrets per minute reach one device ID,
+  from all IPs together: an unattended password can't be brute-forced by spreading guesses over
+  many IPs (the price: during such an attack, viewers of that ID get 429 too). coturn caps each TURN
+  credential at 12 allocations and ~16 Mbit/s, and all of them at 1000 allocations.
+- **Trust**: whoever runs this server sees every session code and password viewers send, and relays
+  the SDP that carries the DTLS fingerprints, so it could put itself in the middle of a session.
+  Only point hosts and viewers at a server you control.
 - **Scaling**: one process holds every host WebSocket in memory, so the server runs as a single
   instance. A small VPS handles thousands of hosts because media never passes through it. To run
   several instances, the online-host map and offer routing would have to move to a shared
@@ -133,3 +153,8 @@ LAN and for most home networks. Run the tests with `pnpm test`.
 | `TURN_URLS`, `TURN_SECRET` | unset | Both needed for TURN credentials. |
 | `TRUST_PROXY` | unset | `1` = take the client IP from the last `X-Forwarded-For` entry. Only set this behind your own proxy. |
 | `OFFER_TIMEOUT_MS`, `REGISTER_TIMEOUT_MS`, `PING_MS` | `45000`, `10000`, `30000` | For tests. |
+| `WS_PER_MIN`, `NEW_IDS_PER_HOUR` | `60`, `30` | Abuse limits per IP, see Operations. |
+| `DEVICE_TTL_DAYS` | `365` | Delete IDs unseen this long. `0` = never. |
+
+Numbers must be integers in range (e.g. `PING_MS` ≥ 1000, timeouts < 2^31): the server refuses to
+start otherwise instead of quietly misbehaving.

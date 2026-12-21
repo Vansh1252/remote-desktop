@@ -8,7 +8,8 @@ export type HostOptions = { device_name: string; password: string | null; requir
 export type Via = 'lan' | 'internet';
 export type Online = { state: 'off' | 'connecting' | 'online' | 'error'; id: string | null; error: string | null };
 // expires_ms: unix ms when the host declines the request by itself.
-export type Pending = { name: string; ip: string; via: Via; expires_ms: number };
+// id: answers exactly this request (a click can't land on a newer one that replaced it).
+export type Pending = { id: number; name: string; ip: string; via: Via; expires_ms: number };
 export type HostSession = { name: string; ip: string; via: Via; since_ms: number; perms: Perms };
 export type HostStatus = {
   hosting: boolean;
@@ -29,7 +30,8 @@ export type HostEvent =
   | { kind: 'disconnected' }
   | { kind: 'chat'; text: string }
   | { kind: 'file'; name: string; path: string; size: number }
-  | ({ kind: 'online' } & Online);
+  | ({ kind: 'online' } & Online)
+  | { kind: 'wrong_secrets'; count: number; passwords_paused: boolean };
 // text: null when the clipboard's change counter still equals `since`, or it holds no text.
 export type Clip = { seq: number; text: string | null };
 
@@ -38,7 +40,7 @@ export const updateHostOptions = (opts: HostOptions) => invoke<void>('update_hos
 export const stopHosting = () => invoke<void>('stop_hosting');
 export const hostStatus = () => invoke<HostStatus>('host_status');
 export const disconnectViewer = () => invoke<void>('disconnect_viewer');
-export const respondRequest = (accept: boolean) => invoke<void>('respond_request', { accept });
+export const respondRequest = (id: number, accept: boolean) => invoke<void>('respond_request', { id, accept });
 export const setPermissions = (perms: Perms) => invoke<void>('set_permissions', { perms });
 export const sendChat = (text: string) => invoke<void>('send_chat', { text });
 export const discover = () => invoke<Peer[]>('discover');
@@ -64,9 +66,9 @@ export const FILE_CHUNK = 16384; // §3: binary file chunk
 export type Quality = 'quality' | 'balanced' | 'speed';
 // §3, best first: the auto-downgrade steps down this list.
 export const QUALITIES: { q: Quality; label: string; hint: string }[] = [
-  { q: 'quality', label: 'Best quality', hint: '12 Mbps, 30 fps. Sharpest text.' },
-  { q: 'balanced', label: 'Balanced', hint: '6 Mbps, 30 fps' },
-  { q: 'speed', label: 'Fastest', hint: '2.5 Mbps, 20 fps. For slow networks.' },
+  { q: 'quality', label: 'Best quality', hint: '12 Mbps, 60 fps. Sharpest text.' },
+  { q: 'balanced', label: 'Balanced', hint: '6 Mbps, 60 fps' },
+  { q: 'speed', label: 'Fastest', hint: '2.5 Mbps, 30 fps. For slow networks.' },
 ];
 
 export const utf8Len = (s: string) => new TextEncoder().encode(s).length;

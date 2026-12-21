@@ -25,6 +25,9 @@ export type Toast = {
 };
 export type ToastFn = (t: Omit<Toast, 'id'>) => void;
 export type Msg = { me: boolean; text: string; at: number };
+// Chat log kept per session: the other side is untrusted and could otherwise flood memory.
+const MAX_LOG = 500;
+export const addMsg = (me: boolean, text: string) => (xs: Msg[]): Msg[] => [...xs.slice(1 - MAX_LOG), { me, text, at: Date.now() }];
 
 /** localStorage-backed state. `clean` fixes up what older versions stored; the result is written back right away. */
 export function useStored<T>(key: string, init: T, clean: (v: T) => T = v => v) {

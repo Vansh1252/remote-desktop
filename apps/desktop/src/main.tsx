@@ -21,6 +21,15 @@ class Boundary extends React.Component<{ children: React.ReactNode }, { err: str
   }
 }
 
+// A file or link dropped anywhere else would navigate the webview to it, replacing the app (and the
+// "being controlled" banner). The Viewer's own drop zone handles its drops before these run.
+window.addEventListener('dragover', e => {
+  if (e.defaultPrevented || !e.dataTransfer) return; // the Viewer accepted it
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'none';
+});
+window.addEventListener('drop', e => e.preventDefault());
+
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <Boundary><App /></Boundary>

@@ -18,18 +18,25 @@ services:
       TURN_SECRET: ${TURN_SECRET:?set TURN_SECRET in .env}
     volumes:
       - data:/data
+    # It only writes the DB volume: no root FS writes, no capabilities, no setuid escalation.
+    read_only: true
+    tmpfs: /tmp
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
 
   caddy:
     image: caddy:2
     restart: unless-stopped
     logging: *logging
-    # Gets a Let's Encrypt cert for DOMAIN and proxies HTTP + WebSocket, setting X-Forwarded-For.
-    command: caddy reverse-proxy --from ${DOMAIN:?set DOMAIN in .env} --to server:8090
+    # Gets a Let's Encrypt cert for DOMAIN and proxies HTTP + WebSocket (config: ./Caddyfile).
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
     ports:
       - "80:80"
       - "443:443"
     volumes:
       - caddy:/data
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
 
   coturn:
     image: coturn/coturn:4
@@ -58,6 +65,13 @@ services:
       - --no-tcp-relay
       - --max-bps=2000000 # bytes/s per session, ~16 Mbit/s: above the 12 Mbps "quality" preset
       - --user-quota=12 # concurrent allocations per credential
+      # All credentials together. Each relayed session holds ~1-6. Size it (and add --bps-capacity,
+      # total bytes/s) to the VPS's bandwidth: past it, new relayed sessions fail, existing ones don't.
+      - --total-quota=1000
+      # Smaller STUN replies (less use as a UDP reflection amplifier) and no version banner.
+      - --no-rfc5780
+      - --no-stun-backward-compatibility
+      - --no-software-attribute
       - --no-cli
       - --no-multicast-peers
       - --proc-user=nobody
@@ -80,6 +94,12 @@ services:
       - --denied-peer-ip=64:ff9b::-64:ff9b::ffff:ffff
       - --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
       - --denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=ff00::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      # Prefixes that embed or tunnel to IPv4 (NAT64 local-use, Teredo, 6to4) and discard-only.
+      - --denied-peer-ip=64:ff9b:1::-64:ff9b:1:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=2001::-2001:0:ffff:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=2002::-2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=100::-100::ffff:ffff:ffff:ffff
 
 volumes:
   data:

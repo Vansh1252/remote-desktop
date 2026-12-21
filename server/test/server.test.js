@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import WebSocket from 'ws';
-import { configFromEnv, createServer } from '../src/app.js';
+import { configFromEnv, createServer, ipKey } from '../src/app.js';
 
 const SDP = { type: 'offer', sdp: 'v=0\r\n' };
 
@@ -45,10 +45,10 @@ async function registered(wsUrl, id = null, key = null) {
   return Object.assign(ws, { id: m.id, key: m.key });
 }
 
-const postOffer = (base, id, { token = 'secret', name = 'Viewer', body = JSON.stringify(SDP) } = {}) =>
+const postOffer = (base, id, { token = 'secret', name = 'Viewer', body = JSON.stringify(SDP), xff } = {}) =>
   fetch(`${base}/d/${id}/offer?token=${encodeURIComponent(token)}&name=${encodeURIComponent(name)}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...(xff && { 'X-Forwarded-For': xff }) },
     body,
   });
 
@@ -326,7 +326,7 @@ test('X-Forwarded-For is used only with TRUST_PROXY=1', async (t) => {
 });
 
 test('/ice returns TURN credentials with a valid coturn HMAC', async (t) => {
-  const secret = 's3cret';
+  const secret = 's3cret-s3cret-s3cret';
   const { base } = await start(t, {
     TURN_URLS: 'turn:turn.example.com:3478?transport=udp, turns:turn.example.com:5349?transport=tcp',
     TURN_SECRET: secret,
@@ -346,7 +346,7 @@ test('/ice returns TURN credentials with a valid coturn HMAC', async (t) => {
 });
 
 test('/ice is STUN only when TURN is not configured', async (t) => {
-  const { base } = await start(t, { TURN_SECRET: 'only-secret' });
+  const { base } = await start(t, { TURN_SECRET: 'only-secret-no-turn-urls' });
   const { iceServers } = await (await fetch(`${base}/ice`)).json();
   assert.deepEqual(iceServers, [{ urls: ['stun:stun.l.google.com:19302'] }]);
 });
@@ -385,4 +385,184 @@ test('close() drops hosts and answers pending viewers 404', async () => {
   await close();
   assert.equal((await res).status, 404);
   await h.closed;
+});
+
+/** Raw TCP upgrade to /host with `extra` bytes in the same write as the request headers. */
+async function rawUpgrade(base, extra) {
+  const { connect } = await import('node:net');
+  const u = new URL(base);
+  const s = connect(Number(u.port), u.hostname);
+  s.on('error', () => {});
+  await once(s, 'connect');
+  const head =
+    'GET /host HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n';
+  s.write(Buffer.concat([Buffer.from(head), extra]));
+  return s;
+}
+
+test('a rate-limited socket with a pipelined bad frame does not crash the server', async (t) => {
+  const { base, wsUrl } = await start(t, { WS_PER_MIN: '1' });
+  const ok = await host(wsUrl);
+  // Over the limit, so terminate()d; ws then parses the pipelined (unmasked = invalid) frame and
+  // emits 'error' on a socket nobody listens to: an uncaught exception that killed the process.
+  const s = await rawUpgrade(base, Buffer.from([0x81, 0x01, 0x41]));
+  await new Promise((r) => setTimeout(r, 200));
+  s.destroy();
+  assert.equal((await fetch(`${base}/health`)).status, 200);
+  ok.close();
+});
+
+test('hostile /host frames get bad_request or a close, never a crash', async (t) => {
+  const { base, wsUrl } = await start(t, { WS_PER_MIN: '1000' });
+  const frames = [
+    'not json', 'null', '5', '"register"', '[]', '{}', '{"t":5}', '{"t":null}',
+    '{"__proto__":{"t":"register"},"v":1,"id":null,"key":null}',
+    '{"t":"register","v":"1","id":null,"key":null}',
+    '{"t":"register","v":1,"id":123456789,"key":"k"}',
+    '{"t":"register","v":1,"id":["123456789"],"key":"k"}',
+    '{"t":"register","v":1,"id":"023456789","key":"k"}',
+    `{"t":"register","v":1,"id":"123456789","key":"${'k'.repeat(257)}"}`,
+    '{"t":"register","v":1,"id":"123456789","key":{"length":1}}',
+    '{"t":"answer","sid":"x","status":200,"body":"{}"}',
+  ];
+  for (const f of frames) {
+    const ws = await host(wsUrl);
+    ws.send(f);
+    assert.deepEqual(await ws.next(), { t: 'error', code: 'bad_request' }, f);
+    await ws.closed;
+  }
+  for (const send of [(ws) => ws.send(Buffer.from('{"t":"register"}')), (ws) => ws.send('x'.repeat(128 * 1024 + 1))]) {
+    const ws = new WebSocket(wsUrl);
+    ws.on('error', () => {});
+    await once(ws, 'open');
+    send(ws);
+    await once(ws, 'close');
+  }
+  // A registered host sending junk answers is dropped; unknown types are ignored.
+  const h = await registered(wsUrl);
+  h.json({ t: 'whatever' });
+  for (const a of [{ sid: 1, status: 200, body: '' }, { sid: 'x', status: '200', body: '' }, { sid: 'x', status: 302, body: '' }, { sid: 'x', status: 200, body: {} }]) {
+    const r = await registered(wsUrl);
+    r.json({ t: 'answer', ...a });
+    assert.deepEqual(await r.next(), { t: 'error', code: 'bad_request' }, JSON.stringify(a));
+    await r.closed;
+  }
+  assert.equal((await fetch(`${base}/health`)).status, 200);
+  h.close();
+});
+
+test('messages pipelined after a rejection are ignored (one register attempt per connection)', async (t) => {
+  const { wsUrl } = await start(t, { NEW_IDS_PER_HOUR: '1' });
+  const ws = await host(wsUrl);
+  ws.send('junk'); // -> bad_request and close...
+  ws.json({ t: 'register', v: 1, id: null, key: null }); // ...so this must not mint an ID (and use up the quota)
+  await ws.closed;
+  const c = await host(wsUrl);
+  c.json({ t: 'register', v: 1, id: null, key: null });
+  const m = await Promise.race([c.next(), c.closed.then(() => ({ t: 'closed' }))]);
+  assert.equal(m.t, 'registered');
+  c.close();
+});
+
+test('a host that stops reading is dropped instead of buffering offers without bound', async (t) => {
+  const { base, wsUrl } = await start(t, { TRUST_PROXY: '1' });
+  const h = await registered(wsUrl);
+  h._socket.pause(); // never reads again (a malicious host can still keep its pongs going)
+  const body = JSON.stringify({ type: 'offer', sdp: 'x'.repeat(60 * 1024) });
+  // Distinct IPs (as an attacker with many addresses would have), so the per-IP offer limit never kicks in.
+  const results = await Promise.all(
+    Array.from({ length: 150 }, (_, i) =>
+      fetch(`${base}/d/${h.id}/offer?token=t`, {
+        method: 'POST',
+        headers: { 'X-Forwarded-For': `198.51.${i >> 8}.${i & 255}` },
+        body,
+      }).then((r) => r.status),
+    ),
+  );
+  // 150 x 60 KB = 9 MB: the server must have given up on the host (404s) rather than queue it all.
+  assert.ok(results.includes(404), `statuses: ${[...new Set(results)]}`);
+  h.terminate();
+});
+
+test('IPv6 clients are rate-limited per /64, and hosts still see the full address', async (t) => {
+  assert.equal(ipKey('203.0.113.9'), '203.0.113.9');
+  assert.equal(ipKey('2001:DB8:0000:0001:aaaa::1'), '2001:db8:0:1::/64');
+  assert.equal(ipKey('2001:db8::1'), '2001:db8:0:0::/64');
+  assert.equal(ipKey('::1'), '0:0:0:0::/64');
+  assert.equal(ipKey('fe80::1%eth0'), 'fe80:0:0:0::/64');
+  assert.equal(ipKey('2001:db8:1:2:3:4:5:6', 3), '2001:db8:1::/48');
+  const { base, wsUrl } = await start(t, { TRUST_PROXY: '1' });
+  const h = await registered(wsUrl);
+  const res = postOffer(base, h.id, { xff: '2001:db8:1:2::abcd' });
+  const offer = await h.next();
+  assert.equal(offer.ip, '2001:db8:1:2::abcd');
+  h.json({ t: 'answer', sid: offer.sid, status: 403, body: 'declined' });
+  await res;
+  // 19 more from other addresses in the same /64 use up its 20/min...
+  for (let i = 1; i < 20; i++) assert.equal((await postOffer(base, '123456789', { xff: `2001:db8:1:2::${i}` })).status, 404);
+  assert.equal((await postOffer(base, '123456789', { xff: '2001:db8:1:2:ffff::1' })).status, 429);
+  // ...but not the next /64's.
+  assert.equal((await postOffer(base, '123456789', { xff: '2001:db8:1:3::1' })).status, 404);
+  h.close();
+});
+
+test('numeric env is validated instead of misbehaving', () => {
+  for (const env of [{ PING_MS: '-5' }, { PING_MS: '1' }, { OFFER_TIMEOUT_MS: '3000000000' }, { PORT: '70000' }, { WS_PER_MIN: 'abc' }, { NEW_IDS_PER_HOUR: '0' }, { DEVICE_TTL_DAYS: '1.5' }]) {
+    assert.throws(() => configFromEnv(env), /must be an integer/, JSON.stringify(env));
+  }
+  const c = configFromEnv({ PING_MS: '', OFFER_TIMEOUT_MS: '500', DEVICE_TTL_DAYS: '0' });
+  assert.equal(c.pingMs, 30_000);
+  assert.equal(c.offerTimeoutMs, 500);
+  assert.equal(c.deviceTtlDays, 0);
+  assert.throws(() => configFromEnv({ TURN_SECRET: 'short' }), /at least 16/);
+});
+
+test('IDs unseen for DEVICE_TTL_DAYS are pruned; old DBs are migrated without losing IDs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rd-test-'));
+  const path = join(dir, 'rd.db');
+  const hash = (k) => createHash('sha256').update(k).digest('hex');
+  const old = new DatabaseSync(path); // schema from before last_seen
+  old.exec('CREATE TABLE devices (id TEXT PRIMARY KEY, key_hash TEXT NOT NULL, created_at INTEGER NOT NULL)');
+  old.prepare('INSERT INTO devices VALUES (?, ?, 0)').run('111111111', hash('kept-key'));
+  old.prepare('INSERT INTO devices VALUES (?, ?, 0)').run('222222222', hash('stale-key'));
+  old.close();
+  const run = async (fn) => {
+    const { server, close } = createServer(configFromEnv({ DB_PATH: path }));
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      return await fn(`ws://127.0.0.1:${server.address().port}/host`);
+    } finally {
+      await close();
+    }
+  };
+  // Migration: created_at 0 is ancient, but both rows survive (their clock starts now).
+  await run(async (u) => { (await registered(u, '222222222', 'stale-key')).close(); });
+  const db = new DatabaseSync(path);
+  db.prepare('UPDATE devices SET last_seen = ? WHERE id = ?').run(Date.now() - 366 * 86_400_000, '222222222');
+  db.close();
+  await run(async (u) => {
+    (await registered(u, '111111111', 'kept-key')).close();
+    const ws = await host(u);
+    ws.json({ t: 'register', v: 1, id: '222222222', key: 'stale-key' });
+    assert.deepEqual(await ws.next(), { t: 'error', code: 'bad_key' });
+  });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('wrong secrets for one ID are capped across all viewer IPs', async (t) => {
+  const { base, wsUrl } = await start(t, { TRUST_PROXY: '1' });
+  const h = await registered(wsUrl);
+  for (let i = 0; i < 10; i++) {
+    const res = postOffer(base, h.id, { token: `guess${i}`, xff: `198.51.100.${i}` });
+    const offer = await h.next();
+    h.json({ t: 'answer', sid: offer.sid, status: 401, body: 'bad token' });
+    assert.equal((await res).status, 401);
+  }
+  // The 11th guess, from a fresh IP, never reaches the host.
+  const r = await postOffer(base, h.id, { xff: '198.51.100.99' });
+  assert.equal(r.status, 429);
+  assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+  h.close();
 });

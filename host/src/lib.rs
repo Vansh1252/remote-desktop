@@ -7,7 +7,7 @@ mod signal;
 
 use std::collections::VecDeque;
 use std::io::Write;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,11 +17,9 @@ use rtc::peer_connection::configuration::media_engine::MIME_TYPE_H264;
 use rtc::peer_connection::configuration::setting_engine::{SctpMaxMessageSize, SettingEngineBuilder};
 use rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
-use rtc::rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
 use rtc::rtcp::receiver_report::ReceiverReport;
 use rtc::rtp_transceiver::rtp_sender::{
-    RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
-    RtpCodecKind, TYPE_RTCP_FB_GOOG_REMB,
+    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
 use rtc::sansio::Protocol;
 use serde::{Deserialize, Serialize};
@@ -70,6 +68,17 @@ const CLIP_EVERY_TICKS: u64 = 15;
 /// Interceptor slot for ViewerFeedback: after every built-in one (the highest is 13_000), so they
 /// have all seen the RTCP first.
 const FEEDBACK_SLOT: usize = 14_000;
+/// Messages waiting for the data channel. Past half full, cursor updates are dropped; when full,
+/// everything is (a viewer that stopped reading must not grow our memory).
+const OUT_QUEUE: usize = 256;
+/// Bytes the data channel may hold unacknowledged before sends wait (webrtc-rs default: unbounded).
+const DC_SEND_LIMIT: usize = 4 << 20;
+/// An answered offer whose viewer never connects is dropped after this.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+/// `KeyboardEvent.code` values are ≤ 20 characters; anything longer is junk (and log spam).
+const MAX_KEY_CODE: usize = 32;
+/// Monitor switches restart capture: at most one per this long.
+const MONITOR_EVERY: Duration = Duration::from_millis(250);
 
 // ---- public types (serde shapes are the PROTOCOL.md §4 contract) ----
 
@@ -125,6 +134,9 @@ pub struct Online {
 /// A viewer waiting for the host user's Accept/Decline.
 #[derive(Serialize, Clone, Debug)]
 pub struct ApprovalRequest {
+    /// Names this request in `Host::respond`, so a click meant for one request can't answer the next.
+    /// u32: it travels to JS as a number. 0 until `approve` asks.
+    pub id: u32,
     pub name: String,
     pub ip: String,
     pub via: Via,
@@ -151,7 +163,7 @@ pub struct Peer {
 #[derive(Serialize, Clone, Debug)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HostEvent {
-    Request { name: String, ip: String, via: Via, expires_ms: u64 },
+    Request { id: u32, name: String, ip: String, via: Via, expires_ms: u64 },
     /// The pending request ended: answered, timed out, or the host stopped.
     RequestClosed,
     /// Sharing stopped outside the UI. Only the embedder emits this; the engine never does.
@@ -161,6 +173,8 @@ pub enum HostEvent {
     Chat { text: String },
     File { name: String, path: String, size: u64 },
     Online { state: OnlineState, id: Option<String>, error: Option<String> },
+    /// Someone keeps sending wrong codes/passwords: `count` in the last minute, from all addresses.
+    WrongSecrets { count: u32, passwords_paused: bool },
 }
 
 /// This PC's name (COMPUTERNAME).
@@ -197,6 +211,40 @@ pub fn clipboard_seq() -> Option<u32> {
     None
 }
 
+/// The host pointer's shape as a CSS cursor name: each standard Windows cursor maps to its CSS twin,
+/// anything else (an app's own cursor) to "default".
+/// ponytail: a hidden pointer also reads "default", because Windows hides it on a PC with no mouse plugged
+/// in and the viewer must not lose its pointer then. Custom cursor images would need their bitmap sent.
+pub fn cursor_shape() -> &'static str {
+    #[cfg(windows)]
+    {
+        use std::sync::OnceLock;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        // System cursors are shared handles: what LoadCursorW(NULL, IDC_x) returns is what GetCursorInfo reports.
+        static SHAPES: OnceLock<Vec<(usize, &'static str)>> = OnceLock::new();
+        let shapes = SHAPES.get_or_init(|| {
+            [
+                (IDC_IBEAM, "text"), (IDC_HAND, "pointer"), (IDC_WAIT, "wait"), (IDC_APPSTARTING, "progress"),
+                (IDC_CROSS, "crosshair"), (IDC_NO, "not-allowed"), (IDC_HELP, "help"), (IDC_SIZEALL, "move"),
+                (IDC_SIZEWE, "ew-resize"), (IDC_SIZENS, "ns-resize"), (IDC_SIZENWSE, "nwse-resize"),
+                (IDC_SIZENESW, "nesw-resize"),
+            ]
+            .into_iter()
+            // SAFETY: loading a predefined system cursor has no preconditions; null on failure, which matches nothing.
+            .map(|(id, css)| (unsafe { LoadCursorW(std::ptr::null_mut(), id) } as usize, css))
+            .collect()
+        });
+        let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+        // SAFETY: ci is a valid CURSORINFO with cbSize set, as GetCursorInfo requires.
+        if unsafe { GetCursorInfo(&mut ci) } == 0 {
+            return "default";
+        }
+        shapes.iter().find(|&&(h, _)| h != 0 && h == ci.hCursor as usize).map_or("default", |&(_, css)| css)
+    }
+    #[cfg(not(windows))]
+    "default"
+}
+
 pub fn set_clipboard_text(text: &str) -> Result<(), String> {
     arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).map_err(|e| e.to_string())
 }
@@ -204,13 +252,16 @@ pub fn set_clipboard_text(text: &str) -> Result<(), String> {
 // ---- shared state ----
 
 struct Pending {
-    id: u64,
+    id: u32,
     req: ApprovalRequest,
     tx: mpsc::Sender<bool>,
 }
 
 struct Shared {
-    token: String,
+    /// The session code's proof key (signal::auth_key); the code itself is never compared.
+    code_key: ring::hmac::Key,
+    /// The unattended password's key, cached per password (deriving it costs ~100k HMACs).
+    pw_key: Mutex<Option<(String, ring::hmac::Key)>>,
     port: u16,
     opts: Mutex<HostOptions>,
     perms: Mutex<Perms>,
@@ -227,7 +278,8 @@ struct Shared {
 impl Shared {
     fn new(token: String, port: u16, opts: HostOptions, perms: Perms, on_event: Box<dyn Fn(HostEvent) + Send + Sync>, input: mpsc::Sender<(input::Msg, Rect)>) -> Self {
         Shared {
-            token,
+            code_key: signal::auth_key(&token),
+            pw_key: Mutex::default(),
             port,
             opts: Mutex::new(opts),
             perms: Mutex::new(perms),
@@ -244,6 +296,14 @@ impl Shared {
 
     fn emit(&self, ev: HostEvent) {
         (self.on_event)(ev)
+    }
+
+    fn password_key(&self, password: &str) -> ring::hmac::Key {
+        let mut c = self.pw_key.lock().unwrap();
+        match &*c {
+            Some((p, k)) if p == password => k.clone(),
+            _ => c.insert((password.to_owned(), signal::auth_key(password))).1.clone(),
+        }
     }
 
     fn live(&self) -> Option<Arc<Live>> {
@@ -271,9 +331,11 @@ struct Live {
     ip: String,
     via: Via,
     since_ms: u64,
-    out: tmpsc::UnboundedSender<String>,
-    out_rx: Mutex<Option<tmpsc::UnboundedReceiver<String>>>,
+    out: tmpsc::Sender<String>,
+    out_rx: Mutex<Option<tmpsc::Receiver<String>>>,
     monitor: AtomicUsize,
+    /// When the viewer last switched monitors.
+    monitor_at: Mutex<Option<Instant>>,
     quality: AtomicUsize,
     rect: Mutex<Rect>,
     stop: AtomicBool,
@@ -292,7 +354,7 @@ struct Live {
 
 impl Live {
     fn new(ApprovalRequest { name, ip, via, .. }: ApprovalRequest, monitor: usize) -> Self {
-        let (out, rx) = tmpsc::unbounded_channel();
+        let (out, rx) = tmpsc::channel(OUT_QUEUE);
         Live {
             name,
             ip,
@@ -301,6 +363,7 @@ impl Live {
             out,
             out_rx: Mutex::new(Some(rx)),
             monitor: AtomicUsize::new(monitor),
+            monitor_at: Mutex::default(),
             quality: AtomicUsize::new(capture::DEFAULT_QUALITY),
             rect: Mutex::default(),
             stop: AtomicBool::new(false),
@@ -312,9 +375,15 @@ impl Live {
         }
     }
 
-    /// Queue a message to the viewer (sent once the data channel is open).
+    /// Queue a message to the viewer (sent once the data channel is open); dropped if the queue is full.
     fn send(&self, v: Value) {
-        _ = self.out.send(v.to_string());
+        _ = self.out.try_send(v.to_string());
+    }
+
+    /// The session the data channel belongs to is the current one and not being torn down: a
+    /// replaced or disconnected viewer, or one still connecting, must not reach input/clipboard/files.
+    fn current(&self, sh: &Shared) -> bool {
+        !self.stop.load(Ordering::Relaxed) && sh.live().is_some_and(|l| std::ptr::eq(&*l, self))
     }
 }
 
@@ -347,12 +416,16 @@ impl Drop for Guard {
     }
 }
 
+/// Unattended passwords skip approval, and whoever relays a proof (§1.1) can guess at it offline.
+pub const MIN_PASSWORD: usize = 12;
+
 /// Normalizes options (empty password/server = none, blank name = this PC's, no trailing `/` on the
-/// server) and rejects passwords under 8 characters and servers that aren't http(s) URLs.
+/// server) and rejects passwords under MIN_PASSWORD characters and servers that aren't http(s) URLs.
+/// Plain http only to this network: it would show the device key (and so the ID) to anyone on the path.
 pub fn validate_options(mut opts: HostOptions) -> Result<HostOptions, String> {
     opts.password = opts.password.filter(|p| !p.is_empty());
-    if opts.password.as_ref().is_some_and(|p| p.chars().count() < 8) {
-        return Err("password must be at least 8 characters".into());
+    if opts.password.as_ref().is_some_and(|p| p.chars().count() < MIN_PASSWORD) {
+        return Err(format!("password must be at least {MIN_PASSWORD} characters"));
     }
     opts.server = opts.server.map(|s| s.trim().trim_end_matches('/').to_owned()).filter(|s| !s.is_empty());
     if let Some(s) = &opts.server {
@@ -360,6 +433,19 @@ pub fn validate_options(mut opts: HostOptions) -> Result<HostOptions, String> {
         // Query/fragment would end up in the middle of the derived `/host` WebSocket URL.
         if !rest.is_some_and(|r| !r.is_empty() && !r.contains(|c: char| c.is_whitespace() || c == '?' || c == '#')) {
             return Err("server must be an http:// or https:// URL".into());
+        }
+        if let Some(r) = s.strip_prefix("http://") {
+            let auth = r.split('/').next().unwrap_or_default();
+            let host = if auth.starts_with('[') { auth.split(']').next().unwrap_or_default() } else { auth.split(':').next().unwrap_or_default() };
+            let lan = host.eq_ignore_ascii_case("localhost")
+                || match host.trim_start_matches('[').parse::<IpAddr>() {
+                    Ok(IpAddr::V6(v)) => v.is_loopback() || v.is_unique_local() || v.is_unicast_link_local(),
+                    Ok(ip) => discovery::lan_source(ip),
+                    Err(_) => !host.contains('.') && !host.contains('@'), // a one-word LAN name
+                };
+            if !lan {
+                return Err("an internet server must use https:// (plain http:// only for this network)".into());
+            }
         }
     }
     opts.device_name = clean(opts.device_name.trim(), MAX_NAME).trim().to_owned();
@@ -392,7 +478,7 @@ fn ice_servers(v: &Value) -> Vec<RTCIceServer> {
 }
 
 /// Passes the viewer's RTCP that the session acts on up to it: keyframe requests (PLI/FIR, answered
-/// with an IDR), and receiver reports and REMB (bandwidth adaptation, docs/ARCHITECTURE.md §3.15).
+/// with an IDR), and receiver reports (bandwidth adaptation, docs/ARCHITECTURE.md §3.15).
 /// webrtc-rs ends inbound RTCP at the end of the interceptor chain unless an interceptor marks it
 /// `DeliverToApplication`; this one sits last (FEEDBACK_SLOT) and marks only those.
 #[derive(Default)]
@@ -415,7 +501,6 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for ViewerFeedback {
                 p.is::<PictureLossIndication>()
                     || p.is::<FullIntraRequest>()
                     || p.is::<ReceiverReport>()
-                    || p.is::<ReceiverEstimatedMaximumBitrate>()
             });
             if packets.is_empty() {
                 return Ok(()); // NACKs, SDES...: the interceptors before us already acted on them
@@ -526,6 +611,9 @@ fn hello(sh: &Shared, live: &Live) -> Value {
 
 /// One message from the viewer (a trust boundary: anything may arrive). Returns a reply, if any.
 fn route(sh: &Shared, live: &Live, file: &mut Option<Incoming>, is_text: bool, data: &[u8]) -> Option<Value> {
+    if !live.current(sh) {
+        return None;
+    }
     let perms = sh.perms();
     if !is_text {
         let f = file.as_mut()?;
@@ -550,6 +638,9 @@ fn route(sh: &Shared, live: &Live, file: &mut Option<Incoming>, is_text: bool, d
     match t {
         "move" | "btn" | "wheel" | "key" | "release_all" => {
             let msg = input::Msg::deserialize(&v).ok()?;
+            if matches!(&msg, input::Msg::Key { code, .. } if code.len() > MAX_KEY_CODE) {
+                return None;
+            }
             let rect = *live.rect.lock().unwrap();
             // No rect yet = capture hasn't opened the monitor; a move would land at (0,0).
             if (perms.control || t == "release_all") && !(t == "move" && rect.w == 0) {
@@ -570,15 +661,24 @@ fn route(sh: &Shared, live: &Live, file: &mut Option<Incoming>, is_text: bool, d
         }
         "chat" => {
             let text = v["text"].as_str().filter(|t| t.len() <= MAX_CHAT)?;
-            sh.emit(HostEvent::Chat { text: text.to_owned() });
+            // Shown to the host user (printed raw by the CLI host): no escape sequences, keep line breaks.
+            let text = text.split('\n').map(|l| clean(l, MAX_CHAT)).collect::<Vec<_>>().join("\n");
+            sh.emit(HostEvent::Chat { text });
             None
         }
         "monitor" => {
+            // Enumerating monitors and restarting capture cost real time: skip no-op and too-quick
+            // switches, and reply with the monitor actually streamed so the viewer stays in step.
             let i = v["i"].as_u64()? as usize;
-            (i < capture::monitors().len()).then(|| {
+            let mut at = live.monitor_at.lock().unwrap();
+            if i != live.monitor.load(Ordering::Relaxed)
+                && at.is_none_or(|t| t.elapsed() >= MONITOR_EVERY)
+                && i < capture::monitors().len()
+            {
                 live.monitor.store(i, Ordering::Relaxed);
-                json!({"t": "monitor", "i": i})
-            })
+                *at = Some(Instant::now());
+            }
+            Some(json!({"t": "monitor", "i": live.monitor.load(Ordering::Relaxed)}))
         }
         "quality" => {
             let q = v["q"].as_str()?;
@@ -598,7 +698,11 @@ fn route(sh: &Shared, live: &Live, file: &mut Option<Incoming>, is_text: bool, d
             }
             match create_unique(&received_dir(), &sanitize(v["name"].as_str().unwrap_or(""))) {
                 Ok((path, f)) => {
-                    *file = Some(Incoming::new(id, path, f, size));
+                    let f = Incoming::new(id, path, f, size);
+                    if !files::room_for(&f.path, size) {
+                        return file_done(id, Some("not enough disk space")); // `f` dropped: deleted
+                    }
+                    *file = Some(f);
                     None
                 }
                 Err(e) => file_done(id, Some(&e.to_string())),
@@ -628,7 +732,7 @@ fn route(sh: &Shared, live: &Live, file: &mut Option<Incoming>, is_text: bool, d
     }
 }
 
-/// Per-session thread: host pointer (≤ 30/s, only on change) and host clipboard (every ~500 ms).
+/// Per-session thread: host pointer position and shape (≤ 30/s, only on change) and host clipboard (every ~500 ms).
 fn poll_host(sh: &Shared, live: &Live) {
     use enigo::Mouse;
     let enigo = enigo::Enigo::new(&enigo::Settings::default()).ok();
@@ -642,9 +746,10 @@ fn poll_host(sh: &Shared, live: &Live) {
             break;
         }
         if let Some(pos) = enigo.as_ref().and_then(|e| e.location().ok()) {
-            let key = cursor_key(pos, *live.rect.lock().unwrap());
-            if last_cursor != Some(key) {
-                live.send(cursor_msg(key));
+            let key = (cursor_key(pos, *live.rect.lock().unwrap()), cursor_shape());
+            // Cursor updates are the first to go when the viewer falls behind; the next change resends.
+            if last_cursor != Some(key) && live.out.capacity() > OUT_QUEUE / 2 {
+                live.send(cursor_msg(key.0, key.1));
                 last_cursor = Some(key);
             }
         }
@@ -661,7 +766,7 @@ fn poll_host(sh: &Shared, live: &Live) {
             let mut last = live.last_clip.lock().unwrap();
             if *last != text {
                 match clip_msg(&text) {
-                    Some(m) => _ = live.out.send(m),
+                    Some(m) => _ = live.out.try_send(m),
                     None => log::info!("clipboard not sent to the viewer: too big"),
                 }
                 *last = text;
@@ -678,11 +783,12 @@ fn cursor_key((px, py): (i32, i32), r: Rect) -> CursorKey {
     (inside.then_some((px, py)), r)
 }
 
-fn cursor_msg((pos, r): CursorKey) -> Value {
+/// `s` is the pointer's shape as a CSS cursor name (see `cursor_shape`); older viewers ignore it.
+fn cursor_msg((pos, r): CursorKey, shape: &str) -> Value {
     let n = |p: i32, o: i32, s: i32| f64::from(p - o) / f64::from((s - 1).max(1));
     match pos {
-        Some((px, py)) => json!({"t": "cursor", "x": n(px, r.x, r.w), "y": n(py, r.y, r.h), "v": true}),
-        None => json!({"t": "cursor", "x": 0.0, "y": 0.0, "v": false}),
+        Some((px, py)) => json!({"t": "cursor", "x": n(px, r.x, r.w), "y": n(py, r.y, r.h), "v": true, "s": shape}),
+        None => json!({"t": "cursor", "x": 0.0, "y": 0.0, "v": false, "s": shape}),
     }
 }
 
@@ -690,7 +796,7 @@ fn cursor_msg((pos, r): CursorKey) -> Value {
 /// ponytail: one viewer at a time, a newly connected one replaces the previous one; multi-viewer needs a session map.
 /// `ice` is empty on the LAN, else the STUN/TURN servers the connection server handed out.
 /// `resumed` is the resume token the offer was accepted with, if any.
-async fn answer(sh: Arc<Shared>, offer: &str, viewer: ApprovalRequest, resumed: Option<String>, ice: Vec<RTCIceServer>) -> Res<String> {
+async fn answer(sh: Arc<Shared>, offer: &str, viewer: ApprovalRequest, resumed: Option<String>, ice: Vec<RTCIceServer>) -> Res<RTCSessionDescription> {
     let offer: RTCSessionDescription = serde_json::from_str(offer)?;
 
     let codec = RTCRtpCodec {
@@ -699,8 +805,8 @@ async fn answer(sh: Arc<Shared>, offer: &str, viewer: ApprovalRequest, resumed: 
         channels: 0,
         sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
             .to_owned(),
-        // goog-remb: the viewer's browser sends its delay-based bandwidth estimate (§3.15).
-        rtcp_feedback: vec![RTCPFeedback { typ: TYPE_RTCP_FB_GOOG_REMB.to_owned(), parameter: String::new() }],
+        // No goog-remb: the browser's estimate is meaningless without abs-send-time (§3.15).
+        rtcp_feedback: vec![],
     };
     let mut media = MediaEngine::default();
     media.register_codec(
@@ -720,6 +826,7 @@ async fn answer(sh: Arc<Shared>, offer: &str, viewer: ApprovalRequest, resumed: 
     let pc = PeerConnectionBuilder::new()
         .with_configuration(RTCConfigurationBuilder::new().with_ice_servers(ice).build())
         .with_setting_engine(SettingEngineBuilder::new().with_sctp_max_message_size(SctpMaxMessageSize::Unbounded).build())
+        .with_data_channel_send_buffer_limit(DC_SEND_LIMIT)
         .with_media_engine(media)
         .with_interceptor_registry(registry)
         .with_handler(Arc::new(handler))
@@ -766,7 +873,7 @@ async fn answer(sh: Arc<Shared>, offer: &str, viewer: ApprovalRequest, resumed: 
     let local = pc.local_description().await.ok_or("no local description")?;
 
     tokio::spawn(stream_session(sh, live, pc, track, packetizer, sender, up_rx));
-    Ok(serde_json::to_string(&local)?)
+    Ok(local)
 }
 
 /// The session behind one answer: once the viewer connects, it replaces the current one and
@@ -783,6 +890,7 @@ async fn stream_session(
     tokio::select! {
         u = up.recv() => if u != Some(true) { _ = pc.close().await; return; },
         _ = sh.kick.notified() => { _ = pc.close().await; return; }
+        _ = tokio::time::sleep(CONNECT_TIMEOUT) => { _ = pc.close().await; return; }
     }
     // Single-use: a second session racing in with the same token (or one revoked meanwhile) stays out.
     if let Some(t) = &live.resumed_with
@@ -824,7 +932,7 @@ async fn stream_session(
     let (t, l) = (track.clone(), live.clone());
     let feedback = tokio::spawn(async move {
         let mut bwe = capture::Bwe::default();
-        let (mut saw_rr, mut saw_remb) = (false, false); // logged once each: is the viewer's feedback arriving?
+        let mut saw_rr = false; // logged once: is the viewer's feedback arriving?
         while let Some(TrackLocalEvent::OnRtcpPacket(packets)) = t.poll().await {
             let cap = capture::QUALITIES[l.quality.load(Ordering::Relaxed).min(capture::QUALITIES.len() - 1)].1;
             let before = l.net_bps.load(Ordering::Relaxed);
@@ -840,12 +948,6 @@ async fn stream_session(
                         }
                         bps = Some(bwe.on_loss(f64::from(r.fraction_lost) / 256.0, cap));
                     }
-                } else if let Some(remb) = p.downcast_ref::<ReceiverEstimatedMaximumBitrate>() {
-                    if !saw_remb {
-                        saw_remb = true;
-                        log::info!("bandwidth: viewer sends REMB, first {} kbps", remb.bitrate as u32 / 1000);
-                    }
-                    bps = Some(bwe.on_remb(f64::from(remb.bitrate), cap));
                 } else {
                     l.want_idr.store(true, Ordering::Relaxed); // PLI or FIR
                 }
@@ -902,7 +1004,6 @@ pub struct Host {
     pub port: u16,
     pub addresses: Vec<String>,
     sh: Arc<Shared>,
-    server: Option<Arc<tiny_http::Server>>,
     stop: Arc<AtomicBool>,
     threads: Vec<std::thread::JoinHandle<()>>,
     /// Runs every session and the relay; HTTP threads block_on it.
@@ -918,8 +1019,7 @@ impl Host {
         let opts = validate_options(opts)?;
         #[cfg(windows)]
         let _ = enigo::set_dpi_awareness(); // pixel-exact absolute moves at 125%/150% scaling
-        let (server, port) = signal::bind_http(port)?;
-        let server = Arc::new(server);
+        let (listener, port) = signal::bind_http(port)?;
         let token = format!("{:016x}", rand::random::<u64>());
 
         let (input_tx, input_rx) = mpsc::channel::<(input::Msg, Rect)>();
@@ -937,8 +1037,8 @@ impl Host {
         let sh = Arc::new(Shared::new(token.clone(), port, opts, perms, Box::new(on_event), input_tx));
         let stop = Arc::new(AtomicBool::new(false));
         let rt = tokio::runtime::Runtime::new().map_err(|e| format!("tokio runtime: {e}"))?;
-        let (srv, s, h) = (server.clone(), sh.clone(), rt.handle().clone());
-        let mut threads = vec![std::thread::spawn(move || signal::serve(&srv, s, h))];
+        let (s, h, st) = (sh.clone(), rt.handle().clone(), stop.clone());
+        let mut threads = vec![std::thread::spawn(move || signal::serve(listener, s, h, st))];
         match UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)) {
             Ok(sock) => {
                 let (s, st) = (sh.clone(), stop.clone());
@@ -948,7 +1048,7 @@ impl Host {
         }
         // Empty when the PC has no LAN address: the UI says so rather than showing a fake one.
         let addresses: Vec<String> = discovery::local_ipv4().iter().map(|ip| ip.to_string()).collect();
-        let host = Host { token, port, addresses, sh, server: Some(server), stop, threads, rt: Some(rt), relay: Mutex::default() };
+        let host = Host { token, port, addresses, sh, stop, threads, rt: Some(rt), relay: Mutex::default() };
         host.restart_relay(relay_server);
         Ok(host)
     }
@@ -1016,9 +1116,10 @@ impl Host {
         Some(SessionInfo { name: l.name.clone(), ip: l.ip.clone(), via: l.via, since_ms: l.since_ms, perms: self.sh.perms() })
     }
 
-    /// Accept or decline the pending request (no-op if none).
-    pub fn respond(&self, accept: bool) {
-        if let Some(p) = self.sh.pending.lock().unwrap().take() {
+    /// Accept or decline pending request `id` (no-op if it's gone: timed out, or replaced by another).
+    pub fn respond(&self, id: u32, accept: bool) {
+        let mut p = self.sh.pending.lock().unwrap();
+        if let Some(p) = p.take_if(|p| p.id == id) {
             _ = p.tx.send(accept);
         }
     }
@@ -1034,29 +1135,31 @@ impl Host {
     /// nobody comes back without asking again.
     pub fn disconnect_viewer(&self) {
         self.sh.resumes.lock().unwrap().clear();
+        // Cut its input off now, not once the session task has closed the connection.
+        if let Some(l) = self.sh.live() {
+            l.stop.store(true, Ordering::Relaxed);
+        }
         self.sh.kick.notify_waiters();
     }
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
-        self.respond(false);
+        if let Some(p) = self.sh.pending.lock().unwrap().take() {
+            _ = p.tx.send(false); // whatever is pending is declined
+        }
         self.stop.store(true, Ordering::Relaxed);
         self.sh.kick.notify_waiters();
-        let server = self.server.take().expect("set in start");
-        server.unblock();
+        // The HTTP thread blocks in accept: wake it with a loopback connection, after which it sees
+        // `stop` and closes the listener, so "Stop sharing" -> "Start sharing" can bind the port again.
+        // Poke until it's gone (bounded: a full accept backlog can refuse a poke).
+        let (loopback, deadline) = ((Ipv4Addr::LOCALHOST, self.port).into(), Instant::now() + Duration::from_secs(1));
+        while !self.threads[0].is_finished() && Instant::now() < deadline {
+            _ = std::net::TcpStream::connect_timeout(&loopback, Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(5));
+        }
         for t in self.threads.drain(..) {
             _ = t.join();
-        }
-        // tiny_http's Drop wakes its accept thread by connecting to the listen address, but on Windows
-        // connecting to 0.0.0.0 fails, so the port would stay bound until the next request arrives
-        // (and "Stop sharing" -> "Start sharing" would fail). Drop it, then wake it via loopback.
-        // The woken thread closes the listener on its own time; keep poking until connects are
-        // refused (bounded), so a restart right after this returns can bind the port.
-        drop(server);
-        let (loopback, deadline) = ((Ipv4Addr::LOCALHOST, self.port).into(), Instant::now() + Duration::from_secs(1));
-        while std::net::TcpStream::connect_timeout(&loopback, Duration::from_millis(200)).is_ok() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
         }
         if let Some(r) = self.relay.lock().unwrap().take() {
             r.abort();
@@ -1114,8 +1217,8 @@ mod tests {
         assert_eq!(cursor_key((5, 50), r), cursor_key((7, 900), r));
         // ...but switching monitors does, even with the pointer standing still.
         assert_ne!(cursor_key((150, 50), r), cursor_key((150, 50), Rect { x: 0, ..r }));
-        assert_eq!(cursor_msg(cursor_key((150, 50), r)), json!({"t":"cursor","x":0.5,"y":0.5,"v":true}));
-        assert_eq!(cursor_msg(cursor_key((5, 50), r))["v"], false);
+        assert_eq!(cursor_msg(cursor_key((150, 50), r), "text"), json!({"t":"cursor","x":0.5,"y":0.5,"v":true,"s":"text"}));
+        assert_eq!(cursor_msg(cursor_key((5, 50), r), "default")["v"], false);
     }
 
     #[test]
@@ -1123,13 +1226,15 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let opts = HostOptions { device_name: "T".into(), password: None, require_approval: true, server: None };
         let sh = Shared::new("t".into(), 0, opts, Perms::default(), Box::new(|_| {}), tx);
-        let live = Live::new(ApprovalRequest { name: "v".into(), ip: "1.2.3.4".into(), via: Via::Lan, expires_ms: 0 }, 0);
+        let live = current_live(&sh);
         *live.rect.lock().unwrap() = Rect { x: 0, y: 0, w: 100, h: 100 };
         let mut f = None;
-        let junk: [&[u8]; 14] = [
+        let long_key = json!({"t": "key", "code": "K".repeat(256 * 1024), "down": true}).to_string();
+        let junk: [&[u8]; 15] = [
             b"", b"\xff\xfe", b"null", b"[1]", b"5", br#"{"t":5}"#, br#"{"t":"chat","text":7}"#,
             br#"{"t":"file_start","id":-1}"#, br#"{"t":"file_end","id":3}"#, br#"{"t":"quality","q":"ultra"}"#,
             br#"{"t":"clip"}"#, br#"{"t":"nope","x":{}}"#, br#"{"t":"move","x":"a"}"#, br#"{"t":"key","code":5,"down":true}"#,
+            long_key.as_bytes(),
         ];
         for m in junk {
             assert!(route(&sh, &live, &mut f, true, m).is_none(), "{m:?}");
@@ -1147,5 +1252,67 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap().0, input::Msg::ReleaseAll);
         let r = route(&sh, &live, &mut f, true, br#"{"t":"file_start","id":9,"name":"a","size":1}"#).unwrap();
         assert_eq!(r, json!({"t":"file_done","id":9,"ok":false,"error":"file transfer disabled"}));
+        // Monitor: out of range or no change = no switch, the reply says what is streamed.
+        let r = route(&sh, &live, &mut f, true, br#"{"t":"monitor","i":999}"#);
+        assert_eq!(r, Some(json!({"t":"monitor","i":0})));
+    }
+
+    fn current_live(sh: &Shared) -> Arc<Live> {
+        let live = Arc::new(Live::new(ApprovalRequest { id: 0, name: "v".into(), ip: "1.2.3.4".into(), via: Via::Lan, expires_ms: 0 }, 0));
+        *sh.session.lock().unwrap() = Some(live.clone());
+        live
+    }
+
+    /// Only the current, live session reaches the injector: not one that was replaced, one being
+    /// disconnected, or one whose connection hasn't become the session yet.
+    #[test]
+    fn only_the_current_session_routes() {
+        let (tx, rx) = mpsc::channel();
+        let opts = HostOptions { device_name: "T".into(), password: None, require_approval: true, server: None };
+        let sh = Shared::new("t".into(), 0, opts, Perms::default(), Box::new(|_| {}), tx);
+        let key = br#"{"t":"key","code":"KeyA","down":true}"#;
+        let old = current_live(&sh);
+        assert!(route(&sh, &old, &mut None, true, key).is_none());
+        assert!(rx.try_recv().is_ok(), "the current session's input goes through");
+
+        let connecting = Live::new(ApprovalRequest { id: 0, name: "w".into(), ip: "5.6.7.8".into(), via: Via::Lan, expires_ms: 0 }, 0);
+        route(&sh, &connecting, &mut None, true, key);
+        assert!(rx.try_recv().is_err(), "not the session yet");
+
+        let new = current_live(&sh);
+        route(&sh, &old, &mut None, true, key);
+        assert!(rx.try_recv().is_err(), "replaced");
+        assert!(route(&sh, &old, &mut None, true, br#"{"t":"monitor","i":0}"#).is_none(), "replaced: no replies either");
+
+        new.stop.store(true, Ordering::Relaxed);
+        route(&sh, &new, &mut None, true, key);
+        assert!(rx.try_recv().is_err(), "being disconnected");
+    }
+
+    /// A viewer that never reads can't grow the outgoing queue: it is bounded, cursor updates give
+    /// way first.
+    #[test]
+    fn outgoing_queue_is_bounded() {
+        let live = Live::new(ApprovalRequest { id: 0, name: "v".into(), ip: "1.2.3.4".into(), via: Via::Lan, expires_ms: 0 }, 0);
+        for _ in 0..OUT_QUEUE * 4 {
+            live.send(json!({"t": "chat", "text": "x"}));
+        }
+        assert_eq!(live.out.capacity(), 0);
+        assert_eq!(live.out_rx.lock().unwrap().as_ref().unwrap().len(), OUT_QUEUE);
+    }
+
+    /// Chat reaches the host user's screen (and the CLI host's terminal): no escape sequences or
+    /// reading-order tricks, but line breaks survive.
+    #[test]
+    fn chat_is_cleaned() {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let g = got.clone();
+        let opts = HostOptions { device_name: "T".into(), password: None, require_approval: true, server: None };
+        let on_event = Box::new(move |e| if let HostEvent::Chat { text } = e { g.lock().unwrap().push(text) });
+        let sh = Shared::new("t".into(), 0, opts, Perms::default(), on_event, mpsc::channel().0);
+        let live = current_live(&sh);
+        let msg = json!({"t": "chat", "text": "hi\u{1b}[2J\u{1b}]0;pwned\u{7}\r\nline 2 \u{202E}fdp.exe\n日本"}).to_string();
+        route(&sh, &live, &mut None, true, msg.as_bytes());
+        assert_eq!(*got.lock().unwrap(), ["hi[2J]0;pwned\nline 2 fdp.exe\n日本"]);
     }
 }

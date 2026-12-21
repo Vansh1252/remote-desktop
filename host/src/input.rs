@@ -158,6 +158,41 @@ fn dir(down: bool) -> Direction {
     if down { Direction::Press } else { Direction::Release }
 }
 
+/// Notches (fractions allowed) -> 1/120ths of a notch, Windows' WHEEL_DELTA unit. Clamped so a hostile
+/// value can't overflow; NaN -> 0.
+fn wheel_units(notches: f64) -> i32 {
+    (notches.clamp(-50.0, 50.0) * 120.0).round() as i32
+}
+
+/// Scrolls `units` 120ths of a notch; positive = down / right, like the browser's deltas.
+/// Windows takes partial notches (that's how precision touchpads scroll smoothly) but enigo only sends
+/// whole ones, so on Windows this is our own SendInput.
+fn scroll(enigo: &mut Enigo, units: i32, axis: Axis) -> enigo::InputResult<()> {
+    if units == 0 {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        let _ = enigo;
+        // Windows' vertical wheel is positive = up.
+        let (dw_flags, data) = match axis {
+            Axis::Vertical => (MOUSEEVENTF_WHEEL, -units),
+            Axis::Horizontal => (MOUSEEVENTF_HWHEEL, units),
+        };
+        let mi = MOUSEINPUT { dx: 0, dy: 0, mouseData: data as u32, dwFlags: dw_flags, time: 0, dwExtraInfo: 0 };
+        let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } };
+        // SAFETY: one valid INPUT and its size, as SendInput requires.
+        let sent = unsafe { SendInput(1, &raw const input, size_of::<INPUT>() as i32) };
+        if sent == 1 { Ok(()) } else { Err(enigo::InputError::Simulate("SendInput refused the wheel event")) }
+    }
+    #[cfg(not(windows))]
+    {
+        let n = (f64::from(units) / 120.0).round() as i32;
+        if n == 0 { Ok(()) } else { enigo.scroll(n, axis) }
+    }
+}
+
 pub struct Injector {
     enigo: Enigo,
     keys: HashSet<PhysKey>,
@@ -190,10 +225,8 @@ impl Injector {
                 self.enigo.button(btn, dir(down))
             }
             Msg::Wheel { dx, dy } => {
-                // Clamp: enigo multiplies by WHEEL_DELTA and would overflow on huge values.
-                let (dx, dy) = (dx.clamp(-50.0, 50.0) as i32, dy.clamp(-50.0, 50.0) as i32);
-                let r = if dy != 0 { self.enigo.scroll(dy, Axis::Vertical) } else { Ok(()) };
-                r.and_then(|()| if dx != 0 { self.enigo.scroll(dx, Axis::Horizontal) } else { Ok(()) })
+                scroll(&mut self.enigo, wheel_units(dy), Axis::Vertical)
+                    .and_then(|()| scroll(&mut self.enigo, wheel_units(dx), Axis::Horizontal))
             }
             Msg::Key { ref code, down } => {
                 if cfg!(not(windows)) {
@@ -259,5 +292,10 @@ mod tests {
         assert_eq!(m, Msg::ReleaseAll);
         let m: Msg = serde_json::from_str(r#"{"t":"wheel","dx":0,"dy":-3}"#).unwrap();
         assert_eq!(m, Msg::Wheel { dx: 0.0, dy: -3.0 });
+        // Touchpad-sized fractions survive; garbage can't overflow.
+        assert_eq!(wheel_units(0.25), 30);
+        assert_eq!(wheel_units(-1.0), -120);
+        assert_eq!(wheel_units(1e12), 6000);
+        assert_eq!(wheel_units(f64::NAN), 0);
     }
 }

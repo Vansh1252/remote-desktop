@@ -40,24 +40,26 @@ impl Timing {
 }
 
 /// `(name, bits/s, fps)` per PROTOCOL §3 `quality`. Index 1 (balanced) is the default.
-pub const QUALITIES: [(&str, u32, u32); 3] = [("quality", 12_000_000, 30), ("balanced", 6_000_000, 30), ("speed", 2_500_000, 20)];
+pub const QUALITIES: [(&str, u32, u32); 3] = [("quality", 12_000_000, 60), ("balanced", 6_000_000, 60), ("speed", 2_500_000, 30)];
 pub const DEFAULT_QUALITY: usize = 1;
 /// The lowest bitrate bandwidth adaptation goes to: below this a 1080p desktop is unreadable anyway.
 pub const MIN_BPS: u32 = 300_000;
+/// Largest encoded slice. Not packet-sized (1100 B): 25+ slices a frame threw the viewer's browser
+/// off its fast decoder (decode 1 -> 67 ms, 600+ dropped frames); a handful per frame doesn't.
+const SLICE_BYTES: u32 = 16_000;
 
-/// How fast the network lets us send, after the sender side of Google Congestion Control
-/// (draft-ietf-rmcat-gcc §5–6), from what the viewer's browser reports about once a second.
+/// How fast the network lets us send: the loss-based half of Google Congestion Control
+/// (draft-ietf-rmcat-gcc §6), from the viewer's receiver reports about once a second.
 /// docs/ARCHITECTURE.md §3.15 says why it is built this way.
-/// ponytail: no pacing or probing, so a 2 s IDR burst on a jittery link can cost a backoff that takes
-/// ~20 s to climb back; add a pacer that spreads each frame over its interval if that bites.
+/// ponytail: loss only. The delay half needs the abs-send-time RTP extension before the browser's
+/// REMB means anything; add both if queues build up (lag) before packets drop.
 pub struct Bwe {
     est: f64,
-    remb: f64,
 }
 
 impl Default for Bwe {
     fn default() -> Self {
-        Self { est: f64::from(QUALITIES[0].1), remb: 0.0 }
+        Self { est: f64::from(QUALITIES[0].1) }
     }
 }
 
@@ -70,17 +72,6 @@ impl Bwe {
         } else if lost < 0.02 {
             self.est *= 1.08;
         }
-        self.clamp(cap)
-    }
-
-    /// A REMB, the browser's delay-based estimate. Only a *falling* one counts: that is the
-    /// browser seeing queues build. A rising one only says the link isn't full, and a quiet
-    /// screen sends little, so following it would cap a busy screen at what a quiet one needed.
-    pub fn on_remb(&mut self, bps: f64, cap: u32) -> u32 {
-        if bps < self.remb {
-            self.est = self.est.min(bps);
-        }
-        self.remb = bps;
         self.clamp(cap)
     }
 
@@ -256,6 +247,9 @@ fn new_encoder(bps: u32, fps: u32) -> Result<Encoder, String> {
         .usage_type(UsageType::CameraVideoRealTime)
         .profile(Profile::Baseline) // openh264 sets constraint_set1 => constrained baseline
         .complexity(Complexity::Low)
+        // Size-limited slices let openh264 encode on all cores: 11 vs 23 ms per moving 1080p frame
+        // on a 4-core laptop, same size (a single slice runs on one core whatever the thread count).
+        .max_slice_len(SLICE_BYTES)
         .skip_frames(false); // never drop a frame for rate control: latency over bitrate accuracy
     Encoder::with_api_config(OpenH264API::from_source(), cfg).map_err(|e| e.to_string())
 }
@@ -307,16 +301,14 @@ mod tests {
     }
 
     #[test]
-    fn bwe_backs_off_on_loss_and_falling_remb_only() {
+    fn bwe_backs_off_on_loss() {
         let cap = 6_000_000;
         let mut b = super::Bwe::default();
         assert_eq!(b.on_loss(0.0, cap), cap, "starts at the preset");
         assert_eq!(b.on_loss(0.05, cap), cap, "2-10% loss holds");
         assert_eq!(b.on_loss(0.20, cap), 5_400_000, "20% loss: down 10%");
-        assert_eq!(b.on_remb(9e6, cap), 5_400_000, "first REMB is never a fall");
-        assert_eq!(b.on_remb(2e6, cap), 2_000_000, "falling REMB caps");
-        assert_eq!(b.on_remb(8e6, cap), 2_000_000, "rising REMB doesn't raise");
-        assert_eq!(b.on_loss(0.0, cap), 2_160_000, "no loss: up 8%");
+        assert_eq!(b.on_loss(0.0, cap), 5_832_000, "no loss: up 8%");
+        assert_eq!(b.on_loss(0.0, cap), cap, "never above the preset");
         for _ in 0..100 { b.on_loss(1.0, cap); }
         assert_eq!(b.on_loss(1.0, cap), super::MIN_BPS, "floor");
     }

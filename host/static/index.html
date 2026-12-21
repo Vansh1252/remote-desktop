@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
 <title>Remote Desktop</title>
 <style>
   * { box-sizing: border-box; }
@@ -47,10 +49,90 @@ function toNorm(px, py, ew, eh, vw, vh) {
   return { x: c(x), y: c(y), inside: x >= 0 && x <= 1 && y >= 0 && y <= 1 };
 }
 
+// ---- Proof of the code (PROTOCOL.md §1.1), as rtc.ts computes it. Plain JS because crypto.subtle only
+// exists on HTTPS or localhost, and this page is served over plain http on the LAN.
+const SHA_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+  0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+  0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+  0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+  0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+  0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]);
+const SHA_H0 = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+// One 64-byte block (its 16 words in w[0..16]) into state h, in place.
+function shaBlock(h, w) {
+  for (let i = 16; i < 64; i++) {
+    const a = w[i - 15], b = w[i - 2];
+    w[i] = w[i - 16] + ((a >>> 7 | a << 25) ^ (a >>> 18 | a << 14) ^ (a >>> 3)) + w[i - 7]
+      + ((b >>> 17 | b << 15) ^ (b >>> 19 | b << 13) ^ (b >>> 10)) | 0;
+  }
+  let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], k = h[7];
+  for (let i = 0; i < 64; i++) {
+    const t1 = k + ((e >>> 6 | e << 26) ^ (e >>> 11 | e << 21) ^ (e >>> 25 | e << 7)) + ((e & f) ^ (~e & g)) + SHA_K[i] + w[i] | 0;
+    const t2 = ((a >>> 2 | a << 30) ^ (a >>> 13 | a << 19) ^ (a >>> 22 | a << 10)) + ((a & b) ^ (a & c) ^ (b & c)) | 0;
+    k = g; g = f; f = e; e = d + t1 | 0; d = c; c = b; b = a; a = t1 + t2 | 0;
+  }
+  h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += k;
+}
+// SHA-256 of msg, continuing from state `from` after `pre` bytes (a multiple of 64): HMAC's padded keys.
+function sha256(msg, from = SHA_H0, pre = 0) {
+  const h = new Uint32Array(from), w = new Uint32Array(64), n = msg.length, total = Math.ceil((n + 9) / 64) * 64;
+  const buf = new Uint8Array(total), dv = new DataView(buf.buffer);
+  buf.set(msg); buf[n] = 0x80;
+  const bits = (n + pre) * 8;
+  dv.setUint32(total - 8, Math.floor(bits / 2 ** 32)); dv.setUint32(total - 4, bits >>> 0);
+  for (let o = 0; o < total; o += 64) { for (let i = 0; i < 16; i++) w[i] = dv.getUint32(o + 4 * i); shaBlock(h, w); }
+  const out = new Uint8Array(32), ov = new DataView(out.buffer);
+  h.forEach((x, i) => ov.setUint32(4 * i, x));
+  return out;
+}
+// HMAC-SHA256 with the key's inner/outer pad blocks hashed once.
+function hmacKey(key) {
+  if (key.length > 64) key = sha256(key);
+  const state = x => {
+    const h = new Uint32Array(SHA_H0), w = new Uint32Array(64), b = new Uint8Array(64).fill(x), dv = new DataView(b.buffer);
+    key.forEach((k, i) => { b[i] ^= k; });
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(4 * i);
+    shaBlock(h, w);
+    return h;
+  };
+  const inner = state(0x36), outer = state(0x5c);
+  return Object.assign(msg => sha256(sha256(msg, inner, 64), outer, 64), { inner, outer });
+}
+const utf8 = s => new TextEncoder().encode(s);
+const toHex = b => Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+// PBKDF2-HMAC-SHA256(secret, "remotedesk-v3", 100000 rounds, 32 bytes), returned as an HMAC function.
+// The rounds reuse word buffers: each HMAC of a 32-byte value is exactly one block per pad state.
+function authKey(secret) {
+  const prf = hmacKey(utf8(secret)), salt = utf8('remotedesk-v3'), first = new Uint8Array(salt.length + 4);
+  first.set(salt); first[first.length - 1] = 1;
+  const u0 = new DataView(prf(first).buffer), u = new Uint32Array(8), h = new Uint32Array(8), w = new Uint32Array(64);
+  for (let i = 0; i < 8; i++) u[i] = u0.getUint32(4 * i);
+  const t = u.slice();
+  const block = from => { w[8] = 0x80000000; w.fill(0, 9, 15); w[15] = (64 + 32) * 8; h.set(from); shaBlock(h, w); };
+  for (let r = 1; r < 100000; r++) {
+    w.set(u); block(prf.inner);
+    w.set(h); block(prf.outer);
+    for (let i = 0; i < 8; i++) { u[i] = h[i]; t[i] ^= h[i]; }
+  }
+  const key = new Uint8Array(32), kv = new DataView(key.buffer);
+  t.forEach((x, i) => kv.setUint32(4 * i, x));
+  return hmacKey(key);
+}
+function fingerprints(sdp) {
+  const fps = sdp.split('\n').map(l => l.trim()).filter(l => /^a=fingerprint:/i.test(l)).map(l => l.slice(14).trim().toLowerCase());
+  return [...new Set(fps)].sort().join('\n');
+}
+
 const $ = id => document.getElementById(id);
 const video = $('v'), stage = $('stage'), wrap = $('wrap'), statusEl = $('status'), statsEl = $('stats');
-const token = new URLSearchParams(location.search).get('token') || '';
-let pc = null, dc = null, statsTimer = 0, lastBytes = 0, lastTs = 0;
+// The session code leaves the address bar (and so browser history and bookmarks) right away; this tab
+// keeps it for Reconnect and reloads.
+const token = new URLSearchParams(location.search).get('token') || sessionStorage.getItem('token') || '';
+if (token) { sessionStorage.setItem('token', token); history.replaceState(null, '', location.pathname); }
+let pc = null, dc = null, statsTimer = 0, lastBytes = 0, lastTs = 0, keyFn = null;
+const key = () => (keyFn ??= authKey(token)); // ~0.3 s, once per page
 
 function setStatus(s, cls) { statusEl.textContent = s; statusEl.className = cls || s; }
 function send(m) { if (dc && dc.readyState === 'open') dc.send(JSON.stringify(m)); }
@@ -80,14 +162,23 @@ async function connect() {
       const t = setTimeout(res, 2000);
       p.addEventListener('icegatheringstatechange', () => { if (p.iceGatheringState === 'complete') { clearTimeout(t); res(); } });
     });
-    const r = await fetch('/offer?token=' + encodeURIComponent(token), {
+    // Never the code itself: a proof bound to our DTLS fingerprint (no name: the host shows "Unknown device").
+    const offerSdp = p.localDescription.sdp, fp = fingerprints(offerSdp);
+    if (!fp) throw new Error('the offer has no DTLS fingerprint');
+    const mac = key();
+    const r = await fetch('/offer?token=v3.' + toHex(mac(utf8(`rd3|offer|${fp}|`))), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: 'offer', sdp: p.localDescription.sdp }),
+      body: JSON.stringify({ type: 'offer', sdp: offerSdp }),
     });
     if (r.status === 401) throw new Error('bad token (401)');
-    if (!r.ok) throw new Error(`offer failed: ${r.status} ${r.statusText} ${await r.text().catch(() => '')}`.trim());
+    if (!r.ok) throw new Error(`offer failed: ${r.status} ${r.statusText} ${(await r.text().catch(() => '')).slice(0, 200)}`.trim());
     const ans = await r.json();
     if (p !== pc) return;
+    // The answer must prove the code over both fingerprints, or someone in between could have swapped them.
+    const afp = typeof ans.sdp === 'string' ? fingerprints(ans.sdp) : '';
+    if (!afp || ans.mac !== toHex(mac(utf8(`rd3|answer|${fp}|${afp}`)))) {
+      throw new Error("not connected: the reply didn't prove the session code (interception, or an older host)");
+    }
     await p.setRemoteDescription({ type: 'answer', sdp: ans.sdp });
   } catch (err) {
     if (p === pc) setStatus(err.message, 'failed');

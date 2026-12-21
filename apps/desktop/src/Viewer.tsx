@@ -35,6 +35,10 @@ function Elapsed({ since }: { since: number }) {
   return <span className="rv-timer" title="Session length">{fmtDuration(now - since)}</span>;
 }
 
+// The pointer shapes a host may send (Windows' standard cursors), applied while you control.
+const HOST_CURSORS = new Set(['default', 'text', 'pointer', 'wait', 'progress', 'crosshair', 'not-allowed', 'help', 'move',
+  'ew-resize', 'ns-resize', 'nwse-resize', 'nesw-resize']);
+
 // address: a LAN address or a device ID (bare digits); server: connection server for IDs.
 // quality: 'auto' = Balanced on the LAN, Fastest by ID (internet links are often slower).
 export default function Viewer(props: {
@@ -125,9 +129,15 @@ export default function Viewer(props: {
         setPerms(m.perms);
         break;
       case 'monitor': setMonitor(m.i); break;
-      case 'cursor': cur.current = m; placeCursor(); break;
+      case 'cursor':
+        cur.current = m; placeCursor();
+        // Only names from the list: a host-supplied url() would make us fetch it.
+        screen.current?.style.setProperty('--host-cursor', HOST_CURSORS.has(m.s ?? '') ? m.s! : 'default');
+        break;
       case 'clip':
-        if (clipOn && typeof m.text === 'string') {
+        // Only while this window has focus: the host must not swap what the user copied in another app
+        // (paste hijack). Copy on the remote happens while focused here, so that still syncs.
+        if (clipOn && document.hasFocus() && typeof m.text === 'string') {
           clipGen.current++;
           lastClip.current = m.text; // so the poll doesn't echo it back
           clipboardWrite(m.text).catch(() => {});
@@ -187,12 +197,14 @@ export default function Viewer(props: {
   const filesBusy = files.items.filter(x => x.status === 'queued' || x.status === 'sending' || x.status === 'saving').length;
 
   // ---- clipboard sync: push local changes; host changes are written in onHostMsg ----
+  // Read only while this window has focus, so the host gets what you copied to paste there (the latest copy,
+  // when you come back), not a live feed of everything you copy in other apps while the session sits open.
   useEffect(() => {
     if (!clipOn || !session) return;
     let stop = false, busy = false, since: number | null = null; // null: the first read is the baseline, never pushed
     const same = (a: string, b: string) => a.replace(/\r\n/g, '\n') === b.replace(/\r\n/g, '\n');
     const tick = async () => {
-      if (busy) return;
+      if (busy || !document.hasFocus()) return;
       busy = true;
       const gen = clipGen.current;
       try {
@@ -306,7 +318,8 @@ export default function Viewer(props: {
 
   const failText = (f: Failure | null): [string, string] => {
     switch (f?.kind) {
-      case 'auth': return ['Wrong code or password', `Check the session code shown on ${label} and connect again.`];
+      case 'auth': return ['Wrong code or password', `Check the session code shown on ${label} and connect again. Both PCs need the same RemoteDesk version.`];
+      case 'intercepted': return ['Connection not trusted', `The reply didn't prove it came from ${label}: something between the two PCs may be intercepting it, or ${label} runs an older RemoteDesk. Not connected.`];
       case 'declined': return [`${label} didn't accept`, `The request was declined, or nobody answered within ${APPROVAL_S} seconds.`];
       case 'locked': return ['Too many wrong attempts', `${label} is blocking new attempts from this PC for a minute. Try again after that.`];
       case 'unreachable': return byId

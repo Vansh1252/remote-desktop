@@ -1,5 +1,5 @@
 import { useEffect, useEffectEvent, useState } from 'react';
-import type { Msg } from '../app/lib';
+import { addMsg, type Msg } from '../app/lib';
 import type { Session } from '../rtc';
 
 // Chat history survives reconnects (the hook lives in the Viewer, not per session).
@@ -8,7 +8,7 @@ export function useChat(session: Session | null, open: boolean, onIncoming: (tex
   const [msgs, setMsgs] = useState<Msg[]>([]);
 
   const receive = useEffectEvent((text: string) => {
-    setMsgs(xs => [...xs, { me: false, text, at: Date.now() }]);
+    setMsgs(addMsg(false, text));
     if (!open) onIncoming(text);
   });
   useEffect(() => {
@@ -18,7 +18,7 @@ export function useChat(session: Session | null, open: boolean, onIncoming: (tex
 
   const send = (text: string) => {
     if (!session?.send({ t: 'chat', text })) return false;
-    setMsgs(xs => [...xs, { me: true, text, at: Date.now() }]);
+    setMsgs(addMsg(true, text));
     return true;
   };
   return { msgs, send };

@@ -74,7 +74,7 @@ sequenceDiagram
   V->>H: UDP broadcast "REMOTEDESK?" to port 8081 (optional; Connect page)
   H-->>V: {"name","port","v":2}
   Note over V: createOffer, wait for ICE gathering (max 2 s), no ICE servers
-  V->>H: POST http://host:8080/offer?token=<code or password>&name=<viewer>
+  V->>H: POST http://host:8080/offer?token=<proof of code or password>&name=<viewer>
   Note over H: check secret, maybe ask the host user (up to 30 s)
   H-->>V: 200 SDP answer (or 401 / 403 / 429)
   V-->>H: WebRTC connects directly; data channel "input" opens
@@ -93,7 +93,7 @@ sequenceDiagram
   V->>S: GET /ice
   S-->>V: STUN + TURN (24 h HMAC credentials)
   Note over V: createOffer with those ICE servers, gather (max 5 s)
-  V->>S: POST /d/<id>/offer?token=&name= (held open up to 45 s)
+  V->>S: POST /d/<id>/offer?token=<proof>&name= (held open up to 45 s)
   S->>H: {"t":"offer","sid","token","name","ip","sdp","ice"}
   Note over H: same handler as the LAN POST /offer
   H->>S: {"t":"answer","sid","status","body"}
@@ -476,18 +476,15 @@ in either build.
 
 **Cost.** We own about 15 lines of packetizing that the sample track used to do for us.
 
-### 3.15 The host adapts its bitrate to what the viewer's browser reports
+### 3.15 The host adapts its bitrate to the viewer's packet loss
 
 **Decision.** The encoder's bitrate follows `Bwe` in `capture.rs`, up to the quality preset's
-bitrate. `Bwe` is the sender half of Google Congestion Control (draft-ietf-rmcat-gcc). The viewer's
-browser does the measuring; the host only reacts to what it reports:
+bitrate. `Bwe` is the loss-based half of Google Congestion Control (draft-ietf-rmcat-gcc §6), fed
+by the RTCP receiver reports the viewer's browser sends about once a second:
 
-- **Loss (RTCP receiver reports, about once a second).**
-  - Over 10% lost: cut by half the loss fraction (20% lost means 10% lower).
-  - Under 2% lost: climb 8% a report.
-  - In between: hold.
-- **Delay (REMB, the browser's own estimate from rising queuing delay).** A *falling* REMB caps the
-  bitrate at the new value. A rising one is ignored.
+- Over 10% lost: cut by half the loss fraction (20% lost means 10% lower).
+- Under 2% lost: climb 8% a report.
+- In between: hold.
 - **Bounds.** The result stays between `MIN_BPS` (300 kbps) and the preset. Capture applies it to
   the running encoder (`set_bitrate`, openh264's `ENCODER_OPTION_BITRATE`), from the next frame.
 
@@ -499,49 +496,92 @@ browser does the measuring; the host only reacts to what it reports:
 - **The viewer's `adaptQuality` was too coarse.** It only steps down one preset after 3 s of loss
   and never steps back up.
 - **Why the browser measures.** webrtc-rs 0.21 has a congestion-control framework but no estimator
-  (only a constant-bitrate example). The browser already runs a delay-based estimator on what it
-  receives; `goog-remb` asks it to send that estimate. The estimate is only good because RTP
-  timestamps are now correct (§3.14).
-- **Why delay as well as loss.** Loss only shows once the router's queue is full, by which point the
-  user has already felt the lag. REMB falls as soon as delay builds.
-- **Why only a falling REMB counts.** The browser caps its estimate at about 1.5× what it receives.
-  A quiet screen sends very little, so following REMB up and down would hold a sudden scroll to
-  what the quiet screen needed. A falling REMB means the browser saw queues build, which is
-  exactly the signal we want.
+  (only a constant-bitrate example). The browser already counts what it loses.
+- **Why not REMB (the browser's delay-based estimate).** The first version also capped the bitrate
+  whenever REMB fell. Measured over 75 s on localhost, REMB read 9 kbps rising to 62 kbps while the
+  host was really sending up to 2.2 Mbps with no loss: it had nothing to do with the link. The
+  browser's receive-side estimator needs the `abs-send-time` RTP header extension, which we don't
+  send. Following such a number, any small dip (62 → 60 kbps) would have cut the bitrate to the
+  300 kbps floor, and climbing back takes 30 s or more, which looks like heavy blur and lag after
+  the screen was idle. So `goog-remb` is no longer negotiated.
 
 **Measured.**
 
 | Check | Result |
 |---|---|
 | Unit test: bitrate change mid-stream | Output dropped from 182 KB to 22 KB per 20 frames (about 260 kbps against a 300 kbps target), from the first frame after the change |
-| Local link (no congestion) | Both reports arrive, loss stays 0%, target stays at the preset |
+| Local link (no congestion) | Receiver reports arrive, loss stays 0%, target stays at the preset |
 
 **How to verify.**
 
-- **The feedback arrives.** The host logs, once each:
-  - `bandwidth: viewer sends receiver reports, loss N%`
-  - `bandwidth: viewer sends REMB, first N kbps`
-
-  If either line is missing, adaptation is blind on that signal.
+- **The feedback arrives.** The host logs `bandwidth: viewer sends receiver reports, loss N%` once.
+  If it's missing, adaptation is blind.
 - **Backoff happens.** Every 10 s the `video:` line ends `N kbps of T target`. `bandwidth: down to
   N kbps` marks each backoff of more than 10%.
 - **On a real weak link** (far from the Wi-Fi router, or a phone hotspot), the target should drop
-  within a few seconds. Latency should stay low instead of building up. The Stats bitrate should
-  then climb back over about 20 s once the link clears.
+  within a few seconds once packets are lost. The Stats bitrate should then climb back over about
+  20 s once the link clears.
 
 **Cost and limits.**
 
-- **IDR bursts can trigger a backoff.** A 2 s IDR arrives as one burst. On a jittery link the
-  browser may read that burst as congestion. Climbing back from such a backoff takes about 20–30 s
-  (8% a second).
-  - ponytail: no pacing and no probing. Add a pacer that spreads each frame over its interval
-    if IDR bursts cause needless backoffs.
-- **Frame rate stays at the preset.** The encoder's frame rate doesn't change; at very low
-  bitrates the picture gets blurrier, not choppier.
-- **The two adaptations overlap.** The viewer's `adaptQuality` (5% loss, 3 s) still steps the preset
-  down as well. With host-side adaptation it is mostly redundant, and it sticks.
+- **Loss only.** A link whose router buffers a lot shows rising delay well before loss, and we only
+  react at the loss. ponytail: add `abs-send-time` and use REMB again if that lag shows up.
+- **IDR bursts can trigger a backoff.** A 2 s IDR arrives as one burst; on a lossy link its packets
+  are the ones that drop. Climbing back takes about 20–30 s (8% a second). ponytail: no pacing.
+- **Frame rate stays at the preset.** At very low bitrates the picture gets blurrier, not choppier.
 
----
+### 3.16 Sliced encoding and 60 fps
+
+**Decision.** The encoder cuts each frame into slices of at most `SLICE_BYTES` (16 KB,
+`max_slice_len`), with openh264's automatic thread count. Best quality and Balanced allow up to
+60 fps, Fastest up to 30.
+
+**Why.**
+
+- **One slice uses one core.** openh264 parallelizes by slice. With the old single slice, a moving
+  1080p frame took 23 ms on one core whatever the thread count, so 30 fps was the ceiling and
+  heavy scenes dropped below it.
+- **Why 16 KB, not packet-sized.** 1100-byte slices would each fit one RTP packet, so a lost packet
+  would only damage a strip. But that is 25+ slices a frame, and the viewer's browser then decoded
+  far slower (table below), so the picture lagged by most of a second. With 16 KB a frame has a
+  handful of slices, which is enough for the encoder's threads and costs the browser nothing.
+- **60 fps is what the host's own screen does.** Frames are still sent only when the screen
+  changes, so a still screen costs nothing more.
+
+**Measured** (1920×1080, a detailed pattern moving every frame, i7-10610U, 4 cores / 8 threads):
+
+| Encoder setup | Encode per frame | Size per frame |
+|---|---|---|
+| One slice, automatic threads (before) | 23 ms | 26 KB |
+| One slice, 4 threads | 23–32 ms | 26 KB |
+| 1200-byte slices, 1 thread | 25 ms | 27 KB |
+| 1200-byte slices, 4 threads | 10–12 ms | 27 KB |
+| 1100-byte slices, automatic threads (now) | 11 ms | 27 KB |
+
+With RGBA→YUV at about 3.5 ms, a frame takes about 15 ms, inside the 16.7 ms a 60 fps frame allows.
+
+End to end, host and headless Edge viewer on the same laptop, the soak motion window (5 s moving,
+3 s still), 10 s averages:
+
+| Host build | Viewer fps | Viewer decode | Jitter buffer | Dropped frames |
+|---|---|---|---|---|
+| One slice, 60 fps cap | 10–19 | 0.8 ms | 7–10 ms | 0 |
+| 1100-byte slices | 5–18 (26 received) | 5–67 ms | 330–750 ms | 634 |
+| 16 KB slices (now) | 31–40 (about 60 while moving) | 0.9 ms | 9–11 ms | 0 |
+
+Host encode in the last run: 11.6–12.0 ms per frame.
+
+**How to verify.** Move a window around on the host with Stats open on the viewer: Frame rate
+should go well past 30, with Decode around 1 ms and Dropped frames not climbing. The host's
+`video:` log line shows the fps reached and the encode time.
+
+**Cost and limits.**
+
+- **More CPU.** Twice the frames on a busy screen, spread over all cores.
+- **Weaker CPUs or 4K** won't reach 60; the capture channel keeps only the newest frame, so the
+  frame rate degrades to what the CPU manages, never into a growing delay.
+- ponytail: the next step is the GPU encoder (Intel Quick Sync, NVIDIA NVENC, AMD AMF, all through
+  Windows Media Foundation): a few ms per frame at any resolution, and no GPU→CPU copy.
 
 ## 4. How errors are handled
 
@@ -578,7 +618,7 @@ messages are ignored while `perms.control` is off. Files are refused while `perm
 **UI.**
 - **Host settings are validated by the engine before they are saved.** `updateSettings()` in
   `App.tsx` awaits `updateHostOptions(...)` and calls `setSettings` only if it resolves. A setting
-  the engine would reject (a password shorter than 8 characters, a bad server URL) never reaches
+  the engine would reject (a password shorter than 12 characters, a bad server URL) never reaches
   localStorage, so the next "Start sharing" can't fail on it.
 - **Bad server data is treated as unreachable.** `rtc.ts` treats a `/ice` response whose
   `iceServers` isn't an array the same as an unreachable server.
@@ -895,8 +935,14 @@ The Viewer holds a `Session` and nothing else.
 - `pointerdown` sends a `move` before the `btn` so the click lands exactly where it was made.
 - Moves over the black letterbox bars are ignored, except during a drag (then they are clamped).
 
-**Wheel.** Deltas are added up and sent in whole notches of 100 px. `deltaMode` lines and pages are
-converted to pixels first.
+**Wheel.** Deltas are added up and sent in 120ths of a notch (Windows' `WHEEL_DELTA`; 100 px = one
+notch), as fractional notches. `deltaMode` lines and pages are converted to pixels first.
+- **Why fractions.** Whole notches made touchpad scrolling jumpy: small swipes sent nothing until
+  they added up to 100 px, then jumped 3 lines at once. Windows itself takes partial notches (that's
+  how precision touchpads scroll smoothly), so the host injects exactly what the viewer saw.
+- **How to verify.** Scroll a long web page on the host with a touchpad from the viewer: it glides
+  instead of stepping. A mouse wheel still scrolls 3 lines per notch.
+- **Older hosts** truncate the fractions, so only whole notches reach them.
 
 **Keyboard.** Keys go to the host only when the stage has focus, or in fullscreen, unless the key is
 aimed at our own UI (`isLocal()`: inputs, buttons, `.rv-local`). Text typed into the chat box never
@@ -961,6 +1007,11 @@ keeps the draft, files fail with "Connection lost".
   SVG with `transform`. It does this outside React state, so a 30 Hz cursor doesn't re-render the
   toolbar.
 - `v:false`, meaning the pointer is on another monitor, hides the SVG.
+- **Shape.** `s` is the host pointer's shape as a CSS cursor name (`text` over text, `pointer` over
+  links, the resize arrows on window edges...). While you control, your own pointer stands in for the
+  remote one, so `s` goes into the `--host-cursor` CSS variable that `.rv-screen.is-control` uses as
+  its `cursor`. Only names in `HOST_CURSORS` are applied: a host could otherwise send `url(...)` and
+  make the viewer fetch it. In View only the overlay stays an arrow.
 
 **Automatic quality.**
 - `onStats` feeds `adaptQuality()`.
@@ -1110,7 +1161,7 @@ things:
 
 - **Normalizes:** an empty password or server becomes none, the trailing `/` is stripped, and a
   blank name becomes the PC's name.
-- **Rejects:** passwords under 8 characters, and servers that aren't `http(s)://` or that contain
+- **Rejects:** passwords under 12 characters, plain `http://` servers outside this network, and servers that aren't `http(s)://` or that contain
   whitespace, `?` or `#`. A query or fragment would end up inside the derived `/host` WebSocket URL.
 - **Cleans the device name** with `clean()`.
 
@@ -1128,8 +1179,7 @@ fewer ICE servers rather than fail the session.
 - **Codec.** H.264 constrained baseline, `profile-level-id=42e01f`, `packetization-mode=1`, payload
   type 102. The code comment calls it "browser-decodable"; constrained baseline is the profile
   every WebRTC browser must support.
-- **RTCP feedback.** `goog-remb` on the codec, so the viewer's browser sends its bandwidth
-  estimate (§3.15).
+- **RTCP feedback.** None beyond the defaults. `goog-remb` was tried and dropped (§3.15).
 - **Interceptors.** The default ones (NACK, and RTCP feedback so the viewer sends PLIs), plus
   `ViewerFeedback` at `FEEDBACK_SLOT`.
 - **Data channel limit.** `SctpMaxMessageSize::Unbounded`, which is 256 KB in webrtc-rs and matches
@@ -1146,8 +1196,7 @@ only the packets the session acts on:
 
 - **PLI and FIR.** Without them the viewer's keyframe requests never reach the encoder, and after
   packet loss the picture would stay broken until the next timed keyframe.
-- **Receiver reports and REMB.** Bandwidth adaptation reads loss from the first and the
-  browser's bandwidth estimate from the second (§3.15).
+- **Receiver reports.** Bandwidth adaptation reads loss from them (§3.15).
 
 **`stream_session()`.** The life of one session:
 
@@ -1212,9 +1261,16 @@ permissions:
 
 **`poll_host()`.** One thread per session:
 
-- **Cursor.** Every 33 ms it reads the host pointer. It sends `cursor` only when the
-  `(position-on-streamed-monitor, monitor rect)` key changes, so switching monitors sends an update
-  even if the pointer stands still. When the pointer is off the streamed monitor, it sends `v:false`.
+- **Cursor.** Every 33 ms it reads the host pointer and its shape (`cursor_shape()`). It sends
+  `cursor` only when the `(position-on-streamed-monitor, monitor rect)` key or the shape changes, so
+  switching monitors sends an update even if the pointer stands still. When the pointer is off the
+  streamed monitor, it sends `v:false`.
+- **Shape.** `cursor_shape()` asks Windows for the current cursor handle (`GetCursorInfo`) and
+  compares it with the standard system cursors (`LoadCursorW(NULL, IDC_*)`), which are shared handles.
+  A match becomes its CSS twin (`IDC_IBEAM` → `text`, `IDC_HAND` → `pointer`...); an app's own cursor
+  image becomes `default`. A hidden pointer also reads `default`: Windows hides it on a PC with no
+  mouse plugged in, and the viewer must not lose its pointer then. Sending custom cursor bitmaps is
+  left for later.
 - **Clipboard.** Every 15 ticks (about 500 ms), and only while clipboard sync is allowed, it checks
   `clipboard_seq()` (Windows `GetClipboardSequenceNumber`) and reads the text only if that changed.
   Text equal to `last_clip` (what the viewer last set) isn't echoed back. Text over `MAX_MSG` once
@@ -1484,7 +1540,7 @@ rotate at 1 MB and 3 are kept. They are in the app's log directory, which the co
 where engine errors go.
 
 **Errors.** Every fallible command returns `Result<_, String>`. The string is the engine's message
-(for example "password must be at least 8 characters"). It reaches the UI as the rejection of the
+(for example "password must be at least 12 characters"). It reaches the UI as the rejection of the
 `invoke` promise and is shown by `errText()`.
 
 **`tauri.conf.json`.**
@@ -1504,24 +1560,55 @@ where engine errors go.
 | Party | Trusted for | Not trusted for |
 |---|---|---|
 | Host PC and its user | Everything on that PC | |
-| Viewer PC | Nothing until it presents a valid secret. After that, only what `perms` allows. | Message contents: sizes are checked, file names sanitized, unknown `t` values ignored. |
-| Connection server | Routing offers to the right ID. Passing the viewer's IP for the lockout. Not tampering with SDP. Not logging tokens. | Media: it never has it. Deciding who may connect: the host does that. |
+| Viewer PC | Nothing until it proves a secret. After that, only what `perms` allows. | Message contents: sizes are checked, file names sanitized, unknown `t` values ignored, chat cleaned of control/bidi characters. |
+| Connection server | Routing offers to the right ID. Passing the viewer's IP for the lockout. Availability. | Secrets: it only sees proofs (PROTOCOL §1.1). SDP integrity: both sides check the fingerprints against the secret. Media: it never has it. Deciding who may connect: the host does that. |
 | coturn | Forwarding encrypted packets | Content: DTLS-SRTP is end to end. |
-| The network (LAN or internet) | Nothing for media. | See the plain-HTTP limit below. |
+| The remote host (from the viewer's side) | Showing its screen | Anything it sends: `parseHostMsg` drops malformed messages; clipboard sync only runs while the viewer window has focus. |
+| The network (LAN or internet) | Nothing. | |
 
 ### What protects a host
 
 **Who can connect.**
-- A secret is required: a session code (new on every start), a password (8+ characters), or a
-  single-use resume token.
-- By default a person must click Accept, and Decline is the default button.
-- A lockout of 5 wrong secrets per IP per 60 s, plus the server's 20 offers/min per IP for the
-  internet path.
+- A secret is required: a session code (64 random bits, new on every start), a password (12+
+  characters), or a single-use resume token (128 bits).
+- **The secret never travels.** The viewer sends an HMAC over its DTLS fingerprints made with a key
+  derived from the secret, and the host answers with an HMAC over both sides' fingerprints
+  (PROTOCOL §1.1). Why: the old `?token=` gave the code or password to anyone relaying the offer (the
+  LAN for plain http, the connection server, proxy logs), and nothing stopped a relay from swapping
+  the fingerprints to sit in the middle. Now a relay without the secret can neither connect nor
+  intercept: the viewer refuses an unsigned answer and never falls back. Verified by the shared test
+  vector (`proof_vector` in signal.rs and rtc.test.ts), the rtc.test cases that strip or forge the
+  `mac`, and an end-to-end run of the host with headless Edge (right code: video; wrong code: 401).
+- By default a person must click Accept, and Decline is the default button. Accept answers exactly
+  the request on screen (`respond_request(id)`), not a newer one that replaced it.
+- Lockouts: 5 wrong secrets per IP (per IPv6 /64) per 60 s; after 20 wrong secrets from all IPs in
+  60 s, password logins pause for the rest of the minute (codes and resume tokens keep working, so a
+  flood can only pause unattended access); the host user gets a toast at 5 and at 20. On the internet
+  path the server adds 20 offers/min per IP and 10 wrong secrets/min per device ID.
+
+**The HTTP endpoint.** A small HTTP/1.1 server of our own (`signal.rs`), not tiny_http, which has no
+socket timeouts: at most 32 connections (4 per IP), 10 s for a whole request, 8 KB of headers, a 64 KB
+body refused from the Content-Length header before it is read, and every response closes the
+connection. Why: idle or slow connections used to pin a thread each, forever. Test:
+`http_withstands_idle_slow_and_big_clients`.
 
 **What the viewer can do.**
-- One viewer at a time.
-- Permission toggles (control, clipboard, files) that apply immediately.
+- One viewer at a time. Its messages are acted on only while its session is the current one: a
+  replaced, disconnecting or not-yet-connected viewer is ignored.
+- Permission toggles (control, clipboard, files) that apply immediately, checked on every message.
 - Disconnect, which revokes resume tokens.
+- Bounded resources: the outgoing queue (256 messages, cursor updates dropped first), the data channel
+  send buffer (4 MiB), monitor switches (one per 250 ms), key codes (32 bytes). An answered offer that
+  hasn't connected after 60 s is closed.
+
+**Received files.** Marked as from the internet (`:Zone.Identifier`, ZoneId=3), so SmartScreen and
+Office Protected View treat them as downloads. Files Explorer acts on just by showing the folder
+(`.lnk .url .scf .library-ms .searchconnector-ms .website`, `desktop.ini`) get `.txt` appended, since
+they can leak the user's NTLM hash. A file that would leave less than 1 GiB free is refused. Names go
+through `sanitize` (no paths, no device names such as `CON` or `COM¹`).
+
+**Discovery.** Replies only to private, link-local, loopback or CGNAT senders, at most 20 per second,
+so the host can't be used to reflect traffic at internet addresses.
 
 **Visibility.** A red banner while controlled, which is shown on every screen and kept visible after
 a UI crash.
@@ -1531,47 +1618,51 @@ a UI crash.
 - A stolen ID without the key gets `bad_key`.
 - A second registration with the key replaces the first (`replaced`), and the replaced host stops
   instead of fighting over the ID.
+- An internet server must be `https://`; plain `http://` is accepted only for this network
+  (`validate_options`, `serverUrl`), because the key would otherwise cross the internet in clear text.
+
+**The app itself.** Webview capabilities are only `core:event:default`; the CSP blocks objects,
+frames, `<base>` and forms; files or links dropped outside the Viewer can't navigate the webview away;
+signaling replies are read with a 64 KB cap under the answer timeout.
 
 ### Known limits
 
-**The LAN path is plain HTTP.**
-- `POST http://<host>:8080/offer?token=...` sends the session code or password unencrypted across
-  the LAN. Anyone who can sniff the LAN (shared Wi-Fi, a compromised router) can read it, and can
-  read the SDP answer.
-- The media is still DTLS-encrypted.
-- A local attacker who can also modify traffic could swap the SDP and sit in the middle.
-- Use a password only on networks you trust. Prefer the session code with approval on.
+**Passwords can be guessed offline by whoever records a proof** (the connection server, or a LAN
+sniffer). PBKDF2 (100k rounds) slows that, and 12 characters is the minimum, but a weak password is
+still weak. A PAKE (CPace/SPAKE2) would remove this; it isn't worth its cost until unattended
+passwords over servers you don't run are a real use case. Session codes are not affected.
 
-**The connection server sees secrets and SDP.**
-- Over HTTPS the token is protected in transit, but the server itself receives the token and the
-  SDP and forwards them.
-- A malicious or compromised server could:
-  - read session codes and passwords;
-  - spoof the viewer IP it reports to the host, which defeats the host's per-IP lockout for internet
-    offers;
-  - rewrite DTLS fingerprints to sit in the middle of the media.
-- Run your own server (DEPLOY.md). The app never uses a default server: `server` is empty until you
-  set it.
+**The connection server still vouches for the viewer IP** shown in the approval prompt and used by
+the lockout, and it sees metadata (who connects to which ID, when).
 
-**Lockout is per IP.** Many viewers behind one NAT share a lockout, and an attacker with many IPs
-gets 5 tries per IP per minute. The session code is 16 hex characters (64 random bits) and changes on
-every start, so this is acceptable for codes. Passwords are only as strong as the user makes them.
+**The viewer doesn't authenticate the host.** Whoever holds the secret can answer: an impostor host
+that registered a stolen ID (from `identity.json`) would receive a viewer's proof, which with a
+password lets it guess offline (above). It can't impersonate the real host to other viewers.
+
+**The session code doesn't change while sharing**, so a past viewer who kept it can come back (still
+behind Accept, unless approval is off). Stop and start sharing for a new code.
+
+**Discovery can be spoofed.** A rogue PC can answer with another PC's name. Since the proof binds the
+secret, it gains nothing usable from a viewer that connects to it with a session code.
+
+**One LAN attacker with 8+ IPs** can keep the host's 32 HTTP slots busy in 10 s bursts and block LAN
+connects. Internet connects are not affected.
 
 **Passwords are stored in plain text.** The unattended password and address-book secrets are kept
 in the webview's localStorage (`ponytail:` note in `app/lib.ts`). This is fine on a single-user PC.
-Move them to the OS keychain before using this anywhere else.
+Move them to the OS keychain (DPAPI) before using this anywhere else.
 
 **`identity.json` holds the device key in plain text** in the user's config directory. Anyone who
 can read it can register as that ID.
 
-**CORS is `*`** on the host and the server. This is deliberate: the token is the only access
+**CORS is `*`** on the host and the server. This is deliberate: the proof is the only access
 control, and neither uses cookies.
 
 **No elevation.** The host runs as the logged-in user, so UAC prompts and the secure desktop
 (Ctrl+Alt+Del) can't be seen or controlled.
 
 **TURN credentials are public.** Anyone can get a 24 h credential from `/ice` (30/min per IP).
-coturn's per-credential quotas and denied private ranges are what make that safe (§3.5).
+coturn's per-credential and total quotas and denied private ranges are what make that safe (§3.5).
 
 ---
 
@@ -1620,7 +1711,7 @@ coturn scales separately. Add more TURN servers to `TURN_URLS` with the same `TU
 ### Scaling the host
 
 The host serves one viewer at a time (a `ponytail:` note in the engine). Encoding is software H.264,
-up to 30 fps. Multi-viewer support would need a session map in the engine and an encoder that is
+up to 60 fps (§3.16). Multi-viewer support would need a session map in the engine and an encoder that is
 shared or run once per viewer.
 
 ### Host performance notes
@@ -1628,7 +1719,7 @@ shared or run once per viewer.
 - **Static screen.** Frames arrive only when the screen changes, so a static screen sends only the
   2 s keyframe.
 - **Encode time.** About 11–17 ms per moving 1080p frame in camera mode with NASM, measured on an
-  Intel laptop. Spikes reach 100+ ms, and the encode time can rise to about 45 ms when the CPU is
+  Intel laptop, with one slice; sliced encoding halves that (§3.16). Spikes reach 100+ ms, and the encode time can rise to about 45 ms when the CPU is
   shared or clocked down. The host's `video:` log line shows it (§3.14). Without NASM, OpenH264 is
   about 4× slower.
 - **Copying.** Each frame is still copied from the GPU to the CPU (`ponytail:` in `capture.rs`).

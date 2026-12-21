@@ -1,7 +1,14 @@
 // Pure-function checks. Run: node --experimental-strip-types src/rtc.test.ts (from apps/desktop)
 import { fitsMsg, MAX_MSG } from './api.ts';
-import { secondsLeft } from './app/lib.ts';
-import { adaptQuality, classify, fmtId, routeOf, serverUrl } from './rtc.ts';
+import { addMsg, secondsLeft, type Msg } from './app/lib.ts';
+// @ts-expect-error no @types/node in this package
+import { mock } from 'node:test';
+import {
+  adaptQuality, answerMac, answerOk, authKey, classify, connect, fingerprints, fmtId, fromNorm, offerProof, parseHostMsg, readCapped,
+  routeOf, serverUrl, type Failure,
+} from './rtc.ts';
+
+declare const setImmediate: (f: () => void) => void; // no @types/node here
 
 const eq = (got: unknown, want: unknown) => {
   if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
@@ -25,6 +32,8 @@ eq(serverUrl('http://10.0.0.2:8090/rd//'), 'http://10.0.0.2:8090/rd');
 throws(() => serverUrl('connect.example.com'));
 throws(() => serverUrl('ftp://x'));
 throws(() => serverUrl('https://x/?a=1'));
+for (const ok of ['http://localhost:8090', 'http://192.168.1.5', 'http://172.20.0.1', 'http://100.101.1.2', 'http://[::1]:80', 'http://[fd00::1]', 'http://homeserver:8090']) serverUrl(ok);
+for (const bad of ['http://connect.example.com', 'http://8.8.8.8', 'http://172.32.0.1', 'http://100.128.0.1', 'http://[2001:db8::1]']) throws(() => serverUrl(bad));
 
 eq(routeOf('host', 'host'), 'direct');
 eq(routeOf('srflx', 'prflx'), 'direct');
@@ -61,5 +70,182 @@ eq(secondsLeft(30_000, 500), 30);
 eq(secondsLeft(30_000, 29_001), 1);
 eq(secondsLeft(30_000, 30_000), 0);
 eq(secondsLeft(30_000, 45_000), 0);
+
+// Host messages are untrusted: anything malformed is dropped before it reaches React state.
+const perms = { control: true, clipboard: true, files: false };
+const hello = { t: 'hello', v: 2, name: 'PC', monitors: [{ i: 0, name: 'D1', w: 1920, h: 1080, primary: true }], monitor: 0, quality: 'balanced', perms };
+const pm = (m: unknown) => parseHostMsg(JSON.stringify(m));
+eq(pm(hello), hello);
+eq(pm({ ...hello, resume: 'ab' }), { ...hello, resume: 'ab' });
+eq(pm({ t: 'cursor', x: 0.5, y: 1, v: true, s: 'text' }), { t: 'cursor', x: 0.5, y: 1, v: true, s: 'text' });
+eq(pm({ t: 'file_done', id: 1, ok: false, error: 'disk full' }), { t: 'file_done', id: 1, ok: false, error: 'disk full' });
+eq(pm({ t: 'file_done', id: 1, ok: true }), { t: 'file_done', id: 1, ok: true });
+for (const bad of [
+  null, 5, 'x', [], {}, { t: 'nope' }, { t: 'constructor' }, { t: 'toString' },
+  { ...hello, monitors: 'abc' }, { ...hello, monitors: [null] }, { ...hello, monitors: [{ i: 0, name: {}, w: 1, h: 1, primary: true }] },
+  { ...hello, perms: undefined }, { ...hello, resume: {} },
+  { t: 'perms' }, { t: 'perms', perms: { control: 'yes', clipboard: true, files: true } },
+  { t: 'monitor', i: '1' }, { t: 'cursor', x: 'a', y: 0, v: true }, { t: 'cursor', x: 0, y: 0 },
+  { t: 'clip', text: 5 }, { t: 'chat' }, { t: 'chat', text: 'a'.repeat(4097) },
+  { t: 'file_done', id: 1, ok: false, error: {} }, { t: 'file_done', id: 1 },
+]) eq(pm(bad), null);
+eq(parseHostMsg('{not json'), null);
+
+// A host cursor far outside [0,1] must stay on the screen (1:1 view would grow scrollbars).
+eq(fromNorm(1e9, -1e9, 200, 100, 200, 100), { x: 200, y: 0 });
+
+// ---- connect() against a fake RTCPeerConnection ----
+const sent: Record<string, unknown>[] = [];
+class FakeDC extends EventTarget {
+  readyState = 'open'; bufferedAmount = 0; bufferedAmountLowThreshold = 0; binaryType = 'blob';
+  onmessage: ((e: { data: unknown }) => void) | null = null; onclose: (() => void) | null = null;
+  send(d: unknown) { if (this.readyState !== 'open') throw new Error('closed'); if (typeof d === 'string') sent.push(JSON.parse(d)); }
+}
+const OFFER = 'v=0\r\na=fingerprint:sha-256 AA:BB\r\n', ANSWER = 'v=0\r\na=fingerprint:sha-256 12:34\r\n';
+class FakePC extends EventTarget {
+  static last: FakePC;
+  dc = new FakeDC(); connectionState = 'new'; iceGatheringState = 'complete'; localDescription = { sdp: OFFER };
+  constructor() { super(); FakePC.last = this; }
+  addTransceiver() {} createDataChannel() { return this.dc; } setConfiguration() {}
+  async createOffer() { return {}; } async setLocalDescription() {} async setRemoteDescription() {} async getStats() { return new Map(); }
+  // Like Chromium: pc.close() closes its channels abruptly, without a 'close' event.
+  close() { this.connectionState = 'closed'; this.dc.readyState = 'closed'; }
+}
+Object.assign(globalThis, {
+  RTCPeerConnection: FakePC,
+  window: Object.assign(new EventTarget(), { setInterval, setTimeout }),
+  document: Object.assign(new EventTarget(), { fullscreenElement: null, visibilityState: 'visible' }),
+  requestAnimationFrame: (f: () => void) => setTimeout(f, 0), cancelAnimationFrame: clearTimeout,
+  fetch: (_u: string, o?: { signal?: AbortSignal }) => new Promise((_, rej) => o?.signal?.addEventListener('abort', () => rej(new Error('aborted')))),
+});
+const video = Object.assign(new EventTarget(), {
+  getBoundingClientRect: () => ({ left: 0, top: 0 }), clientWidth: 100, clientHeight: 100, videoWidth: 100, videoHeight: 100,
+  setPointerCapture() {}, srcObject: null,
+});
+const stage = Object.assign(new EventTarget(), { focus() {} });
+const open = () => connect({
+  video: video as unknown as HTMLVideoElement, stage: stage as unknown as HTMLElement, to: { kind: 'lan', address: '127.0.0.1' },
+  code: 'x', name: '', onState: () => {}, onStats: () => {},
+});
+const settle = <T,>(p: Promise<T>) => Promise.race([p.then(() => 'resolved', () => 'rejected'), new Promise(r => setTimeout(() => r('hung'), 50))]);
+
+// drain() waiting on a full send buffer must end when the session closes, or a file transfer hangs in "Sending" forever.
+{
+  const s = open();
+  FakePC.last.dc.bufferedAmount = 5e6;
+  const p = s.drain(1 << 20);
+  s.close();
+  eq(await settle(p), 'rejected');
+}
+
+// Chorded buttons: a second button during a drag comes as pointermove, and the final pointerup names only the last
+// button. Left must not stay held on the host.
+{
+  const s = open();
+  const ptr = (type: string, button: number, buttons: number) =>
+    video.dispatchEvent(Object.assign(new Event(type), { clientX: 50, clientY: 50, button, buttons, pointerId: 1 }));
+  sent.length = 0;
+  ptr('pointerdown', 0, 1); ptr('pointermove', 2, 3); ptr('pointermove', 0, 2); ptr('pointerup', 2, 0);
+  eq(sent.filter(m => m.t === 'btn'), [
+    { t: 'btn', b: 0, down: true }, { t: 'btn', b: 2, down: true }, { t: 'btn', b: 0, down: false }, { t: 'btn', b: 2, down: false },
+  ]);
+  s.close();
+}
+
+// Fullscreen: a key pressed with focus on the page, then released after a click moved focus into our UI
+// (chat box), must still be released on the host. The stage never had focus, so no blur covers it.
+{
+  class FakeEl extends EventTarget { closest() { return this; } } // every element counts as our own UI
+  Object.assign(globalThis, { Element: FakeEl });
+  Object.assign(document, { fullscreenElement: {} });
+  const s = open();
+  const key = (type: string, code: string, target: unknown) => {
+    const e = Object.assign(new Event(type), { code });
+    Object.defineProperty(e, 'target', { value: target });
+    window.dispatchEvent(e);
+  };
+  sent.length = 0;
+  key('keydown', 'ShiftLeft', null); key('keyup', 'ShiftLeft', new FakeEl()); key('keydown', 'KeyA', new FakeEl());
+  eq(sent, [{ t: 'key', code: 'ShiftLeft', down: true }, { t: 'key', code: 'ShiftLeft', down: false }]);
+  s.close();
+  Object.assign(document, { fullscreenElement: null });
+}
+
+// Signaling replies are read with a size cap: a host can't make the viewer buffer an endless body.
+{
+  const body = (...parts: (string | Uint8Array)[]) => new Response(new ReadableStream({
+    start(c) { parts.forEach(p => c.enqueue(typeof p === 'string' ? new TextEncoder().encode(p) : p)); c.close(); },
+  }));
+  eq(await readCapped(body('{"sdp":', '"x"}'), 64), '{"sdp":"x"}');
+  eq(await readCapped(body('h', new Uint8Array([0xc3]), new Uint8Array([0xa9]), 'llo'), 64), 'h\u00e9llo'); // é split across chunks
+  eq(await settle(readCapped(body('a'.repeat(40), 'a'.repeat(40)), 64)), 'rejected');
+}
+
+// Hung signaling: answer headers then a body that never ends, or an answer whose ICE never connects, must end in a
+// failure instead of "Connecting…" forever. Timers are mocked so the 45 s / 30 s timeouts run instantly; the real
+// event loop still turns (setImmediate) so WebCrypto's PBKDF2/HMAC can finish.
+// Also the proof (§1.1): the URL carries a v3 proof, never the code, and an answer without a valid mac is refused.
+{
+  const until = async (ok: () => boolean) => {
+    for (const end = performance.now() + 5000; !ok() && performance.now() < end;) await new Promise<void>(r => setImmediate(r));
+  };
+  const run = async (reply: (signal: AbortSignal, offer: string) => Response | Promise<Response>, ms: number, accepted = false) => {
+    mock.timers.enable({ apis: ['setTimeout'] });
+    const realWin = window.setTimeout;
+    Object.assign(window, { setTimeout: globalThis.setTimeout });
+    let url = '';
+    const phases: string[] = [];
+    Object.assign(globalThis, {
+      fetch: async (u: string, o: { signal: AbortSignal; body: string }) => { url = u; return reply(o.signal, JSON.parse(o.body).sdp); },
+    });
+    let got: Failure | undefined;
+    const s = connect({
+      video: video as unknown as HTMLVideoElement, stage: stage as unknown as HTMLElement, to: { kind: 'lan', address: '127.0.0.1' },
+      code: 'x', name: '', onState: (p, f) => { phases.push(p); if (p === 'failed') got = f; }, onStats: () => {},
+    });
+    await until(() => !!url);
+    if (!/\/offer\?token=v3\.[0-9a-f]{64}$/.test(url)) throw new Error('the secret must not be sent: ' + url);
+    if (accepted) await until(() => !!got || phases.filter(p => p === 'connecting').length > 1);
+    mock.timers.tick(ms);
+    await until(() => !!got);
+    s.close();
+    mock.timers.reset();
+    Object.assign(window, { setTimeout: realWin });
+    return got;
+  };
+  const stalled = (signal: AbortSignal) => new Response(new ReadableStream({
+    start(c) { c.enqueue(new TextEncoder().encode('{"sd')); signal.addEventListener('abort', () => c.error(new Error('aborted'))); },
+  }));
+  eq(await run(stalled, 45_000), { kind: 'unreachable' });
+  const signed = async (offer: string, mac?: string) =>
+    new Response(JSON.stringify({ type: 'answer', sdp: ANSWER, mac: mac ?? await answerMac(await authKey('x'), offer, ANSWER) }));
+  eq(await run((_s, offer) => signed(offer), 30_000, true), { kind: 'network' });
+  // A man in the middle without the code: no mac, a mac for other fingerprints, or one made with another secret.
+  eq(await run(() => new Response(JSON.stringify({ type: 'answer', sdp: ANSWER })), 0), { kind: 'intercepted' });
+  eq(await run(() => signed('v=0\r\na=fingerprint:sha-256 EE:EE\r\n'), 0), { kind: 'intercepted' });
+  eq(await run(async (_s, offer) => signed(offer, await answerMac(await authKey('y'), offer, ANSWER)), 0), { kind: 'intercepted' });
+}
+
+// The proof matches the shared vector in host/src/signal.rs (tests::proof_vector): both sides must derive the same bytes.
+{
+  const offer = 'v=0\r\na=fingerprint:SHA-256 AB:CD:01\r\nm=video\r\nA=Fingerprint: sha-256 ab:cd:01 \r\na=fingerprint:sha-512 FF:00\r\n';
+  eq(fingerprints(offer), 'sha-256 ab:cd:01\nsha-512 ff:00');
+  eq(fingerprints('v=0\r\n'), '');
+  const k = await authKey('correct horse');
+  eq(await offerProof(k, offer, "Bob's PC"), 'v3.7073396370b14b984b6db88b70f29edda7db5d01d88ecd2ce8106f6d5dc016b1');
+  eq(await answerMac(k, offer, ANSWER), 'e1f7193416224d12a7775f2fa6beb0ec0ea0d489fd248f31b6968e5b26ce3909');
+  eq(await answerOk(k, offer, { sdp: ANSWER, mac: 'e1f7193416224d12a7775f2fa6beb0ec0ea0d489fd248f31b6968e5b26ce3909' }), true);
+  eq(await answerOk(k, offer, { sdp: ANSWER, mac: 'E1F7193416224D12A7775F2FA6BEB0EC0EA0D489FD248F31B6968E5B26CE3909' }), false);
+  eq(await answerOk(k, offer, { sdp: 'v=0', mac: 'e1f7193416224d12a7775f2fa6beb0ec0ea0d489fd248f31b6968e5b26ce3909' }), false);
+  eq(await answerOk(k, offer, { sdp: ANSWER, mac: 5 }), false);
+  eq(await offerProof(k, 'v=0', '').then(() => 'ok', () => 'refused'), 'refused');
+}
+
+// Chat log is capped: a flooding peer can't grow it without bound.
+{
+  let log: Msg[] = [];
+  for (let i = 0; i < 600; i++) log = addMsg(false, String(i))(log);
+  eq([log.length, log[0].text, log[499].text], [500, '100', '599']);
+}
 
 console.log('rtc.test: ok');

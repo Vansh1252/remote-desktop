@@ -92,7 +92,7 @@ export default function SettingsPage({ settings, update, toast, fail }: {
             Anyone who knows this password can connect and control this PC without your approval, while sharing is on.
           </>}>
           <form className="pw-form" onSubmit={savePw}>
-            <SecretInput value={pw} onChange={v => { setPw(v); setPwErr(''); }} placeholder={settings.password ? 'New password' : 'At least 8 characters'} />
+            <SecretInput value={pw} onChange={v => { setPw(v); setPwErr(''); }} placeholder={settings.password ? 'New password' : 'At least 12 characters'} />
             <button className="btn" type="submit">{settings.password ? 'Change' : 'Set password'}</button>
             {settings.password && (
               <button className="btn btn-quiet" type="button"

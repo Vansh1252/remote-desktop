@@ -105,8 +105,14 @@ framework.
 | `fitsMsg` | Exact `MAX_MSG` boundaries, including JSON escaping (`"`, `\n`, control characters) and multi-byte UTF-8 (`é`) |
 | `adaptQuality` | Three lossy ticks step down one preset; never below `speed`; exactly 5 % loss resets the count; the count restarts after a step |
 | `secondsLeft` | The approval countdown rounds up and reaches 0 only at expiry |
+| `parseHostMsg` | Every host message type passes when well-formed; wrong types, missing fields, unknown or prototype names (`constructor`) and a chat over `MAX_CHAT` are dropped. Why: the host is untrusted, and a bad field (`monitors: "x"`, `error: {}`) used to reach React state and crash the render |
+| `fromNorm` | A host cursor far outside 0..1 is clamped to the screen edge |
+| `addMsg` | The chat log keeps the last 500 messages, so a flooding peer can't grow memory without bound |
+| `fingerprints`, `authKey`, `offerProof`, `answerOk` | The PROTOCOL §1.1 vector (same bytes as `proof_vector` in signal.rs); an uppercase, wrong-length or non-string `mac`, or an answer without a fingerprint, is refused |
+| `serverUrl` (http rule) | Plain `http://` only to localhost, private, link-local, 100.64/10, ULA or one-word hosts; `http://connect.example.com` and public IPs are refused |
+| `connect()` with a fake `RTCPeerConnection` | The URL carries `token=v3.<64 hex>`, never the code; an answer with no `mac`, a `mac` over other fingerprints, or one made with another secret fails as `intercepted`; `drain()` rejects when the session closes (Chromium's `pc.close()` fires no channel `close`, so a file transfer hung in "Sending"); a second mouse button pressed and released mid-drag reaches the host (it arrives as `pointermove`, and left used to stay held); in fullscreen, a key's keyup is sent even when focus moved into our own UI meanwhile |
 
-Not covered here: `toNorm`, `fromNorm`, `baseUrl`, `parseLink` and `linkQuality` have no
+Not covered here: `toNorm`, `baseUrl`, `parseLink` and `linkQuality` have no
 assertions yet. See §4.
 
 ### 1.3 Rust engine
@@ -118,7 +124,7 @@ assertions yet. See §4.
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:LOCALAPPDATA\bin\NASM;$env:PATH"   # PowerShell
 # export PATH="$HOME/.cargo/bin:$LOCALAPPDATA/bin/NASM:$PATH"                     # Git Bash
 
-cargo test -p host --lib      # 16 tests, "test result: ok. 16 passed"
+cargo test -p host --lib      # 26 tests, "test result: ok. 26 passed" (~15 s: PBKDF2 in debug builds)
 ```
 
 The first build compiles OpenH264 from C++. That needs VS 2022 Build Tools with the C++ workload
@@ -132,24 +138,32 @@ To run one test: `cargo test -p host --lib resume_tokens`.
 
 | Module | Test | What it covers |
 |---|---|---|
-| `signal.rs` | `secret_and_rate_limit` | Code vs password vs wrong or empty secret; query decoding (`+`, `%2B`, `%27`); `validate_options` refuses a short password and maps an empty one to none; lockout after the 5th failure, lasting exactly 60 s from it; other IPs unaffected; failures spread over more than 60 s don't add up |
-| `signal.rs` | `resume_tokens` | Valid while live; an offer alone doesn't use it up; `consume` makes it single-use; a second `consume` fails; expired 60 s after its session ended; revoked; still valid within the grace; `clear` |
+| `signal.rs` | `secret_and_rate_limit` | Query decoding (`+`, `%2B`, `%27`); `validate_options` refuses a password under 12 characters, maps an empty one to none, and accepts plain `http://` servers only on this network (private, loopback, link-local, 100.64/10, ULA, one-word names); lockout after the 5th failure, lasting exactly 60 s from it; other IPs unaffected; failures spread over more than 60 s don't add up; an IPv6 /64 shares one budget |
+| `signal.rs` | `proof_vector` | The PROTOCOL §1.1 vector, byte for byte the same as `rtc.test.ts`: fingerprint normalisation, proof and answer `mac`; a proof fails for another name, other fingerprints, another secret, the raw secret, a truncated or non-ASCII proof. Why: the two sides must derive identical bytes, and a relay must not be able to swap fingerprints or rename the viewer |
+| `signal.rs` | `password_guessing_from_many_ips_pauses_passwords` | 20 wrong proofs from 20 IPs: then the right password gets 429 too (no oracle) while the session code still works; the host user is told once at 5 and once at 20 (`WrongSecrets`) |
+| `signal.rs` | `http_withstands_idle_slow_and_big_clients` | Raw sockets on 127.0.0.1: connection caps, 408 for idle and slow clients, 413 / 431 / 411, and GET /, OPTIONS, 401 and `100-continue` still work |
+| `signal.rs` | `resume_tokens` | Proved with the token's key: valid while live; an offer alone doesn't use it up; `consume` makes it single-use; a second `consume` fails; expired 60 s after its session ended; revoked; still valid within the grace; `clear` |
 | `signal.rs` | `port_fallback` | Port 18100 held → binds one of the next 9 |
 | `lib.rs` | `stop_frees_the_port` | Start and drop a `Host` twice on the same port; the port is free after each drop (the tiny_http loopback workaround) |
 | `lib.rs` | `clean_strips_controls_and_bidi` | Control, bidi and zero-width characters removed; non-Latin text kept; `max` counts kept characters; the device name is cleaned in `validate_options` |
 | `lib.rs` | `clip_fits_serialized` | `clip_msg` checks the serialized size, including quote escaping, at exact boundaries |
 | `lib.rs` | `cursor_changes` | Cursor messages only on change; a monitor switch resends; off-monitor gives `v:false`; normalization |
+| `lib.rs` | `chat_is_cleaned` | Chat from the viewer loses escape sequences and bidi overrides but keeps line breaks (the CLI host prints it) |
+| `lib.rs` | `only_the_current_session_routes` | A replaced or disconnecting session's input is ignored |
+| `lib.rs` | `outgoing_queue_is_bounded` | The host→viewer queue stops at 256 messages, cursor updates dropped first |
 | `lib.rs` | `routing_survives_bad_input` | 14 malformed messages and an orphan binary chunk are ignored and inject nothing; input is forwarded only while `control` is on; `release_all` always gets through; `file_start` is refused when files are off |
 | `relay.rs` | `urls` | `ws_url` (`https`→`wss`, path kept, `/host` added); server URL validation, accepted and rejected |
 | `relay.rs` | `identity_round_trip` | Save and load per server; forgetting one keeps the others; no `.tmp` file left behind |
 | `relay.rs` | `ice_mapping` | `urls` as a string or an array; TURN without credentials, non-ICE URLs and junk are dropped |
-| `relay.rs` | `relay_registers_and_answers` | Against a stand-in WebSocket server: `register` with null/null, `registered` saves the identity and goes `online`; a wrong-token offer answers 401 and a bad-IP offer answers 400, each with its `sid` |
-| `files.rs` | `filenames` | Path traversal, Windows-illegal characters, reserved names, dots and spaces, control and bidi characters; `create_unique` gives `a (1).txt`, `a (2).txt`, and `.env (1)` |
+| `relay.rs` | `relay_registers_and_answers` | Against a stand-in WebSocket server: `register` with null/null, `registered` saves the identity and goes `online`; a wrong-proof offer answers 401 and a bad-IP offer answers 400, each with its `sid` |
+| `files.rs` | `filenames` | Path traversal, Windows-illegal characters, reserved names (also `COM¹`), dots and spaces, control and bidi characters; `create_unique` gives `a (1).txt`, `a (2).txt`, and `.env (1)`; `.lnk`/`.url`/`desktop.ini` get `.txt`; the Mark-of-the-Web stream; the 1 GiB free-space rule |
+| `files.rs` | `hostile_names_stay_plain_files_in_dir` | ~36 hostile names (`../x`, `C:\Windows\x.dll`, `\\?\C:\x`, `CON`, `a::$DATA`, RLO, 300×`é`…) each end up as a plain file directly in the target folder |
 | `discovery.rs` | `discovery_reply` | Parses a reply; rejects the probe itself and an out-of-range port |
+| `discovery.rs` | `responder_answers_only_lan_probes_and_rate_limits` | Probes from internet addresses get nothing (no UDP reflection); at most 20 replies a second |
 | `capture.rs` | `first_frame_is_annexb_idr_with_baseline_sps` | First encoded frame is Annex-B, contains an IDR, and its SPS is constrained baseline |
 | `capture.rs` | `set_bitrate_shrinks_output_mid_stream` | Lowering a running encoder from 6 Mbps to 300 kbps shrinks scrolling-pattern frames over 3× |
-| `capture.rs` | `bwe_backs_off_on_loss_and_falling_remb_only` | Loss over 10 % backs off in proportion, 2–10 % holds, under 2 % climbs 8 %; first and rising REMB ignored, falling REMB caps; never below `MIN_BPS` or above the preset |
-| `input.rs` | `mapping_and_math` | Scan-code and virtual-key mapping, unknown codes, `to_px` clamping and NaN, message parsing |
+| `capture.rs` | `bwe_backs_off_on_loss` | Loss over 10 % backs off in proportion, 2–10 % holds, under 2 % climbs 8 %; never below `MIN_BPS` or above the preset |
+| `input.rs` | `mapping_and_math` | Scan-code and virtual-key mapping, unknown codes, `to_px` clamping and NaN, message parsing, fractional wheel notches to `WHEEL_DELTA` units (clamped, NaN → 0) |
 
 Not covered by unit tests: `handle_offer` end to end (approval wait, 403 on a second pending
 request), `stream_session` (replacement, kick, token consume on connect), `poll_host` against a real
@@ -246,8 +260,10 @@ Requires a server with `TURN_URLS` and `TURN_SECRET` set (the `deploy/` setup).
 |---|---|---|
 | Multi-monitor | Host with 2 or more displays. Viewer: **Display** menu, pick another display. | The video switches to that display. Clicks land on the right display. The remote cursor overlay hides when the Host's pointer is on a display that isn't being streamed. |
 | Remote cursor | Move the Host's mouse locally | An arrow follows it over the video, in both Fit and Original size. |
+| Cursor shape | While controlling, hover text, a link and a window edge on the Host | Your pointer turns into an I-beam, a hand and a resize arrow, like on the Host. |
+| Smooth scroll | While controlling, scroll a long page on the Host with a touchpad, then with a mouse wheel | Touchpad glides without jumps; the wheel scrolls about 3 lines per notch. |
 | Fit / 1:1 | Display → Original size | 1:1 pixels; scroll to pan. Mouse input still lands correctly. |
-| Quality | Quality → Best quality / Balanced / Fastest | Stats → Bitrate settles around 12 / 6 / 2.5 Mbps on a busy screen. Fastest is 20 fps. |
+| Quality | Quality → Best quality / Balanced / Fastest | Stats → Bitrate settles around 12 / 6 / 2.5 Mbps on a busy screen. Best quality and Balanced reach up to 60 fps on a moving screen (as far as the host's CPU allows); Fastest up to 30. |
 | Auto-downgrade | Add more than 5 % packet loss for 3 s or more (for example with [clumsy](https://jagt.github.io/clumsy/) on the Viewer, "Drop" set to 10 %) | Toast "Switched to Balanced" (or Fastest): "The link to … is losing packets." It never goes below Fastest. |
 | View only | Input → View only | Mouse and keyboard no longer affect the Host. The wheel scrolls the local 1:1 view. Keys menu is disabled. |
 | Host blocks control | Host banner: click **Mouse & keyboard** off | Viewer toast "<Host> turned off remote control". Input shows View only, and Control is disabled with the reason. |
@@ -364,9 +380,9 @@ NAT traversal. To test NAT traversal:
 
 | Area | Gap | How it is checked today |
 |---|---|---|
-| End-to-end session | No automated test drives a real WebRTC connection between the UI and the engine. An earlier run used ad-hoc CDP scripts (WebView2 remote debugging plus headless Edge); they are not in the repo. | The §2 checklist |
+| End-to-end session | No automated test drives a real WebRTC connection between the UI and the engine. An earlier run used ad-hoc CDP scripts (WebView2 remote debugging plus headless Edge); they are not in the repo. The v3 proof was checked the same way: the host CLI plus headless Edge on its own page, where the right code streams video and a wrong code gets 401. | The §2 checklist |
 | React components | No component or DOM tests: Viewer phases, cover cards, reconnect logic in `onPhase`, `useFiles`, the clipboard echo guard. | §2.6–2.8 |
-| `rtc.ts` helpers | `toNorm`, `fromNorm`, `baseUrl`, `parseLink`, `linkQuality` have no assertions. They are pure and easy to add to `rtc.test.ts`. | Mouse mapping in §2.6 |
+| `rtc.ts` helpers | `toNorm`, `baseUrl`, `parseLink`, `linkQuality` have no assertions. They are pure and easy to add to `rtc.test.ts`. | Mouse mapping in §2.6 |
 | Tauri shell | No tests: commands, events, tray, window behavior. | §2.9 |
 | Engine against the real server | `relay_registers_and_answers` uses a stand-in server, and `server.test.js` uses fake hosts. Nothing runs the real engine against the real `server/`. | §2.4 and §3 |
 | Deploy | Caddy, the coturn configuration, `--denied-peer-ip`, cert renewal. | DEPLOY.md §5 `curl` checks, §2.5 |

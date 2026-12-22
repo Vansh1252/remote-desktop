@@ -13,9 +13,9 @@ basic viewer.
 ## Features
 
 **Sharing this PC**
-- A session code that changes every time you start sharing.
+- A session code that works once: a new one each time you start sharing and after every session.
 - An Accept/Decline prompt for each request (on by default), with a 30 s timeout.
-- An optional unattended-access password (at least 8 characters).
+- An optional unattended-access password (at least 12 characters).
 - A 60 s lockout after 5 wrong codes from one IP.
 - A red banner while someone is in control, with live toggles for mouse and keyboard, clipboard and
   file transfer, plus chat and Disconnect.
@@ -90,9 +90,12 @@ The CLI host doesn't ask for approval: anyone with the link controls the PC.
   sent at least every 2 s.
 
 **Security**
-- On the LAN, the code or password travels over plain HTTP. The video is still encrypted (DTLS-SRTP).
-- The connection server sees session codes and passwords, and relays the SDP. Run your own.
-- The unattended password and saved passwords are stored in plain text in the app's local storage.
+- The code or password never travels. The viewer proves it, bound to both sides' encryption keys, so
+  neither the LAN nor the connection server can read it or sit in the middle (docs/PROTOCOL.md §1.1).
+- Passwords are proven with a PAKE (SPAKE2): a recorded login can't be used to guess the password
+  offline; every guess is a live attempt, and the host locks out guessers (§1.2).
+- Saved passwords are sealed with Windows DPAPI, readable only by your Windows account.
+- The connection server still relays the SDP and sees who connects to which ID. Run your own.
 
 **Browser viewer**
 - LAN only, with video and input only.

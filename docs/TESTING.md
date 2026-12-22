@@ -109,8 +109,10 @@ framework.
 | `fromNorm` | A host cursor far outside 0..1 is clamped to the screen edge |
 | `addMsg` | The chat log keeps the last 500 messages, so a flooding peer can't grow memory without bound |
 | `fingerprints`, `authKey`, `offerProof`, `answerOk` | The PROTOCOL §1.1 vector (same bytes as `proof_vector` in signal.rs); an uppercase, wrong-length or non-string `mac`, or an answer without a fingerprint, is refused |
+| `pakeStart` | The PROTOCOL §1.2 vector with x fixed (same bytes as `pake_vector` in signal.rs): X, and the key from the host's Y (compared by the MAC it makes); a Y that isn't a group element is refused |
+| `codeOf` | A session code is 16 hex digits with or without the UI's spaces or dashes, normalized to lowercase; 15 digits or a phrase is a password |
 | `serverUrl` (http rule) | Plain `http://` only to localhost, private, link-local, 100.64/10, ULA or one-word hosts; `http://connect.example.com` and public IPs are refused |
-| `connect()` with a fake `RTCPeerConnection` | The URL carries `token=v3.<64 hex>`, never the code; an answer with no `mac`, a `mac` over other fingerprints, or one made with another secret fails as `intercepted`; `drain()` rejects when the session closes (Chromium's `pc.close()` fires no channel `close`, so a file transfer hung in "Sending"); a second mouse button pressed and released mid-drag reaches the host (it arrives as `pointermove`, and left used to stay held); in fullscreen, a key's keyup is sent even when focus moved into our own UI meanwhile |
+| `connect()` with a fake `RTCPeerConnection` | The URL carries `token=v3.<64 hex>` (or `pw2.<sid>.<64 hex>`), never the code; a code typed in groups still works; a resume token is proven like a code; an answer with no `mac`, a `mac` over other fingerprints, or one made with another secret fails as `intercepted`; against a stand-in host doing the §1.2 handshake: the right password gets through, a wrong one is `auth`, a man in the middle without it (answering anyway) is `intercepted`, a bad Y is `intercepted`, an older host's 400 is `auth`; `drain()` rejects when the session closes (Chromium's `pc.close()` fires no channel `close`, so a file transfer hung in "Sending"); a second mouse button pressed and released mid-drag reaches the host (it arrives as `pointermove`, and left used to stay held); in fullscreen, a key's keyup is sent even when focus moved into our own UI meanwhile |
 
 Not covered here: `toNorm`, `baseUrl`, `parseLink` and `linkQuality` have no
 assertions yet. See §4.
@@ -124,7 +126,7 @@ assertions yet. See §4.
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:LOCALAPPDATA\bin\NASM;$env:PATH"   # PowerShell
 # export PATH="$HOME/.cargo/bin:$LOCALAPPDATA/bin/NASM:$PATH"                     # Git Bash
 
-cargo test -p host --lib      # 26 tests, "test result: ok. 26 passed" (~15 s: PBKDF2 in debug builds)
+cargo test -p host --lib      # 30 tests, "test result: ok. 30 passed" (~15 s: PBKDF2 in debug builds)
 ```
 
 The first build compiles OpenH264 from C++. That needs VS 2022 Build Tools with the C++ workload
@@ -138,9 +140,12 @@ To run one test: `cargo test -p host --lib resume_tokens`.
 
 | Module | Test | What it covers |
 |---|---|---|
-| `signal.rs` | `secret_and_rate_limit` | Query decoding (`+`, `%2B`, `%27`); `validate_options` refuses a password under 12 characters, maps an empty one to none, and accepts plain `http://` servers only on this network (private, loopback, link-local, 100.64/10, ULA, one-word names); lockout after the 5th failure, lasting exactly 60 s from it; other IPs unaffected; failures spread over more than 60 s don't add up; an IPv6 /64 shares one budget |
+| `signal.rs` | `secret_and_rate_limit` | Query decoding (`+`, `%2B`, `%27`); `validate_options` refuses a password under 12 characters or shaped like a session code, maps an empty one to none, and accepts plain `http://` servers only on this network (private, loopback, link-local, 100.64/10, ULA, one-word names); lockout after the 5th failure, lasting exactly 60 s from it; other IPs unaffected; failures spread over more than 60 s don't add up; an IPv6 /64 shares one budget |
 | `signal.rs` | `proof_vector` | The PROTOCOL §1.1 vector, byte for byte the same as `rtc.test.ts`: fingerprint normalisation, proof and answer `mac`; a proof fails for another name, other fingerprints, another secret, the raw secret, a truncated or non-ASCII proof. Why: the two sides must derive identical bytes, and a relay must not be able to swap fingerprints or rename the viewer |
-| `signal.rs` | `password_guessing_from_many_ips_pauses_passwords` | 20 wrong proofs from 20 IPs: then the right password gets 429 too (no oracle) while the session code still works; the host user is told once at 5 and once at 20 (`WrongSecrets`) |
+| `signal.rs` | `pake_vector` | The PROTOCOL §1.2 vector with x and y fixed, byte for byte the same as `rtc.test.ts`: M and N from their labels, X, Y, the key; a wrong password gets another key; a bad or non-point X is refused |
+| `signal.rs` | `password_logins` | Whole two-step logins through `handle_offer`: the right password gets through, a wrong one or an unknown handshake is 401, a PBKDF2 (`v3.`) proof of the password is refused, a handshake works once, no password set still answers step 1 and then fails; handshakes expire after 60 s and at most 64 are kept |
+| `signal.rs` | `new_code_retires_the_old_one` | After `new_code()` the old code gets 401 and the new one (16 hex digits) works |
+| `signal.rs` | `password_guessing_from_many_ips_pauses_passwords` | 20 wrong password logins from 20 IPs: then the right password gets 429 too (no oracle) while the session code still works; the host user is told once at 5 and once at 20 (`WrongSecrets`) |
 | `signal.rs` | `http_withstands_idle_slow_and_big_clients` | Raw sockets on 127.0.0.1: connection caps, 408 for idle and slow clients, 413 / 431 / 411, and GET /, OPTIONS, 401 and `100-continue` still work |
 | `signal.rs` | `resume_tokens` | Proved with the token's key: valid while live; an offer alone doesn't use it up; `consume` makes it single-use; a second `consume` fails; expired 60 s after its session ended; revoked; still valid within the grace; `clear` |
 | `signal.rs` | `port_fallback` | Port 18100 held → binds one of the next 9 |
@@ -156,6 +161,7 @@ To run one test: `cargo test -p host --lib resume_tokens`.
 | `relay.rs` | `identity_round_trip` | Save and load per server; forgetting one keeps the others; no `.tmp` file left behind |
 | `relay.rs` | `ice_mapping` | `urls` as a string or an array; TURN without credentials, non-ICE URLs and junk are dropped |
 | `relay.rs` | `relay_registers_and_answers` | Against a stand-in WebSocket server: `register` with null/null, `registered` saves the identity and goes `online`; a wrong-proof offer answers 401 and a bad-IP offer answers 400, each with its `sid` |
+| `vault.rs` | `seal_round_trip` | DPAPI: a sealed password doesn't contain it, seals differently each time, unseals back; plain text passes through; damaged or tampered blobs are refused |
 | `files.rs` | `filenames` | Path traversal, Windows-illegal characters, reserved names (also `COM¹`), dots and spaces, control and bidi characters; `create_unique` gives `a (1).txt`, `a (2).txt`, and `.env (1)`; `.lnk`/`.url`/`desktop.ini` get `.txt`; the Mark-of-the-Web stream; the 1 GiB free-space rule |
 | `files.rs` | `hostile_names_stay_plain_files_in_dir` | ~36 hostile names (`../x`, `C:\Windows\x.dll`, `\\?\C:\x`, `CON`, `a::$DATA`, RLO, 300×`é`…) each end up as a plain file directly in the target folder |
 | `discovery.rs` | `discovery_reply` | Parses a reply; rejects the probe itself and an out-of-range port |

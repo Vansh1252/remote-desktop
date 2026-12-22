@@ -162,7 +162,7 @@ export default function Viewer(props: {
     cur.current = null; placeCursor();
     let s: Session | null = null; // set right below; rtc reports 'connecting' before connect() returns
     s = connect({
-      video: video.current!, stage: stage.current!, code: attempt.resume ?? code, name: myName,
+      video: video.current!, stage: stage.current!, code: attempt.resume ?? code, resume: !!attempt.resume, name: myName,
       to: byId ? { kind: 'id', id: address, server } : { kind: 'lan', address },
       onState: (p, f) => onPhase(p, f, s),
       onStats: st => onStats(st, s),
@@ -181,7 +181,9 @@ export default function Viewer(props: {
     const t = setTimeout(() => setAttempt(a => ({ n: a.n + 1, resume: resume.current })), RETRY_BASE_MS * 2 ** (retry - 1));
     return () => clearTimeout(t);
   }, [retry, phase]);
-  const reconnect = () => { setRetry(0); setAttempt(a => ({ n: a.n + 1, resume: null })); };
+  // The resume token first: the session code is spent once a session it let in connected (§1). If the host no
+  // longer takes the token, onPhase falls back to the code (or password).
+  const reconnect = () => { setRetry(0); setAttempt(a => ({ n: a.n + 1, resume: resume.current })); };
   const retryNow = () => setAttempt(a => ({ n: a.n + 1, resume: resume.current }));
   const stopRetrying = () => setRetry(0);
 
@@ -318,7 +320,7 @@ export default function Viewer(props: {
 
   const failText = (f: Failure | null): [string, string] => {
     switch (f?.kind) {
-      case 'auth': return ['Wrong code or password', `Check the session code shown on ${label} and connect again. Both PCs need the same RemoteDesk version.`];
+      case 'auth': return ['Wrong code or password', `Check the session code or password for ${label}. A session code works once: ${label} shows a new one after each session. Both PCs need the same RemoteDesk version.`];
       case 'intercepted': return ['Connection not trusted', `The reply didn't prove it came from ${label}: something between the two PCs may be intercepting it, or ${label} runs an older RemoteDesk. Not connected.`];
       case 'declined': return [`${label} didn't accept`, `The request was declined, or nobody answered within ${APPROVAL_S} seconds.`];
       case 'locked': return ['Too many wrong attempts', `${label} is blocking new attempts from this PC for a minute. Try again after that.`];

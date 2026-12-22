@@ -43,7 +43,7 @@ fn status(h: Option<&Host>) -> HostStatus {
     match h {
         Some(h) => HostStatus {
             hosting: true,
-            token: h.token.clone(),
+            token: h.token(),
             addresses: h.addresses.clone(),
             port: h.port,
             device_name: h.options().device_name,
@@ -78,9 +78,16 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
 }
 
+/// The UI keeps the unattended password sealed (`seal`); the engine needs it in the clear.
+fn opened(mut opts: HostOptions) -> Result<HostOptions, String> {
+    opts.password = opts.password.as_deref().map(host::unseal).transpose()?;
+    Ok(opts)
+}
+
 #[tauri::command]
 async fn start_hosting(app: AppHandle, opts: HostOptions) -> Result<HostStatus, String> {
     blocking(move || {
+        let opts = opened(opts)?;
         let state = app.state::<AppState>();
         if let Some(h) = &*lock(&state.host) {
             h.update_options(opts)?;
@@ -114,6 +121,7 @@ async fn start_hosting(app: AppHandle, opts: HostOptions) -> Result<HostStatus, 
 
 #[tauri::command]
 fn update_host_options(state: State<AppState>, opts: HostOptions) -> Result<(), String> {
+    let opts = opened(opts)?;
     match &*lock(&state.host) {
         Some(h) => h.update_options(opts),
         None => host::validate_options(opts).map(drop),
@@ -174,6 +182,17 @@ fn send_chat(state: State<AppState>, text: String) {
 #[tauri::command]
 async fn discover() -> Vec<Peer> {
     tauri::async_runtime::spawn_blocking(|| host::discover(host::DISCOVER_TIMEOUT)).await.unwrap_or_default()
+}
+
+/// Passwords the UI saves (localStorage) go through these: DPAPI, see host::seal.
+#[tauri::command]
+fn seal(text: String) -> Result<String, String> {
+    host::seal(&text)
+}
+
+#[tauri::command]
+fn unseal(text: String) -> Result<String, String> {
+    host::unseal(&text)
 }
 
 #[tauri::command]
@@ -320,6 +339,8 @@ pub fn run() {
             send_chat,
             discover,
             device_name,
+            seal,
+            unseal,
             clipboard_read,
             clipboard_write,
             save_screenshot,

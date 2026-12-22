@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { baseUrl, classify, fmtId } from '../rtc';
+import { seal } from '../api';
 import { uid, type Device } from './lib';
 import { ConfirmButton, Icon, SecretInput } from './ui';
 
@@ -71,13 +72,18 @@ function Editor({ device, isNew, onSave, onDelete, onCancel }: {
   device: Device; isNew: boolean; onSave: (d: Device) => void; onDelete: () => void; onCancel: () => void;
 }) {
   const [d, setD] = useState({ ...device, address: fmtId(device.address) });
+  // The saved password stays sealed: never shown, only kept, replaced or forgotten.
+  const [pw, setPw] = useState('');
+  const [keep, setKeep] = useState(!!device.secret);
   const [error, setError] = useState('');
   const set = (p: Partial<Device>) => { setD(x => ({ ...x, ...p })); setError(''); };
-  const submit = (e: FormEvent) => {
+  const submit = async (e: FormEvent) => {
     e.preventDefault();
     const name = d.name.trim(), { kind, address } = classify(d.address);
     if (kind === 'lan') try { baseUrl(address); } catch { return setError(`"${address}" isn't a valid ID or address.`); }
-    onSave({ ...d, name: name || fmtId(address), address, secret: d.secret || undefined, notes: d.notes?.trim() || undefined });
+    let secret = keep ? device.secret : undefined;
+    if (pw) try { secret = await seal(pw); } catch (err) { return setError(`Couldn't save the password: ${err}`); }
+    onSave({ ...d, name: name || fmtId(address), address, secret, notes: d.notes?.trim() || undefined });
   };
   return (
     <form className="card editor" onSubmit={submit} onKeyDown={e => e.key === 'Escape' && onCancel()} aria-labelledby="ed-title">
@@ -93,7 +99,9 @@ function Editor({ device, isNew, onSave, onDelete, onCancel }: {
         </div>
         <div className="field">
           <label htmlFor="ed-pw">Password <span className="muted">(optional)</span></label>
-          <SecretInput id="ed-pw" value={d.secret ?? ''} onChange={v => set({ secret: v })} />
+          <SecretInput id="ed-pw" value={pw} onChange={v => { setPw(v); setError(''); }}
+            placeholder={keep ? 'Saved (type to replace)' : undefined} />
+          {keep && <button type="button" className="btn btn-quiet btn-sm" onClick={() => setKeep(false)}>Forget saved password</button>}
         </div>
         <label className="check">
           <input type="checkbox" checked={d.favorite} onChange={e => set({ favorite: e.target.checked })} />Favorite

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useEffectEvent, useState } from 'react';
 import {
-  deviceName, disconnectViewer, errText, hostStatus, onHostEvent, openFolder, respondRequest, sendChat, setPermissions,
-  startHosting, stopHosting, updateHostOptions, type HostEvent, type HostStatus,
+  deviceName, disconnectViewer, errText, hostStatus, isSealed, onHostEvent, openFolder, respondRequest, seal, sendChat,
+  setPermissions, startHosting, stopHosting, unseal, updateHostOptions, type HostEvent, type HostStatus,
 } from './api';
 import { baseUrl, classify, fmtId } from './rtc';
 import Viewer from './Viewer';
@@ -109,6 +109,13 @@ export default function App() {
 
   // First run: default device name from the OS, then optional auto-start. Reads the settings as loaded.
   const firstRun = useEffectEvent(async () => {
+    // Older versions saved passwords in plain text: seal them now.
+    const pw = settings.password;
+    if (pw && !isSealed(pw)) seal(pw).then(p => setSettings(s => (s.password === pw ? { ...s, password: p } : s)), () => {});
+    for (const d of book) {
+      const plain = d.secret;
+      if (plain && !isSealed(plain)) seal(plain).then(p => setBook(b => b.map(x => (x.secret === plain ? { ...x, secret: p } : x))), () => {});
+    }
     let n = settings.deviceName;
     if (!n) {
       n = await deviceName().catch(() => '');
@@ -139,6 +146,7 @@ export default function App() {
       await updateHostOptions(hostOpts(next, status?.device_name));
       refresh();
     }
+    if (patch.password) next.password = await seal(patch.password); // the engine took it in the clear; we keep it sealed
     setSettings(next);
   };
 
@@ -169,8 +177,9 @@ export default function App() {
   // Saved password → connect now; otherwise open Connect with the address filled and the code field focused.
   const openDevice = (address: string, deviceLabel?: string) => {
     const d = book.find(x => x.address === address);
-    if (d?.secret) { const err = connect({ address, code: d.secret, name: d.name }); if (err) toast({ text: err, tone: 'error' }); }
-    else goConnect({ address, code: '', name: deviceLabel ?? d?.name });
+    if (d?.secret) {
+      unseal(d.secret).then(code => { const err = connect({ address, code, name: d.name }); if (err) toast({ text: err, tone: 'error' }); }, fail);
+    } else goConnect({ address, code: '', name: deviceLabel ?? d?.name });
   };
   const addDevice = (d: { name: string; address: string }) => {
     if (book.some(x => x.address === d.address)) return toast({ text: `${fmtId(d.address)} is already in your address book` });

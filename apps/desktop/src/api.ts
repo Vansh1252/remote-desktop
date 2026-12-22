@@ -45,6 +45,10 @@ export const setPermissions = (perms: Perms) => invoke<void>('set_permissions', 
 export const sendChat = (text: string) => invoke<void>('send_chat', { text });
 export const discover = () => invoke<Peer[]>('discover');
 export const deviceName = () => invoke<string>('device_name');
+// Saved passwords at rest: DPAPI-sealed ("dpapi:…"), readable only by this Windows account. unseal passes plain text through.
+export const seal = (text: string) => invoke<string>('seal', { text });
+export const unseal = (text: string) => invoke<string>('unseal', { text });
+export const isSealed = (s: string) => s.startsWith('dpapi:');
 export const clipboardRead = (since: number | null) => invoke<Clip>('clipboard_read', { since });
 export const clipboardWrite = (text: string) => invoke<void>('clipboard_write', { text });
 // Raw bytes as the invoke body: no base64, no JSON.

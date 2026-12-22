@@ -4,8 +4,7 @@ import { DEFAULT_PORT, type HostOptions, type Peer, type Quality } from '../api.
 
 export type Page = 'home' | 'connect' | 'book' | 'history' | 'settings';
 export type Theme = 'dark' | 'light' | 'system';
-// ponytail: unattended password + saved device passwords live in localStorage (plain text, per-user profile).
-// Move to the OS keychain via a Tauri command if this ever leaves trusted single-user PCs.
+// password and Device.secret are stored sealed (api.ts seal: DPAPI), never in plain text.
 // server: connection server base URL, already normalized by serverUrl(); '' = internet off.
 // quality: 'auto' = Balanced on the LAN, Fastest over the internet (by ID).
 export type Settings = {

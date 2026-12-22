@@ -1,6 +1,7 @@
 // Framework-free WebRTC viewer: video in, input + control messages over the 'input' data channel.
 // Wire protocol: docs/PROTOCOL.md §1 and §3; internet (by device ID) via the connection server, §5. v1 hosts (no `hello`) still get video + input.
 // '.ts' extension: rtc.test.ts runs this file directly in node.
+import { ristretto255 } from '@noble/curves/ed25519.js';
 import { DEFAULT_PORT, MAX_CHAT, QUALITIES, type Perms, type Quality } from './api.ts';
 
 const WAITING_AFTER_MS = 800; // an answer slower than this means the host user is being asked
@@ -171,9 +172,18 @@ export async function readCapped(r: Response, max: number): Promise<string> {
 // ---- Proof of the secret (docs/PROTOCOL.md §1.1) ----
 // The code/password never goes on the wire: whoever relays the SDP (the LAN, the connection server) could read it
 // and could swap the DTLS fingerprints to sit in the middle. Instead both sides MAC the fingerprints with a key
-// derived from the secret, so a swapped fingerprint or a missing secret fails the check.
+// that only holders of the secret get, so a swapped fingerprint or a missing secret fails the check.
+// Session code: key = PBKDF2(code). Password: key from a PAKE (§1.2, below).
 const enc = new TextEncoder();
-const hex = (b: ArrayBuffer) => Array.from(new Uint8Array(b), x => x.toString(16).padStart(2, '0')).join('');
+const hex = (b: ArrayBuffer | Uint8Array) => Array.from(new Uint8Array(b), x => x.toString(16).padStart(2, '0')).join('');
+export const unhex = (h: string) => new Uint8Array((h.match(/../g) ?? []).map(x => parseInt(x, 16)));
+
+// The Connect box takes a session code or a password. A code is 16 hex digits (shown in groups of 4); the host
+// refuses passwords that look like one (validate_options). Returns the code normalized, or null for a password.
+export function codeOf(s: string): string | null {
+  const c = s.replace(/[\s-]/g, '').toLowerCase();
+  return /^[0-9a-f]{16}$/.test(c) ? c : null;
+}
 
 // Every a=fingerprint value, lowercased, sorted, deduped, '\n'-joined. '' = none (refused by both sides).
 export function fingerprints(sdp: string): string {
@@ -188,11 +198,11 @@ export async function authKey(secret: string): Promise<CryptoKey> {
     base, { name: 'HMAC', hash: 'SHA-256', length: 256 }, false, ['sign', 'verify']);
 }
 
-// Sent as the `token` query param in place of the secret.
-export async function offerProof(k: CryptoKey, offerSdp: string, name: string): Promise<string> {
+// Sent as the `token` query param in place of the secret: `prefix` says which key (v3. = code / resume token).
+export async function offerProof(k: CryptoKey, offerSdp: string, name: string, prefix = 'v3.'): Promise<string> {
   const fp = fingerprints(offerSdp);
   if (!fp) throw new Error('the offer has no DTLS fingerprint');
-  return 'v3.' + hex(await crypto.subtle.sign('HMAC', k, enc.encode(`rd3|offer|${fp}|${name}`)));
+  return prefix + hex(await crypto.subtle.sign('HMAC', k, enc.encode(`rd3|offer|${fp}|${name}`)));
 }
 
 // What the host puts in the answer's `mac` (only the tests compute it here).
@@ -206,6 +216,46 @@ export async function answerOk(k: CryptoKey, offerSdp: string, answer: { sdp?: u
   if (typeof sdp !== 'string' || typeof mac !== 'string' || !/^[0-9a-f]{64}$/.test(mac) || !fingerprints(sdp)) return false;
   const sig = new Uint8Array(mac.match(/../g)!.map(h => parseInt(h, 16)));
   return crypto.subtle.verify('HMAC', k, sig, enc.encode(`rd3|answer|${fingerprints(offerSdp)}|${fingerprints(sdp)}`));
+}
+
+// ---- Password handshake (§1.2): SPAKE2 over ristretto255. Mirrors host/src/signal.rs. ----
+// A password is human-chosen: a MAC keyed by PBKDF2(password) could be cracked from a recording, as fast as the
+// recorder can hash. Here the key comes from a Diffie-Hellman exchange blinded by the password, so a recording gives
+// nothing to test guesses against, and each guess costs a live attempt the host counts.
+const RP = ristretto255.Point;
+type RPoint = InstanceType<typeof RP>;
+// M and N: from_uniform_bytes(SHA-512("remotedesk spake2 M" / "...N")); host test pake_vector checks the derivation.
+export const SPAKE_M = RP.fromHex('fca7e0ccdff66d025046d06c7608fcaaa8a20d172d3b0f94ea1a1e97cc1cb92e');
+export const SPAKE_N = RP.fromHex('f0767ddecfc82f7330dc7326ee0aa17c97155f2e5cd49c88f3b450a474e5cf51');
+const le32 = (n: bigint) => Uint8Array.from({ length: 32 }, (_, i) => Number((n >> BigInt(8 * i)) & 255n));
+const digest = async (alg: string, ...parts: Uint8Array[]) => {
+  const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  parts.reduce((at, p) => (all.set(p, at), at + p.length), 0);
+  return new Uint8Array(await crypto.subtle.digest(alg, all));
+};
+// 64 bytes, little-endian, mod the group order (as Scalar::from_bytes_mod_order_wide).
+export const wideScalar = (b: Uint8Array) => b.reduceRight((n, x) => (n << 8n) | BigInt(x), 0n) % RP.Fn.ORDER;
+export const pwScalar = async (password: string) => wideScalar(await digest('SHA-512', enc.encode('rd4|pw|' + password)));
+
+// The key both sides derive. Every field is 32 bytes, so plain concatenation is unambiguous.
+export async function pakeKeyBytes(X: Uint8Array, Y: Uint8Array, Z: RPoint, w: bigint): Promise<Uint8Array> {
+  if (Z.is0()) throw new Error('bad handshake');
+  return digest('SHA-256', enc.encode('rd4|key|'), X, Y, Z.toBytes(), le32(w));
+}
+
+// Our half: X (hex) to send, then the HMAC key from the host's Y. `x` is random; tests fix it.
+export async function pakeStart(password: string, x = wideScalar(crypto.getRandomValues(new Uint8Array(64)))) {
+  const w = await pwScalar(password);
+  const X = RP.BASE.multiply(x).add(SPAKE_M.multiply(w)).toBytes();
+  return {
+    X: hex(X),
+    async finish(yHex: string): Promise<CryptoKey> {
+      if (!/^[0-9a-f]{64}$/.test(yHex)) throw new Error('bad handshake');
+      const Y = unhex(yHex), Z = RP.fromBytes(Y).subtract(SPAKE_N.multiply(w)).multiply(x); // fromBytes throws on a non-point
+      const k = await pakeKeyBytes(X, Y, Z, w);
+      return crypto.subtle.importKey('raw', k as Uint8Array<ArrayBuffer>, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+    },
+  };
 }
 
 // A pasted share link "http://host:port/?token=abc" -> { address: "host:port", code: "abc" }, else null.
@@ -224,6 +274,8 @@ type Opts = {
   stage: HTMLElement;
   to: Endpoint;
   code: string;
+  /** `code` is a resume token (hello.resume): proven like a session code, whatever its shape. */
+  resume?: boolean;
   name: string;
   onState: (p: Phase, f?: Failure) => void;
   onStats: (s: Stats) => void;
@@ -308,14 +360,58 @@ export function connect(o: Opts): Session {
   // Remote pc.close() aborts SCTP right away while ICE still looks fine: that's the host ending the session.
   dc.onclose = () => { if (pc.connectionState === 'connected') fail({ kind: 'ended' }); };
 
+  const internet = o.to.kind === 'id';
+  // POST to the host's /offer, directly or through the server: the reply's text, or the Failure its status means.
+  // `waiting`: show "waiting for the host user" once it takes a while (an approval).
+  const post = async (url: string, sdp: string, waiting: boolean): Promise<string> => {
+    const fc = new AbortController();
+    signal.addEventListener('abort', () => fc.abort());
+    const waitT = waiting ? setTimeout(() => state('waiting'), WAITING_AFTER_MS) : undefined;
+    const killT = setTimeout(() => fc.abort(), ANSWER_TIMEOUT_MS[o.to.kind]);
+    let r: Response, body: string;
+    try {
+      r = await fetch(url, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'offer', sdp }), signal: fc.signal,
+      });
+      body = await readCapped(r, MAX_REPLY); // still under killT: headers then a stalled body must not hang us
+    } catch {
+      throw { kind: 'unreachable' } satisfies Failure;
+    } finally { clearTimeout(waitT); clearTimeout(killT); }
+    if (r.status === 401) throw { kind: 'auth' } satisfies Failure;
+    if (r.status === 403) throw { kind: 'declined' } satisfies Failure;
+    if (r.status === 429) throw { kind: 'locked' } satisfies Failure;
+    if (internet && r.status === 404) throw { kind: 'offline' } satisfies Failure;
+    if (internet && r.status === 504) throw { kind: 'timeout' } satisfies Failure;
+    if (!r.ok) throw { kind: 'other', detail: `${r.status} ${r.statusText} ${body.slice(0, 200)}`.trim() } satisfies Failure;
+    return body;
+  };
+  // Password, step 1 (§1.2): swap X for the host's Y. The key it yields proves the offer like a code's key does.
+  const pakeLogin = async (base: string) => {
+    const p = await pakeStart(o.code);
+    let r: unknown;
+    try {
+      r = JSON.parse(await post(`${base}/offer?token=pw1.${p.X}`, '', false));
+    } catch (e) {
+      // A host without the handshake (an older version) refuses step 1 as a bad offer.
+      throw isObj(e) && e.kind === 'other' ? ({ kind: 'auth' } satisfies Failure) : e;
+    }
+    // Anything else here is someone in between: the real host always sends a valid Y.
+    if (!isObj(r) || !isStr(r.pake) || !isStr(r.sid) || !/^[0-9a-f]{16}$/.test(r.sid)) throw { kind: 'intercepted' } satisfies Failure;
+    const key = await p.finish(r.pake).catch(() => { throw { kind: 'intercepted' } satisfies Failure; });
+    return { key, prefix: `pw2.${r.sid}.` };
+  };
+
   state('connecting');
   (async () => {
     try {
-      const { to } = o, internet = to.kind === 'id';
-      const base = internet ? `${to.server}/d/${to.id}` : baseUrl(to.address);
-      const keyP = authKey(o.code); // PBKDF2 runs while ICE gathers
-      keyP.catch(() => {}); // awaited below; don't report it unhandled if we fail first
-      if (internet) {
+      const { to } = o;
+      const base = to.kind === 'id' ? `${to.server}/d/${to.id}` : baseUrl(to.address);
+      // Runs while ICE gathers: a session code's PBKDF2, or a password's handshake step 1.
+      const code = o.resume ? o.code : codeOf(o.code);
+      const authP = code ? authKey(code).then(key => ({ key, prefix: 'v3.' })) : pakeLogin(base);
+      authP.catch(() => {}); // awaited below; don't report it unhandled if we fail first
+      if (to.kind === 'id') {
         // STUN/TURN credentials are short-lived, so fetch them per attempt. Gathering hasn't started yet
         // (no local description), so setConfiguration still applies to this connection.
         let iceServers: RTCIceServer[];
@@ -336,31 +432,11 @@ export function connect(o: Opts): Session {
         pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); res(); } });
       });
       if (signal.aborted) return;
-      const offerSdp = pc.localDescription!.sdp, key = await keyP;
-      let url = base + '/offer?token=' + encodeURIComponent(await offerProof(key, offerSdp, o.name));
+      const offerSdp = pc.localDescription!.sdp, { key, prefix } = await authP;
+      let url = base + '/offer?token=' + encodeURIComponent(await offerProof(key, offerSdp, o.name, prefix));
       if (o.name) url += '&name=' + encodeURIComponent(o.name);
       if (signal.aborted) return;
-      const fc = new AbortController();
-      signal.addEventListener('abort', () => fc.abort());
-      const waitT = setTimeout(() => state('waiting'), WAITING_AFTER_MS);
-      const killT = setTimeout(() => fc.abort(), ANSWER_TIMEOUT_MS[to.kind]);
-      let r: Response, body: string;
-      try {
-        r = await fetch(url, {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ type: 'offer', sdp: offerSdp }), signal: fc.signal,
-        });
-        body = await readCapped(r, MAX_REPLY); // still under killT: headers then a stalled body must not hang us
-      } catch {
-        throw { kind: 'unreachable' } satisfies Failure;
-      } finally { clearTimeout(waitT); clearTimeout(killT); }
-      if (r.status === 401) throw { kind: 'auth' } satisfies Failure;
-      if (r.status === 403) throw { kind: 'declined' } satisfies Failure;
-      if (r.status === 429) throw { kind: 'locked' } satisfies Failure;
-      if (internet && r.status === 404) throw { kind: 'offline' } satisfies Failure;
-      if (internet && r.status === 504) throw { kind: 'timeout' } satisfies Failure;
-      if (!r.ok) throw { kind: 'other', detail: `${r.status} ${r.statusText} ${body.slice(0, 200)}`.trim() } satisfies Failure;
-      const ans = JSON.parse(body);
+      const ans = JSON.parse(await post(url, offerSdp, true));
       // Never fall back to an unproven answer: a man in the middle would simply leave the mac out.
       if (!isObj(ans) || !(await answerOk(key, offerSdp, ans))) throw { kind: 'intercepted' } satisfies Failure;
       if (signal.aborted) return;

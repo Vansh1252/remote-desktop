@@ -4,6 +4,7 @@ mod files;
 mod input;
 mod relay;
 mod signal;
+mod vault;
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -40,6 +41,7 @@ use webrtc::rtp_transceiver::RtpSender;
 pub use discovery::discover;
 pub use files::received_dir;
 use files::{Incoming, create_unique, file_done, sanitize};
+pub use vault::{seal, unseal};
 use input::Rect;
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -258,10 +260,11 @@ struct Pending {
 }
 
 struct Shared {
-    /// The session code's proof key (signal::auth_key); the code itself is never compared.
-    code_key: ring::hmac::Key,
-    /// The unattended password's key, cached per password (deriving it costs ~100k HMACs).
-    pw_key: Mutex<Option<(String, ring::hmac::Key)>>,
+    /// The session code and its proof key (signal::auth_key); the code itself is never compared.
+    /// A new one after each session it let in (`new_code`).
+    code: Mutex<(String, ring::hmac::Key)>,
+    /// Password logins between their two requests (PROTOCOL.md §1.2).
+    pakes: Mutex<signal::Pakes>,
     port: u16,
     opts: Mutex<HostOptions>,
     perms: Mutex<Perms>,
@@ -278,8 +281,8 @@ struct Shared {
 impl Shared {
     fn new(token: String, port: u16, opts: HostOptions, perms: Perms, on_event: Box<dyn Fn(HostEvent) + Send + Sync>, input: mpsc::Sender<(input::Msg, Rect)>) -> Self {
         Shared {
-            code_key: signal::auth_key(&token),
-            pw_key: Mutex::default(),
+            code: Mutex::new((token.clone(), signal::auth_key(&token))),
+            pakes: Mutex::default(),
             port,
             opts: Mutex::new(opts),
             perms: Mutex::new(perms),
@@ -298,12 +301,12 @@ impl Shared {
         (self.on_event)(ev)
     }
 
-    fn password_key(&self, password: &str) -> ring::hmac::Key {
-        let mut c = self.pw_key.lock().unwrap();
-        match &*c {
-            Some((p, k)) if p == password => k.clone(),
-            _ => c.insert((password.to_owned(), signal::auth_key(password))).1.clone(),
-        }
+    /// A fresh session code: the old one let someone in and is used up. Resume tokens still cover
+    /// that viewer's reconnects. The key is derived outside the lock (~100k HMACs).
+    fn new_code(&self) {
+        let token = new_token();
+        let key = signal::auth_key(&token);
+        *self.code.lock().unwrap() = (token, key);
     }
 
     fn live(&self) -> Option<Arc<Live>> {
@@ -350,6 +353,8 @@ struct Live {
     resume: String,
     /// The resume token this session was accepted with, used up when it connects.
     resumed_with: Option<String>,
+    /// Accepted with the session code: once connected, the code is replaced.
+    by_code: bool,
 }
 
 impl Live {
@@ -372,6 +377,7 @@ impl Live {
             last_clip: Mutex::default(),
             resume: format!("{:032x}", rand::random::<u128>()),
             resumed_with: None,
+            by_code: false,
         }
     }
 
@@ -416,8 +422,20 @@ impl Drop for Guard {
     }
 }
 
-/// Unattended passwords skip approval, and whoever relays a proof (§1.1) can guess at it offline.
+/// Unattended passwords skip approval. Guessing one takes a live, rate-limited attempt per guess
+/// (the PAKE, §1.2), but people pick guessable ones, so make the space bigger anyway.
 pub const MIN_PASSWORD: usize = 12;
+
+fn new_token() -> String {
+    format!("{:016x}", rand::random::<u64>())
+}
+
+/// Like a session code: 16 hex digits, ignoring spaces and dashes (how the UI groups it). The
+/// viewer tells the two apart by this (rtc.ts isSessionCode), so a password mustn't look like one.
+fn looks_like_code(s: &str) -> bool {
+    let v: Vec<char> = s.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+    v.len() == 16 && v.iter().all(char::is_ascii_hexdigit)
+}
 
 /// Normalizes options (empty password/server = none, blank name = this PC's, no trailing `/` on the
 /// server) and rejects passwords under MIN_PASSWORD characters and servers that aren't http(s) URLs.
@@ -426,6 +444,9 @@ pub fn validate_options(mut opts: HostOptions) -> Result<HostOptions, String> {
     opts.password = opts.password.filter(|p| !p.is_empty());
     if opts.password.as_ref().is_some_and(|p| p.chars().count() < MIN_PASSWORD) {
         return Err(format!("password must be at least {MIN_PASSWORD} characters"));
+    }
+    if opts.password.as_deref().is_some_and(looks_like_code) {
+        return Err("password can't look like a session code (16 letters a-f and digits)".into());
     }
     opts.server = opts.server.map(|s| s.trim().trim_end_matches('/').to_owned()).filter(|s| !s.is_empty());
     if let Some(s) = &opts.server {
@@ -795,8 +816,8 @@ fn cursor_msg((pos, r): CursorKey, shape: &str) -> Value {
 /// Answers one viewer offer and starts streaming once connected. Returns the answer JSON.
 /// ponytail: one viewer at a time, a newly connected one replaces the previous one; multi-viewer needs a session map.
 /// `ice` is empty on the LAN, else the STUN/TURN servers the connection server handed out.
-/// `resumed` is the resume token the offer was accepted with, if any.
-async fn answer(sh: Arc<Shared>, offer: &str, viewer: ApprovalRequest, resumed: Option<String>, ice: Vec<RTCIceServer>) -> Res<RTCSessionDescription> {
+/// `resumed` is the resume token the offer was accepted with, if any; `by_code`, whether it was the session code.
+async fn answer(sh: Arc<Shared>, offer: &str, viewer: ApprovalRequest, resumed: Option<String>, by_code: bool, ice: Vec<RTCIceServer>) -> Res<RTCSessionDescription> {
     let offer: RTCSessionDescription = serde_json::from_str(offer)?;
 
     let codec = RTCRtpCodec {
@@ -817,7 +838,7 @@ async fn answer(sh: Arc<Shared>, offer: &str, viewer: ApprovalRequest, resumed: 
     let registry = register_default_interceptors(Registry::new(), &mut media)?
         .with(Slot::from(FEEDBACK_SLOT), ViewerFeedback::default());
 
-    let live = Arc::new(Live { resumed_with: resumed, ..Live::new(viewer, capture::primary_index()) });
+    let live = Arc::new(Live { resumed_with: resumed, by_code, ..Live::new(viewer, capture::primary_index()) });
     let (gathered, mut gathered_rx) = tmpsc::channel(1);
     let (up, up_rx) = tmpsc::channel(4);
     let handler = Handler { gathered, up, sh: sh.clone(), live: live.clone() };
@@ -908,6 +929,11 @@ async fn stream_session(
     kicked.as_mut().enable();
     *sh.session.lock().unwrap() = Some(live.clone());
     sh.resumes.lock().unwrap().add(&live.resume);
+    // A session code lets one viewer in, then it's spent: a code seen over someone's shoulder, or
+    // left in a chat, is no good later. (Before Connected, which makes the UI show the new one.)
+    if live.by_code {
+        sh.new_code();
+    }
     let guard = Guard(sh.clone(), live.clone());
     sh.emit(HostEvent::Connected { name: live.name.clone(), ip: live.ip.clone(), via: live.via });
 
@@ -1000,7 +1026,6 @@ async fn stream_session(
 /// A running host: HTTP signaling on `port`, LAN discovery on 8081, the connection server link when
 /// `server` is set, one remote viewer at a time. Dropping it stops everything.
 pub struct Host {
-    pub token: String,
     pub port: u16,
     pub addresses: Vec<String>,
     sh: Arc<Shared>,
@@ -1020,7 +1045,7 @@ impl Host {
         #[cfg(windows)]
         let _ = enigo::set_dpi_awareness(); // pixel-exact absolute moves at 125%/150% scaling
         let (listener, port) = signal::bind_http(port)?;
-        let token = format!("{:016x}", rand::random::<u64>());
+        let token = new_token();
 
         let (input_tx, input_rx) = mpsc::channel::<(input::Msg, Rect)>();
         std::thread::spawn(move || {
@@ -1034,7 +1059,7 @@ impl Host {
         });
 
         let relay_server = opts.server.clone();
-        let sh = Arc::new(Shared::new(token.clone(), port, opts, perms, Box::new(on_event), input_tx));
+        let sh = Arc::new(Shared::new(token, port, opts, perms, Box::new(on_event), input_tx));
         let stop = Arc::new(AtomicBool::new(false));
         let rt = tokio::runtime::Runtime::new().map_err(|e| format!("tokio runtime: {e}"))?;
         let (s, h, st) = (sh.clone(), rt.handle().clone(), stop.clone());
@@ -1048,9 +1073,14 @@ impl Host {
         }
         // Empty when the PC has no LAN address: the UI says so rather than showing a fake one.
         let addresses: Vec<String> = discovery::local_ipv4().iter().map(|ip| ip.to_string()).collect();
-        let host = Host { token, port, addresses, sh, stop, threads, rt: Some(rt), relay: Mutex::default() };
+        let host = Host { port, addresses, sh, stop, threads, rt: Some(rt), relay: Mutex::default() };
         host.restart_relay(relay_server);
         Ok(host)
+    }
+
+    /// The current session code (64 random bits as 16 hex digits). Changes after each session it let in.
+    pub fn token(&self) -> String {
+        self.sh.code.lock().unwrap().0.clone()
     }
 
     pub fn options(&self) -> HostOptions {
@@ -1062,6 +1092,9 @@ impl Host {
         let opts = validate_options(opts)?;
         let changed = {
             let mut o = self.sh.opts.lock().unwrap();
+            if o.password != opts.password {
+                self.sh.pakes.lock().unwrap().clear();
+            }
             let changed = o.server != opts.server;
             *o = opts;
             changed.then(|| o.server.clone())

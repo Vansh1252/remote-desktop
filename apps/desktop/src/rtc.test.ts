@@ -4,9 +4,10 @@ import { addMsg, secondsLeft, type Msg } from './app/lib.ts';
 // @ts-expect-error no @types/node in this package
 import { mock } from 'node:test';
 import {
-  adaptQuality, answerMac, answerOk, authKey, classify, connect, fingerprints, fmtId, fromNorm, offerProof, parseHostMsg, readCapped,
-  routeOf, serverUrl, type Failure,
+  adaptQuality, answerMac, answerOk, authKey, classify, codeOf, connect, fingerprints, fmtId, fromNorm, offerProof, pakeKeyBytes,
+  pakeStart, parseHostMsg, pwScalar, readCapped, routeOf, serverUrl, SPAKE_M, SPAKE_N, unhex, wideScalar, type Failure,
 } from './rtc.ts';
+import { ristretto255 } from '@noble/curves/ed25519.js';
 
 declare const setImmediate: (f: () => void) => void; // no @types/node here
 
@@ -185,26 +186,29 @@ const settle = <T,>(p: Promise<T>) => Promise.race([p.then(() => 'resolved', () 
 // failure instead of "Connecting…" forever. Timers are mocked so the 45 s / 30 s timeouts run instantly; the real
 // event loop still turns (setImmediate) so WebCrypto's PBKDF2/HMAC can finish.
 // Also the proof (§1.1): the URL carries a v3 proof, never the code, and an answer without a valid mac is refused.
+// And the password handshake (§1.2) against a stand-in host, honest or not.
 {
+  const CODE = '0123456789abcdef';
   const until = async (ok: () => boolean) => {
     for (const end = performance.now() + 5000; !ok() && performance.now() < end;) await new Promise<void>(r => setImmediate(r));
   };
-  const run = async (reply: (signal: AbortSignal, offer: string) => Response | Promise<Response>, ms: number, accepted = false) => {
+  const run = async (reply: (signal: AbortSignal, offer: string, url: string) => Response | Promise<Response>, ms: number,
+    accepted = false, secret = CODE, resume = false) => {
     mock.timers.enable({ apis: ['setTimeout'] });
     const realWin = window.setTimeout;
     Object.assign(window, { setTimeout: globalThis.setTimeout });
     let url = '';
     const phases: string[] = [];
     Object.assign(globalThis, {
-      fetch: async (u: string, o: { signal: AbortSignal; body: string }) => { url = u; return reply(o.signal, JSON.parse(o.body).sdp); },
+      fetch: async (u: string, o: { signal: AbortSignal; body: string }) => { url = u; return reply(o.signal, JSON.parse(o.body).sdp, u); },
     });
     let got: Failure | undefined;
     const s = connect({
       video: video as unknown as HTMLVideoElement, stage: stage as unknown as HTMLElement, to: { kind: 'lan', address: '127.0.0.1' },
-      code: 'x', name: '', onState: (p, f) => { phases.push(p); if (p === 'failed') got = f; }, onStats: () => {},
+      code: secret, resume, name: '', onState: (p, f) => { phases.push(p); if (p === 'failed') got = f; }, onStats: () => {},
     });
-    await until(() => !!url);
-    if (!/\/offer\?token=v3\.[0-9a-f]{64}$/.test(url)) throw new Error('the secret must not be sent: ' + url);
+    await until(() => !!got || /token=(v3|pw2)\./.test(url));
+    if (!got && !/\/offer\?token=(v3\.|pw2\.[0-9a-f]{16}\.)[0-9a-f]{64}$/.test(url)) throw new Error('the secret must not be sent: ' + url);
     if (accepted) await until(() => !!got || phases.filter(p => p === 'connecting').length > 1);
     mock.timers.tick(ms);
     await until(() => !!got);
@@ -217,13 +221,62 @@ const settle = <T,>(p: Promise<T>) => Promise.race([p.then(() => 'resolved', () 
     start(c) { c.enqueue(new TextEncoder().encode('{"sd')); signal.addEventListener('abort', () => c.error(new Error('aborted'))); },
   }));
   eq(await run(stalled, 45_000), { kind: 'unreachable' });
-  const signed = async (offer: string, mac?: string) =>
-    new Response(JSON.stringify({ type: 'answer', sdp: ANSWER, mac: mac ?? await answerMac(await authKey('x'), offer, ANSWER) }));
+  const signed = async (offer: string, mac?: string, secret = CODE) =>
+    new Response(JSON.stringify({ type: 'answer', sdp: ANSWER, mac: mac ?? await answerMac(await authKey(secret), offer, ANSWER) }));
   eq(await run((_s, offer) => signed(offer), 30_000, true), { kind: 'network' });
+  eq(await run((_s, offer) => signed(offer), 30_000, true, ' 0123 4567 89AB CDEF '), { kind: 'network' }); // as the UI groups it
+  // A resume token (32 hex) is proven like a code, not taken for a password.
+  const TOKEN = 'ab'.repeat(16);
+  eq(await run((_s, offer, url) => (url.includes('token=v3.') ? signed(offer, undefined, TOKEN) : new Response('', { status: 400 })),
+    30_000, true, TOKEN, true), { kind: 'network' });
   // A man in the middle without the code: no mac, a mac for other fingerprints, or one made with another secret.
   eq(await run(() => new Response(JSON.stringify({ type: 'answer', sdp: ANSWER })), 0), { kind: 'intercepted' });
   eq(await run(() => signed('v=0\r\na=fingerprint:sha-256 EE:EE\r\n'), 0), { kind: 'intercepted' });
   eq(await run(async (_s, offer) => signed(offer, await answerMac(await authKey('y'), offer, ANSWER)), 0), { kind: 'intercepted' });
+
+  // A stand-in host for passwords (host/src/signal.rs pake_respond), knowing `hostPw`: step 1 answers Y, step 2 checks
+  // the proof (401 if wrong, as the host does) unless `mitm`, which answers anyway, signed with whatever key it got.
+  const pakeHost = (hostPw: string, mitm = false) => {
+    let key: CryptoKey | undefined;
+    const raw = async (k: Uint8Array) => crypto.subtle.importKey('raw', k as Uint8Array<ArrayBuffer>, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+    return async (_s: AbortSignal, offer: string, url: string) => {
+      const token = decodeURIComponent(new URL(url).searchParams.get('token')!);
+      if (token.startsWith('pw1.')) {
+        const X = unhex(token.slice(4)), w = await pwScalar(hostPw), y = wideScalar(crypto.getRandomValues(new Uint8Array(64)));
+        const Y = ristretto255.Point.BASE.multiply(y).add(SPAKE_N.multiply(w)).toBytes();
+        key = await raw(await pakeKeyBytes(X, Y, ristretto255.Point.fromBytes(X).subtract(SPAKE_M.multiply(w)).multiply(y), w));
+        return new Response(JSON.stringify({ type: 'pake', pake: Array.from(Y, b => b.toString(16).padStart(2, '0')).join(''), sid: '00112233aabbccdd' }));
+      }
+      if (!token.startsWith('pw2.00112233aabbccdd.')) throw new Error('unexpected token ' + token);
+      if (!mitm && token !== await offerProof(key!, offer, '', 'pw2.00112233aabbccdd.')) return new Response('bad token', { status: 401 });
+      return new Response(JSON.stringify({ type: 'answer', sdp: ANSWER, mac: await answerMac(key!, offer, ANSWER) }));
+    };
+  };
+  const PW = 'correct horse battery';
+  eq(await run(pakeHost(PW), 30_000, true, PW), { kind: 'network' }); // right password: on to ICE (which never connects here)
+  eq(await run(pakeHost('another password'), 0, false, PW), { kind: 'auth' });
+  eq(await run(pakeHost('another password', true), 0, false, PW), { kind: 'intercepted' }); // someone in between without it
+  eq(await run(() => new Response(JSON.stringify({ type: 'pake', pake: 'ff'.repeat(32), sid: '00112233aabbccdd' })), 0, false, PW),
+    { kind: 'intercepted' }); // not a group element
+  eq(await run(() => new Response('offer without a DTLS fingerprint', { status: 400 }), 0, false, PW), { kind: 'auth' }); // older host
+}
+
+// Code or password: what the Connect box holds.
+eq(codeOf('0123 4567 89ab CDEF'), '0123456789abcdef');
+eq(codeOf('0123-4567-89ab-cdef'), '0123456789abcdef');
+eq(codeOf('0123456789abcde'), null);
+eq(codeOf('correct horse battery'), null);
+
+// The password handshake matches the vector in host/src/signal.rs (tests::pake_vector), x fixed.
+{
+  const fixed = async (s: string) => wideScalar(new Uint8Array(await crypto.subtle.digest('SHA-512', new TextEncoder().encode(s))));
+  const p = await pakeStart('correct horse', await fixed('x'));
+  eq(p.X, 'c4555806ed24d2f2431b51d130850c1cd097c85dd84d66c4a56da14f3eecea6e');
+  const k = await p.finish('04f5a84163f517535a5ba4ee3acaad75ac9c46b78be91594550dd345def8fe42');
+  const want = await crypto.subtle.importKey('raw', unhex('2fb0cd6e8d77329a9d2345fedf32d84d179635ae93688ffcebabe20972c5bad7'),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  eq(await offerProof(k, OFFER, 'n'), await offerProof(want, OFFER, 'n')); // same key: same MAC
+  eq(await p.finish('ff'.repeat(32)).then(() => 'ok', () => 'refused'), 'refused');
 }
 
 // The proof matches the shared vector in host/src/signal.rs (tests::proof_vector): both sides must derive the same bytes.

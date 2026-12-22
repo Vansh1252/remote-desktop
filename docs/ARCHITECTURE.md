@@ -401,8 +401,11 @@ again, and they may not be at the PC. With it, the reconnect is silent. The rule
 - `resume.current` holds the latest token from `hello`.
 - The auto-retry and "Reconnect now" use it: `setAttempt(a => ({ ..., resume: resume.current }))`.
 - If an attempt with a token fails with `auth` (expired or revoked), `onPhase` falls back to the
-  session code. That may ask the host user again.
-- The manual **Reconnect** button always uses the code (`reconnect()` sets `resume: null`).
+  session code or password. A code may ask the host user again, and works only if no session has
+  connected with it since: the host replaces the code after each session it let in.
+- The manual **Reconnect** button tries the token first too, for the same reason.
+- `connect({ resume: true })` proves a token like a session code (PBKDF2 key, `v3.`), whatever its
+  shape; without the flag a 32-hex token would be taken for a password.
 
 **Rejected.**
 - Reusing the session code silently: that would ask the host user again every time.
@@ -1084,7 +1087,7 @@ restarts its state.
 
 | File | What | Notes |
 |---|---|---|
-| `lib.ts` | Shared types, `useStored` (localStorage-backed state), `useNow`, `hostOpts`, formatters, `secondsLeft` | `useStored` survives corrupt JSON by falling back to the default. The `ponytail:` note: passwords are stored in plain text in localStorage. |
+| `lib.ts` | Shared types, `useStored` (localStorage-backed state), `useNow`, `hostOpts`, formatters, `secondsLeft` | `useStored` survives corrupt JSON by falling back to the default. Passwords in it are stored sealed (`seal`, DPAPI); `App.tsx` seals older plain-text ones on the first start. |
 | `Host.tsx` | `ControlBanner` (live permission toggles, chat, Disconnect) and `RequestModal` | Decline has focus by default, so Enter or Space can't accept by accident. Escape (`onCancel`) declines. Accept is disabled once the countdown reaches 0. "On your network" vs "Over the internet" comes from `via`. |
 | `Home.tsx` | Sharing switch, Your ID (online state), session code, addresses with copy-link | The online chip mirrors `HostStatus.online`. |
 | `Connect.tsx` | `ConnectForm` (pasting a share link fills both fields), LAN discovery list, recents | Discovery results from a page you already left are dropped (`stale` flag). |
@@ -1161,7 +1164,8 @@ things:
 
 - **Normalizes:** an empty password or server becomes none, the trailing `/` is stripped, and a
   blank name becomes the PC's name.
-- **Rejects:** passwords under 12 characters, plain `http://` servers outside this network, and servers that aren't `http(s)://` or that contain
+- **Rejects:** passwords under 12 characters or shaped like a session code (16 hex digits: the viewer
+  would prove it as a code, §10), plain `http://` servers outside this network, and servers that aren't `http(s)://` or that contain
   whitespace, `?` or `#`. A query or fragment would end up inside the derived `/host` WebSocket URL.
 - **Cleans the device name** with `clean()`.
 
@@ -1321,10 +1325,15 @@ it.
 1. **Clean the viewer's name.** An empty name becomes "Unknown device".
 2. **Check the lockout.** A locked-out IP gets 429 *before* its secret is looked at, so the right
    secret doesn't help while locked out.
-3. **Check the secret** in constant time (`ct_eq`): the password first, then the session code, then
-   a resume token (`Resumes::valid`). No match → the failure is counted and the viewer gets 401.
-4. **Check the SDP size.** Over 64 KB → 413. This comes after authentication, so an
-   unauthenticated caller learns nothing beyond 401.
+3. **Check the secret.** `v3.` proofs: the session code's key, then each resume token's
+   (`Resumes::valid`). `pw2.<sid>.` proofs: the key of password handshake `sid` (`Pakes::take`,
+   single-use). HMAC verification is constant-time. No match → the failure is counted and the
+   viewer gets 401.
+4. **Check the SDP size.** Over 64 KB → 413, before the fingerprints the proof covers are read.
+
+A `pw1.` token (step 1 of a password login, PROTOCOL §1.2) returns early, before step 3: it is checked
+against the lockouts (blocked IP, or passwords paused), answered with Y and a `sid`, and never counted
+or approved, since it proves nothing.
 5. **Ask for approval** when the secret was the session code and `require_approval` is on. Declined
    or timed out → 403.
 6. **Answer.** `answer()` builds the reply. An error there → 500.
@@ -1569,8 +1578,22 @@ where engine errors go.
 ### What protects a host
 
 **Who can connect.**
-- A secret is required: a session code (64 random bits, new on every start), a password (12+
-  characters), or a single-use resume token (128 bits).
+- A secret is required: a session code (64 random bits, new on every start and after every session
+  it let in), a password (12+ characters), or a single-use resume token (128 bits).
+- **The session code is single-use.** Once a session it let in connects, `new_code()` replaces it,
+  before the `connected` event, so the UI shows the new one at once. Why: a code seen over someone's
+  shoulder, left in a chat or kept by a past viewer used to work until sharing stopped. The viewer
+  who got in keeps reconnecting with its resume token. Test: `new_code_retires_the_old_one`.
+- **Passwords are proven by a PAKE** (SPAKE2 over ristretto255, PROTOCOL §1.2), not a PBKDF2 key.
+  Why: with a key derived from the password alone, anyone who recorded one login (the connection
+  server, a LAN sniffer for plain http) could test guesses offline as fast as they can hash. With the
+  PAKE a recording gives nothing to test against, and every guess is a live login the lockouts count.
+  Codes and resume tokens keep the PBKDF2 proof: they are random, so offline guessing is hopeless
+  anyway, and it costs one round trip less. The viewer tells a code (16 hex digits) from a password
+  by shape, so the host refuses passwords of that shape. Tests: `pake_vector` (the same bytes in
+  signal.rs and rtc.test.ts), `password_logins` (a PBKDF2 proof of the password is refused,
+  handshakes are single-use, expire and are capped), the rtc.test runs against an honest and a
+  man-in-the-middle stand-in host.
 - **The secret never travels.** The viewer sends an HMAC over its DTLS fingerprints made with a key
   derived from the secret, and the host answers with an HMAC over both sides' fingerprints
   (PROTOCOL §1.1). Why: the old `?token=` gave the code or password to anyone relaying the offer (the
@@ -1627,20 +1650,17 @@ signaling replies are read with a 64 KB cap under the answer timeout.
 
 ### Known limits
 
-**Passwords can be guessed offline by whoever records a proof** (the connection server, or a LAN
-sniffer). PBKDF2 (100k rounds) slows that, and 12 characters is the minimum, but a weak password is
-still weak. A PAKE (CPace/SPAKE2) would remove this; it isn't worth its cost until unattended
-passwords over servers you don't run are a real use case. Session codes are not affected.
-
 **The connection server still vouches for the viewer IP** shown in the approval prompt and used by
 the lockout, and it sees metadata (who connects to which ID, when).
 
-**The viewer doesn't authenticate the host.** Whoever holds the secret can answer: an impostor host
-that registered a stolen ID (from `identity.json`) would receive a viewer's proof, which with a
-password lets it guess offline (above). It can't impersonate the real host to other viewers.
+**The viewer doesn't authenticate the host beyond the secret.** Whoever holds the secret can answer.
+An impostor host that registered a stolen ID (from `identity.json`) gets one online guess per login
+at a password, like anyone, and nothing it can take offline. It can't impersonate the real host to
+other viewers.
 
-**The session code doesn't change while sharing**, so a past viewer who kept it can come back (still
-behind Accept, unless approval is off). Stop and start sharing for a new code.
+**The browser page has no password login.** `host/static/index.html` takes the session code from its
+link; doing the PAKE there would mean shipping elliptic-curve code in plain JS (no crypto.subtle on
+http). Use the app for passwords.
 
 **Discovery can be spoofed.** A rogue PC can answer with another PC's name. Since the proof binds the
 secret, it gains nothing usable from a viewer that connects to it with a session code.
@@ -1648,9 +1668,13 @@ secret, it gains nothing usable from a viewer that connects to it with a session
 **One LAN attacker with 8+ IPs** can keep the host's 32 HTTP slots busy in 10 s bursts and block LAN
 connects. Internet connects are not affected.
 
-**Passwords are stored in plain text.** The unattended password and address-book secrets are kept
-in the webview's localStorage (`ponytail:` note in `app/lib.ts`). This is fine on a single-user PC.
-Move them to the OS keychain (DPAPI) before using this anywhere else.
+**Saved passwords are sealed with DPAPI, not hidden from this user.** The unattended password and
+address-book passwords sit in the webview's localStorage only as `seal()` output (`host/src/vault.rs`:
+CryptProtectData, tied to the Windows account, with an app-specific entropy), so the profile folder,
+a backup or another account's admin copy of the disk yields nothing. Malware running as the same
+user can still call `unseal`, as with any per-user secret store. Older plain-text values are sealed on
+the first start. The address book never shows a saved password again: it can only be kept, replaced
+or forgotten. Test: `seal_round_trip`.
 
 **`identity.json` holds the device key in plain text** in the user's config directory. Anyone who
 can read it can register as that ID.

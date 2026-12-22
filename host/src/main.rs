@@ -51,15 +51,21 @@ fn main() {
     .unwrap_or_else(|e| panic!("{e}"));
     println!("Host ready. On the controller PC open the link for the network it shares with this PC:\n");
     for ip in &host.addresses {
-        println!("  http://{ip}:{}/?token={}", host.port, host.token);
+        println!("  http://{ip}:{}/?token={}", host.port, host.token());
     }
     if host.addresses.is_empty() {
-        println!("  http://<this-pc-ip>:{}/?token={}  (no LAN address found)", host.port, host.token);
+        println!("  http://<this-pc-ip>:{}/?token={}  (no LAN address found)", host.port, host.token());
     }
-    println!("\n  (same PC test: http://localhost:{}/?token={})\n", host.port, host.token);
-    println!("Session code (also for internet connects by ID): {}", host.token);
+    println!("\n  (same PC test: http://localhost:{}/?token={})\n", host.port, host.token());
+    println!("Session code (also for internet connects by ID): {}", host.token());
     println!("Anyone with this code can control this PC. Ctrl+C to stop.");
+    // The code is replaced after each session it let in (§1.1): show the new one.
+    let mut shown = host.token();
     loop {
-        std::thread::park();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if host.token() != shown {
+            shown = host.token();
+            println!("New session code: {shown}");
+        }
     }
 }

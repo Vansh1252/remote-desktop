@@ -7,6 +7,8 @@ edition = "2024"
 arboard = { version = "3.7.0", default-features = false }
 async-trait = "0.1.92"
 bytes = "1.12.2"
+# ristretto255 for the password handshake (SPAKE2, PROTOCOL.md §1.2).
+curve25519-dalek = "5"
 dirs = "7"
 enigo = "0.6.1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink"] }
@@ -16,7 +18,7 @@ openh264 = "0.9.10"
 openh264-sys2 = "0.9.10"
 percent-encoding = "2"
 rand = "0.10.5"
-# HMAC + PBKDF2 for the offer/answer proof (PROTOCOL.md §1.1). Already built for rtc's certificates.
+# HMAC + PBKDF2 + SHA-2 for the offer/answer proof (PROTOCOL.md §1.1). Already built for rtc's certificates.
 ring = "0.17.14"
 rtc = "0.21.3"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -28,6 +30,6 @@ xcap = "0.10.0"
 
 # GetClipboardSequenceNumber: skip reading the clipboard while it hasn't changed. GetCursorInfo: the
 # pointer's shape for the viewer. SendInput: partial-notch wheel. GetDiskFreeSpaceExW: received files
-# must leave the disk room. Same version as already in the tree.
+# must leave the disk room. CryptProtectData: saved passwords at rest. Same version as already in the tree.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }

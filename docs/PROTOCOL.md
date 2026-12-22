@@ -1,25 +1,29 @@
-# RemoteDesk protocol v3
+# RemoteDesk protocol v4
 
 The contract between the host engine (`host/`), the Tauri shell (`apps/desktop/src-tauri`) and the
 React UI (`apps/desktop/src`). The browser viewer `host/static/index.html` speaks the v1 subset
-(input messages only) plus the §1.1 proof, which it computes in plain JS (crypto.subtle needs HTTPS).
+(input messages only) plus the §1.1 proof for the session code, which it computes in plain JS
+(crypto.subtle needs HTTPS). It has no password login (§1.2).
 
 ## 1. Signaling (HTTP on the host, port 8080, or the first free port in 8080–8089)
 
 `POST /offer?token=<proof>&name=<viewer device name, url-encoded, optional>`, body = SDP offer JSON `{type, sdp}`.
 
-The secret is either the **session code** (random, shown on the host screen, new on every start) or
-the host's **unattended password** (optional, set in the host's settings, at least 12 characters), or a
+The secret is either the **session code** (64 random bits as 16 hex digits, shown on the host screen;
+a new one on every start and after every session it let in), or the host's **unattended password**
+(optional, set in the host's settings, at least 12 characters, never shaped like a session code), or a
 **resume token** (see `hello.resume` in §3). It never goes on the wire: `<proof>` proves it (§1.1).
+A password login takes two requests to `/offer` (§1.2); the first one's `token` is `pw1.<X>`.
 
 | Status | Body | Meaning |
 |---|---|---|
 | 200 | `{type: "answer", sdp, mac}` | Accepted. The viewer checks `mac` (§1.1) before using the answer. |
-| 400 | e.g. `offer without a DTLS fingerprint` | Body isn't an offer the proof can cover. Not counted as a wrong secret. |
+| 200 | `{type: "pake", pake, sid}` | Reply to a password login's first step (`token=pw1.…`, §1.2). |
+| 400 | e.g. `offer without a DTLS fingerprint`, `bad pake` | Body isn't an offer the proof can cover, or `pw1.` carries no valid point. Not counted as a wrong secret. |
 | 401 | `bad token` | The proof matches no secret. |
 | 403 | `declined` | Host user clicked Decline, or didn't answer within 30 s. |
 | 408 / 411 / 413 / 431 | | Request not complete within 10 s / chunked body / body over 64 KB / headers over 8 KB. |
-| 429 | `too many attempts` | 5 wrong secrets from one IP (one IPv6 /64) within 60 s locks it out for 60 s. Also: after 20 wrong secrets from all IPs within 60 s, password logins (right or wrong) get 429 until the minute is up; codes and resume tokens still work. |
+| 429 | `too many attempts` | 5 wrong secrets from one IP (one IPv6 /64) within 60 s locks it out for 60 s. Also: after 20 wrong secrets from all IPs within 60 s, password logins (right or wrong, either step) get 429 until the minute is up; codes and resume tokens still work. |
 
 The host closes the connection after every response, holds at most 32 connections (4 per IP), and
 tells its user at 5 wrong secrets a minute and again when passwords pause (`wrong_secrets`, §4).
@@ -33,29 +37,76 @@ middle of the session: see the screen and type into it. Binding the fingerprints
 closes both: a relay that doesn't know the secret can't make a valid proof for its own fingerprint.
 
 ```
-K      = PBKDF2-HMAC-SHA256(secret, salt "remotedesk-v3", 100 000 rounds, 32 bytes)
+K      = session code or resume token: PBKDF2-HMAC-SHA256(secret, salt "remotedesk-v3", 100 000 rounds, 32 bytes)
+         password: the handshake key (§1.2)
 fp(sdp) = every "a=fingerprint:" value (prefix case-insensitive), trimmed, lowercased,
           sorted, deduplicated, joined with "\n". An SDP with none is refused.
-proof  = "v3." + hex(HMAC-SHA256(K, "rd3|offer|"  + fp(offer) + "|" + name))   // name exactly as sent, "" if none
-mac    =         hex(HMAC-SHA256(K, "rd3|answer|" + fp(offer) + "|" + fp(answer)))
+proof  = prefix + hex(HMAC-SHA256(K, "rd3|offer|"  + fp(offer) + "|" + name))   // name exactly as sent, "" if none
+         prefix "v3." for a code or resume token, "pw2.<sid>." for a password
+mac    =          hex(HMAC-SHA256(K, "rd3|answer|" + fp(offer) + "|" + fp(answer)))
 ```
 
-- The host tries the keys of the password, the session code and each live resume token; the one
-  that verifies decides the approval rule above and signs the answer. Verification is constant-time.
+- `v3.`: the host tries the session code's key and each live resume token's; `pw2.<sid>.`: the key of
+  handshake `sid`. The one that verifies decides the approval rule below and signs the answer.
+  Verification is constant-time. A `v3.` proof made with the password is refused: see §1.2.
+- The viewer tells a code from a password by its shape: 16 hex digits once spaces and dashes are
+  removed (the UI shows codes in groups of 4) is a code, normalized to lowercase; anything else is a
+  password. The host refuses to save a password of that shape.
 - The viewer refuses an answer whose `mac` is missing or wrong ("Connection not trusted") and never
   falls back to sending the secret, or a man in the middle would simply strip the `mac`.
 - The name is covered so a relay can't rename the viewer in the approval prompt. The viewer IP the
   connection server reports (§5.1) is still the server's word.
-- PBKDF2 makes guessing a *password* from a recorded proof slow (100k HMACs per guess); a session code
-  (64 random bits) or resume token (128) can't be guessed either way. Keys are derived once per secret.
+- A session code (64 random bits) or resume token (128) can't be guessed back from a recorded proof,
+  PBKDF2 or not. Keys are derived once per secret.
 - Test vector (both sides assert it: `host/src/signal.rs` `proof_vector`, `apps/desktop/src/rtc.test.ts`):
   secret `correct horse`, name `Bob's PC`, offer fingerprints `sha-256 ab:cd:01` + `sha-512 ff:00`
   → proof `v3.7073396370b14b984b6db88b70f29edda7db5d01d88ecd2ce8106f6d5dc016b1`; answer fingerprint
   `sha-256 12:34` → mac `e1f7193416224d12a7775f2fa6beb0ec0ea0d489fd248f31b6968e5b26ce3909`.
-- v2 viewers and hosts (raw secret) get 401 / "Connection not trusted" from v3 ones: update both PCs.
+- Older viewers and hosts get 401 / "Connection not trusted" / "Wrong code or password" from v4 ones:
+  update both PCs. (v3 differed only in password logins, which used a PBKDF2 key.)
+
+### 1.2 Password login (SPAKE2)
+
+Why: a password is chosen by a person. With a PBKDF2 key, anyone who records one login (the connection
+server, anyone on the LAN path for plain http) can try passwords offline, as fast as their hardware
+hashes, and the 100k rounds only slow that down. With a PAKE the recording is useless: each guess needs
+a live login, which the host counts (§1 lockouts). SPAKE2 (RFC 9382) over ristretto255:
+
+```
+M, N  = ristretto255 from_uniform_bytes(SHA-512("remotedesk spake2 M")), …("remotedesk spake2 N")
+        M = fca7e0ccdff66d025046d06c7608fcaaa8a20d172d3b0f94ea1a1e97cc1cb92e
+        N = f0767ddecfc82f7330dc7326ee0aa17c97155f2e5cd49c88f3b450a474e5cf51
+w     = SHA-512("rd4|pw|" + password) as a little-endian integer mod the group order
+viewer: x random, X = x·B + w·M  →  POST /offer?token=pw1.<hex X>, body {"type":"offer","sdp":""}
+host:   y random, Y = y·B + w·N, Z = y·(X − w·M)  →  200 {"type":"pake","pake":"<hex Y>","sid":"<16 hex>"}
+viewer: Z = x·(Y − w·N)
+both:   K = SHA-256("rd4|key|" ‖ X ‖ Y ‖ Z ‖ w as 32 bytes LE)   (all fields 32 bytes)
+then:   the offer, with token = "pw2.<sid>." + proof under K (§1.1); the answer's mac under K
+```
+
+- Step 1 is checked against the lockouts but never counted: it proves nothing either way. Step 2 is
+  an ordinary offer; a wrong proof counts as a wrong secret. Only the host knowing w gets the viewer's K,
+  and Y reveals nothing without the guess being tried in a step 2.
+- With no password set the host still answers step 1 (with a random w), so it doesn't say whether
+  unattended access is on.
+- A handshake is single-use, lasts 60 s, and the host keeps at most 64 (the oldest gives way). A
+  password change drops them all. Z = identity gets a random key (only a peer knowing w can cause it).
+- The viewer refuses a step-1 reply without a valid point (`sid` must be 16 hex) as "Connection not
+  trusted", and a 400 to step 1 (a host older than v4) as "Wrong code or password".
+- Through the connection server step 1 is relayed like any offer (§5.2), so the server needs no change.
+- Test vector (`host/src/signal.rs` `pake_vector`, `apps/desktop/src/rtc.test.ts`): password
+  `correct horse`, x and y = SHA-512("x") / SHA-512("y") mod order →
+  X `c4555806ed24d2f2431b51d130850c1cd097c85dd84d66c4a56da14f3eecea6e`,
+  Y `04f5a84163f517535a5ba4ee3acaad75ac9c46b78be91594550dd345def8fe42`,
+  K `2fb0cd6e8d77329a9d2345fedf32d84d179635ae93688ffcebabe20972c5bad7`.
+- Libraries: `curve25519-dalek` on the host, `@noble/curves` in the app. The browser page
+  (`host/static/index.html`) takes only the session code from its link and doesn't do this.
 
 Approval rule: a valid **password** is accepted without asking. A valid **session code** asks the host
-user (Accept / Decline) when `require_approval` is on (default), else is accepted directly. Only one
+user (Accept / Decline) when `require_approval` is on (default), else is accepted directly. Once a
+session it let in connects, the code is replaced (`HostStatus.token` changes; the CLI prints the new
+one): a code seen over someone's shoulder or left in a chat is spent. That viewer's reconnects use its
+resume token. Only one
 request can wait for approval at a time; a second one gets 403 while the first is pending.
 A valid **resume token** is accepted without asking. It is valid while its session is live and for
 60 s after it ends, so an auto-reconnect after a network drop doesn't need a new approval. It is
@@ -137,6 +188,8 @@ de-duplicated (`a (1).txt`). A file that sends more bytes than its declared `siz
 | `send_chat` | `text: string` | `()` (host user → viewer) |
 | `discover` | | `Peer[]` (~1.2 s) |
 | `device_name` | | `string` |
+| `seal` | `text: string` | `string`: `"dpapi:" + hex`, the text sealed with Windows DPAPI for this Windows account. The UI saves passwords (unattended, address book) only in this form. |
+| `unseal` | `text: string` | `string`: what `seal` sealed; text without the prefix comes back unchanged (one just typed, or saved in plain text by an older version). Error if another account or PC sealed it. |
 | `clipboard_read` | `since: number \| null` | `{ seq: number, text: string \| null }`. `text` is null when the clipboard's change counter still equals `since` (cheap to poll) or it holds no text. |
 | `clipboard_write` | `text: string` | `()` |
 | `save_screenshot` | raw PNG bytes as the invoke body (`invoke('save_screenshot', bytes)`) | `string` (saved path, in `Pictures\RemoteDesk\`) |
@@ -155,7 +208,9 @@ HostStatus  { hosting: bool, token: string, addresses: string[], port: number, d
               session: { name: string, ip: string, via: Via, since_ms: number, perms: Perms } | null }
 Peer        { name: string, address: string, port: number }
 ```
-`password` shorter than 12 characters is rejected by `start_hosting`/`update_host_options` with an error string.
+`password` may be sealed (`seal`); the shell unseals it before the engine sees it. One shorter than 12
+characters, or shaped like a session code (§1.1), is rejected by `start_hosting`/`update_host_options`
+with an error string.
 `server` must be an `https://` URL, or `http://` to this network only (localhost, private, link-local or
 100.64/10 addresses, or a one-word name), trailing `/` stripped, or it is rejected the same way: plain
 http across the internet would show the device key to anyone on the path.
@@ -214,7 +269,7 @@ connection (stale, or the viewer gave up) is ignored, and an unparseable or malf
 | Request | Response |
 |---|---|
 | `GET /ice` | `{"iceServers":[RTCIceServer…]}`: STUN plus TURN with short-lived credentials (coturn `use-auth-secret`: username `<unix expiry>:rd`, credential `base64(HMAC-SHA1(secret, username))`, 24 h). 429 if > 30/min from one IP. |
-| `POST /d/<id>/offer?token=<proof>&name=` (body = SDP offer, ≤ 64 KB) | Same table as §1, plus **404** `offline` (unknown or offline ID), **504** `timeout` (host gave no answer in 45 s), **429** also when one IP (one IPv6 /64) sends > 20 offers/min to the server, or when one device ID got > 10 wrong secrets (401s) in the last minute from any IPs (so a botnet can't guess a password through the server), 413 body too big, 400 `bad request` (body isn't `{"type":"offer","sdp":"…"}` JSON, or `token`/`name` > 256 chars). If the host disconnects while the viewer's offer to it is pending, the viewer gets **404** `offline`. |
+| `POST /d/<id>/offer?token=<proof>&name=` (body = SDP offer, ≤ 64 KB; a password login's step 1 is one of these too, §1.2) | Same table as §1, plus **404** `offline` (unknown or offline ID), **504** `timeout` (host gave no answer in 45 s), **429** also when one IP (one IPv6 /64) sends > 20 offers/min to the server, or when one device ID got > 10 wrong secrets (401s) in the last minute from any IPs (so a botnet can't guess a password through the server), 413 body too big, 400 `bad request` (body isn't `{"type":"offer","sdp":"…"}` JSON, or `token`/`name` > 256 chars). If the host disconnects while the viewer's offer to it is pending, the viewer gets **404** `offline`. |
 | `GET /health` | 200 `ok` |
 
 The viewer calls `GET /ice` first and builds its `RTCPeerConnection` with those `iceServers`

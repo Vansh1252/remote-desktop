@@ -33,7 +33,7 @@ There are four programs:
 - **Desktop app** (`apps/desktop/`, Tauri 2 + React). The same app does both jobs. On the shared PC,
   the Tauri shell runs the host engine in-process and the React UI shows the code, the approval
   prompt and the red "being controlled" banner. On the viewing PC, the React UI is the WebRTC
-  viewer (`rtc.ts` + `Viewer.tsx`).
+  viewer (`features/remote-session/`: `rtc.ts` + `Viewer.tsx`).
 - **Connection server** (`server/`, Node). Needed only for connecting over the internet by device
   ID. It hands out device IDs, relays the SDP offer and answer, and signs TURN credentials. It never
   carries video or input.
@@ -46,7 +46,7 @@ flowchart LR
     VUI["React UI<br/>Viewer.tsx"] --> RTC["rtc.ts<br/>RTCPeerConnection"]
   end
   subgraph H["Host PC"]
-    HUI["React UI<br/>App.tsx, app/Host.tsx"] -- "invoke / host-event" --> SHELL["Tauri shell<br/>src-tauri"]
+    HUI["React UI<br/>app/App.tsx, features/hosting/"] -- "invoke / host-event" --> SHELL["Tauri shell<br/>src-tauri"]
     SHELL --> ENG["host engine<br/>host/src"]
   end
   subgraph S["VPS (deploy/)"]
@@ -118,6 +118,7 @@ same code on the host.
 | `apps/desktop/src/` | React UI, both the host screens and the viewer | One app for both roles, like AnyDesk. |
 | `server/` | Node connection server | A separate deployable. It runs on a VPS, not on users' PCs. |
 | `deploy/` | docker-compose for server, coturn and Caddy | Infrastructure config kept apart from app code. |
+| `.github/workflows/ci.yml`, `rustfmt.toml` | CI on a Windows runner, and the Rust format settings | CI runs the "run before you commit" list in TESTING.md §1 on every push and PR. Windows because the engine is Windows-only. |
 
 The root `Cargo.toml` builds OpenH264 with `opt-level = 3` even in debug builds, because the
 unoptimized C++ encoder is too slow to use.
@@ -133,7 +134,7 @@ in the code.
 
 **Decision.** The viewer creates the `RTCPeerConnection` with a receive-only video transceiver and
 the `input` data channel, and POSTs the offer. The host only answers (`connect()` in
-`apps/desktop/src/rtc.ts`).
+`apps/desktop/src/features/remote-session/rtc.ts`).
 
 **Why.** The viewer always knows how to reach the host (an address, or an ID on a server), but the
 host has no way to reach the viewer. A POST that returns the answer needs no extra channel. On the
@@ -197,7 +198,7 @@ signaling. See [§10](#10-security-model).
 
 ### 3.5 coturn REST credentials (`use-auth-secret`)
 
-**Decision.** `iceServers()` in `server/src/app.js` builds a TURN username `<unix expiry>:rd` and a
+**Decision.** `iceServers()` in `server/src/turn.js` builds a TURN username `<unix expiry>:rd` and a
 credential `base64(HMAC-SHA1(TURN_SECRET, username))`, valid for 24 h (`TURN_TTL_S`). coturn is
 started with `--use-auth-secret --static-auth-secret=${TURN_SECRET}` and recomputes the same HMAC.
 
@@ -262,7 +263,7 @@ a slow hash adds nothing. The comparison uses `timingSafeEqual`.
 | New `/host` sockets | `WS_PER_MIN` (60/min) | `wsLimit` | Socket floods |
 | Open `/host` sockets | 200 per IP | `WS_PER_IP`, `socketsPerIp` | Memory growth |
 | New device IDs | `NEW_IDS_PER_HOUR` (30/h) | `idLimit` in `register()` | DB growth |
-| Wrong secrets on the host | 5 in 60 s, then 60 s lockout | `Limiter` in `host/src/signal.rs` | Guessing codes or passwords |
+| Wrong secrets on the host | 5 in 60 s, then 60 s lockout | `Limiter` in `host/src/auth.rs` | Guessing codes or passwords |
 
 **Why these numbers.** They are generous for sockets because an office NAT can put many hosts
 behind one IP, and they all reconnect together after a server restart. Minting IDs creates DB rows,
@@ -282,11 +283,11 @@ that like any other disconnect and backs off, which is what you want under abuse
 ### 3.8 One process holds all live state
 
 **Decision.** `online` (ID → socket) and `pending` (sid → waiting HTTP response) are in-memory `Map`s
-in `createServer()`. The spot is marked `ponytail:` in `server/src/app.js`.
+in `createSignaling()`. The spot is marked `ponytail:` in `server/src/signaling.js`.
 
 **Why.** An offer must reach the socket of the host it is addressed to. With one process, that is a
 map lookup. With several, you need a shared registry and pub/sub. For the expected load, one
-instance is enough (§11), and it keeps the server at about 340 lines.
+instance is enough (§11), and it keeps `signaling.js` at about 190 lines.
 
 **Rejected.** Redis from day one.
 
@@ -298,10 +299,10 @@ connections after 2 s. Hosts reconnect on their own with backoff.
 
 **Decision.** The engine pushes changes to the UI as `host-event` events (PROTOCOL §4):
 `request`, `connected`, `chat`, `online`, and so on. The UI re-reads `host_status` when an event
-says something changed (`onEvent` in `App.tsx`). Polling is used only where no event exists or as a
+says something changed (`onEvent` in `features/hosting/useHosting.ts`). Polling is used only where no event exists or as a
 safety net:
 
-- `STATUS_POLL_MS = 15000` in `App.tsx`, only while sharing, "only catches one that got lost".
+- `STATUS_POLL_MS = 15000` in `useHosting.ts`, only while sharing, "only catches one that got lost".
 - The clipboard poll in `Viewer.tsx` (`CLIP_POLL_MS = 1000`). The webview has no clipboard-change
   event. The poll is cheap because `clipboard_read(since)` returns `text: null` until the OS
   clipboard sequence number changes, so no clipboard text is copied while nothing changed.
@@ -310,11 +311,11 @@ safety net:
 - A request prompt or "connected" banner must appear at once, not on the next poll tick.
 - The red banner exists so the user knows someone is in control. It can't lag.
 
-**Order matters.** `App.tsx` subscribes to events first and then calls `refresh()`, so a change
+**Order matters.** `useHosting.ts` subscribes to events first and then calls `refresh()`, so a change
 that happens between the two isn't missed. That is the comment "after subscribing, so a change in
 between isn't missed".
 
-The approval countdown in `RequestModal` (`app/Host.tsx`) counts down to the host's own deadline
+The approval countdown in `RequestModal` (`features/hosting/Host.tsx`) counts down to the host's own deadline
 (`expires_ms`, computed by `secondsLeft()`), not to a local 30 s timer. The UI can never show
 "Accept" for a request the host has already expired.
 
@@ -329,7 +330,7 @@ The approval countdown in `RequestModal` (`app/Host.tsx`) counts down to the hos
 | 403 | Declined, timed out, or another request is pending |
 | 429 | Locked out |
 
-Over the internet, the host sends `{"t":"answer","status","body"}`. `answer()` in `server/src/app.js`
+Over the internet, the host sends `{"t":"answer","status","body"}`. `answer()` in `server/src/signaling.js`
 checks the status against `ANSWER_STATUSES` and `settle()` writes it to the viewer's HTTP response
 unchanged. The server adds only its own codes:
 
@@ -361,7 +362,7 @@ with a status outside the allowed set is `bad_request` and the socket is closed.
 ### 3.11 Message size is checked as serialized UTF-8
 
 **Decision.** Every data-channel message must fit in `MAX_MSG = 262144` bytes **after**
-`JSON.stringify` and UTF-8 encoding. The check is `fitsMsg()` in `api.ts`. The host advertises
+`JSON.stringify` and UTF-8 encoding. The check is `fitsMsg()` in `lib/api.ts`. The host advertises
 `a=max-message-size:262144`.
 
 **Why.** Chrome's `RTCDataChannel.send()` throws on messages over the negotiated maximum. JSON
@@ -411,7 +412,7 @@ again, and they may not be at the PC. With it, the reconnect is silent. The rule
 - Reusing the session code silently: that would ask the host user again every time.
 - A long-lived "trusted viewer" credential: a much bigger thing to steal.
 
-**Host side** (`host/src/signal.rs`, `Resumes`; see §8):
+**Host side** (`host/src/auth.rs`, `Resumes`; see §8):
 - A session's token is registered only once it connects (`add`).
 - A session that drops by itself starts the 60 s grace (`ended`, from `Guard::drop`).
 - A session that is kicked has its token revoked (`revoke`).
@@ -420,7 +421,7 @@ again, and they may not be at the PC. With it, the reconnect is silent. The rule
 
 ### 3.13 The contract is written first and mirrored by hand
 
-**Decision.** `docs/PROTOCOL.md` is the source of truth. `apps/desktop/src/api.ts` mirrors its
+**Decision.** `docs/PROTOCOL.md` is the source of truth. `apps/desktop/src/lib/api.ts` mirrors its
 types and limits by hand:
 
 - `HostOptions`, `HostStatus`, `HostEvent`;
@@ -428,7 +429,8 @@ types and limits by hand:
 - `QUALITIES`.
 
 The file says "host/ has the same numbers: change both together". The server's limits are in the
-constants at the top of `server/src/app.js`.
+constants at the top of `server/src/signaling.js` and `accounts.js`, and the tunable ones in
+`config.js`.
 
 **Why.** Three languages (Rust, TypeScript, JavaScript) share one small protocol. Code generation
 would add a build step for about 20 types.
@@ -438,7 +440,7 @@ would add a build step for about 20 types.
 ### 3.14 RTP timestamps come from encode time, and both ends log where frame time goes
 
 **Decision.** The host packetizes H.264 itself (`TrackLocalStaticRTP` plus
-`rtc::rtp::packetizer::new_packetizer` in `lib.rs`). Each frame's RTP timestamp is
+`rtc::rtp::packetizer::new_packetizer` in `session.rs`). Each frame's RTP timestamp is
 `random start + (encoded_at − session start) × 90 kHz`, wrapping as RTP does.
 
 **Why.** We used to call `TrackLocalStaticSample::write_sample` with the time since the last
@@ -586,6 +588,45 @@ should go well past 30, with Decode around 1 ms and Dropped frames not climbing.
 - ponytail: the next step is the GPU encoder (Intel Quick Sync, NVIDIA NVENC, AMD AMF, all through
   Windows Media Foundation): a few ms per frame at any resolution, and no GPU→CPU copy.
 
+### 3.17 Accounts: the server lists devices, the account key lets you in
+
+**Decision.** Signing in to the same account on several PCs lists them to each other (Home, "Your
+devices") and connects in one click, with no code and no Accept prompt. The server stores which
+device IDs belong to which account. The secret that opens a PC is a random 32-byte **account key**
+that only the signed-in PCs hold; the server keeps it encrypted under the password (PROTOCOL §5.3).
+
+**Why this split.**
+- **A server that could let people in would be the weakest point.** Whoever runs it, or breaks into
+  it, would control every signed-in PC. Here the host checks the account key itself, with the same
+  proof as a session code (§1.1 of PROTOCOL), so the server can't connect or sit in the middle.
+- **A random key, not one derived from the password.** A proof made with a password-derived key could
+  be cracked offline from a recorded connection, the problem the PAKE solved for unattended passwords.
+  A random key gives nothing to guess against. The password only unwraps the key, and that needs the
+  server (rate-limited per IP and per email) or its stolen database (600 000 PBKDF2 rounds a guess).
+- **`auth` and `wrap` both come from one PBKDF2 run but are separate HMAC outputs**, so what the server
+  sees (`auth`) can't decrypt the key (`wrap`).
+- **Linking rides on `register`.** A sharing PC already holds its device key and its WebSocket;
+  sending the login token there proves both at once, and a register with no token unlinks, so the
+  list can't drift from what each PC says. Logout also unlinks the device its login linked, for a PC
+  that isn't sharing and so can't re-register.
+
+**Where.**
+- Server: `openDb()` in `db.js` (`accounts`, `sessions`, `devices.account/name/session`), the
+  `/account/*` routes in `accounts.js`, `register()` linking in `signaling.js`. Tests: `signup, login, logout` and the other account tests in `server.test.js`.
+- Host: `HostOptions.account`; `handle_offer` tries the account key after the session code (`Auth::Account`:
+  no prompt, code not spent); `relay.rs` sends `account` and `name` in `register`; `update_options`
+  re-registers when either changes. `Account`'s `Debug` prints nothing. Test: `account_logins`.
+- App: `features/authentication/` (`account.ts`: derivation, wrapping, server calls;
+  `AccountSettings.tsx`; `useAccount.ts`: `signIn`, `signOut`, `openMine`, `loginEnded`),
+  `features/devices/MyDevices.tsx` (`useMyDevices`, `MyDevices`), `updateSettings()` in
+  `useSettings.ts` (changing the server logs out), `rtc.ts` `connect({ account })`. Tests: `account.test.ts` (vector, wrapping, against the real
+  server), `rtc.test.ts` (connect with the key).
+
+**Rejected.**
+- The server vouching for "same account" in the offer: simplest, but the server becomes a master key.
+- Deriving the proof key from the account password: offline-crackable from one recorded connection.
+- Password reset: impossible without giving the server the key. Recovery is a new account.
+
 ## 4. How errors are handled
 
 The rules below apply to every component. The per-file sections show where each one is used.
@@ -620,7 +661,7 @@ messages are ignored while `perms.control` is off. Files are refused while `perm
 
 **UI.**
 - **Host settings are validated by the engine before they are saved.** `updateSettings()` in
-  `App.tsx` awaits `updateHostOptions(...)` and calls `setSettings` only if it resolves. A setting
+  `features/settings/useSettings.ts` awaits `updateHostOptions(...)` and calls `setSettings` only if it resolves. A setting
   the engine would reject (a password shorter than 12 characters, a bad server URL) never reaches
   localStorage, so the next "Start sharing" can't fail on it.
 - **Bad server data is treated as unreachable.** `rtc.ts` treats a `/ice` response whose
@@ -665,7 +706,7 @@ Failure`), and one `catch` at the bottom routes them to `fail()`. Anything else 
 ### 4.3 Contain the blast radius
 
 **One bad message costs one connection, not the process.** The WebSocket `message` handler in
-`server/src/app.js` wraps `register` and `answer` in try/catch and terminates only that socket:
+`server/src/signaling.js` wraps `register` and `answer` in try/catch and terminates only that socket:
 
 ```js
 // An exception here (e.g. SQLite busy/full/IO error) would otherwise crash the whole process
@@ -704,9 +745,9 @@ is ignored and the host stays connected; there is a test for this.
 
 **Kinds of UI error:**
 - **Form errors** appear under the field, for example `pwErr` and `serverErr` in `Settings.tsx`,
-  and `connect()` in `App.tsx` returning a string.
+  and `connect()` in `useConnect.ts` returning a string.
 - **Session failures** appear on the viewer cover with an action (`failText()`, Reconnect or Back).
-- **Background failures** become an error toast (`fail` in `App.tsx`).
+- **Background failures** become an error toast (`fail` in `app/App.tsx`).
 
 **Ignored on purpose:**
 - `clipboardWrite(...).catch(() => {})` in `onHostMsg`: the clipboard may be locked by another app,
@@ -737,21 +778,31 @@ loop forever.
 
 ## 5. Connection server: `server/`
 
-### `server/src/app.js`
+### `server/src/`: one module per domain
 
-**What.** The whole server: `configFromEnv()`, `openDb()`, `limiter()`, `iceServers()`, and
-`createServer(cfg)`, which returns `{ server, close }`.
+| File | What |
+|---|---|
+| `app.js` (~110 lines) | `createServer(cfg)`, which returns `{ server, close }`: wires the modules together, owns the HTTP router (`/health`, `/ice`, `/d/<id>/offer`, `/account/*`), CORS, the one timer, and `close()`. Re-exports `configFromEnv`, `ipKey` and `normEmail` for `index.js` and the tests. |
+| `config.js` | `configFromEnv()`: env → config object, refusing unsafe values (§4.1). |
+| `db.js` | `openDb()`: tables, migrations, and the device, account and session queries. |
+| `limits.js` | `limiter()` (§3.7) and `ipKey()`. |
+| `http.js` | `reply()`, `HttpError`, `readBody()`, `MAX_BODY`. |
+| `signaling.js` (~190 lines) | `createSignaling()`: the host WebSocket registry (`online`), `register()`, `answer()`, and the offer relay (`offer()`, `pending`, `take()`, `settle()`). |
+| `accounts.js` | `createAccounts()`: the `/account/*` routes and their limits; `normEmail()`. |
+| `turn.js` | `iceServers()` and `TURN_TTL_S` (§3.5). |
+| `index.js` | Entry point (below). |
 
-**Why one file, and why a factory.** `createServer` takes a config object and returns the server
-without listening. The tests start real servers on port 0 with an in-memory DB (`DB_PATH:
-':memory:'`) and short timeouts (`OFFER_TIMEOUT_MS`, `REGISTER_TIMEOUT_MS`), with no mocking. At
-about 340 lines, splitting it into modules would add navigation without adding clarity.
+**Why split by domain, and why a factory.** Each file is one thing you would change on its own:
+TURN credentials, the account routes, the live host registry. `createServer` takes a config object
+and returns the server without listening. The tests start real servers on port 0 with an in-memory
+DB (`DB_PATH: ':memory:'`) and short timeouts (`OFFER_TIMEOUT_MS`, `REGISTER_TIMEOUT_MS`), with no
+mocking. They import only `app.js` (hence its re-exports), so the modules behind it can move freely.
 
-**Why `ws` plus `node:http`, with no framework.** There are three HTTP routes and one WebSocket
-path. Express would add a dependency and middleware ordering for no benefit. The only npm dependency
+**Why `ws` plus `node:http`, with no framework.** There are a handful of HTTP routes and one
+WebSocket path. Express would add a dependency and middleware ordering for no benefit. The only npm dependency
 is `ws`.
 
-**How an offer flows:**
+**How an offer flows** (`signaling.js`):
 
 1. **Rate limit.** `offer()` checks the per-IP rate limit first.
 2. **Validation.** It reads and validates the body.
@@ -772,8 +823,9 @@ is `ws`.
   answer.
 
 **Heartbeat.**
-- One `setInterval` (`PING_MS`, 30 s) pings every socket, terminates those that missed the last
-  pong, and prunes the rate-limit maps.
+- One `setInterval` in `app.js` (`PING_MS`, 30 s) calls `signaling.heartbeat()`, which pings every
+  socket and terminates those that missed the last pong, and prunes the rate-limit maps (and, hourly,
+  devices unseen for `DEVICE_TTL_DAYS`).
 - The host side also has an idle timeout and reconnects if the server goes quiet. That is engine
   internals; see §8.
 
@@ -849,14 +901,34 @@ container at 3 × 10 MB.
 
 ## 7. React UI: `apps/desktop/src/`
 
+### Layout
+
+| Folder | What |
+|---|---|
+| `main.tsx`, `App.css` | Entry point (§4.3) and the one stylesheet for the app screens. |
+| `app/App.tsx` (~165 lines) | The shell: navigation, toasts, and the host-side banner, chat and approval modal. It calls the feature hooks and passes their results down. |
+| `components/ui.tsx` | Shared widgets with no feature logic. |
+| `lib/` | `api.ts` (the Tauri contract), `settings.ts` (`Settings`, `Account`, `DEFAULT_SETTINGS`, `hostOpts`), `utils.ts` (`useStored`, `addMsg`, formatters, `uid`, shared data types). |
+| `features/remote-session/` | The viewer: `rtc.ts`, `Viewer.tsx`, `Chat.tsx`, `Files.tsx`, `Menu.tsx`; the Connect page and `useConnect.ts` (`connect()`, the current target, recents). |
+| `features/hosting/` | `Home.tsx`, `Host.tsx` (banner and approval modal), `useHosting.ts` (status, events, the safety poll, incoming chat). |
+| `features/authentication/` | `account.ts`, `AccountSettings.tsx`, `useAccount.ts` (§3.17). |
+| `features/devices/` | `MyDevices.tsx` ("Your devices"). |
+| `features/settings/` | `Settings.tsx`, `useSettings.ts` (`updateSettings()`, the theme). |
+| `features/address-book/`, `features/history/` | `Book.tsx`, `History.tsx`. |
+
+**Why folders by feature.** A change to one feature (the viewer, accounts, hosting) touches one
+folder, and its state lives in that folder's hook rather than in one big `App.tsx`. Only what two
+features share goes in `lib/` or `components/`. A feature imports another feature's file only where
+it uses that feature's logic (`account.ts` reuses `hex` and `readCapped` from `rtc.ts`).
+
 ### Principles
 
 **Plain modules for non-React logic.** `rtc.ts` is framework-free, and pure helpers are exported
 from it. `rtc.test.ts` imports them and runs directly in Node with `--experimental-strip-types`.
-That is why `rtc.ts` and `app/lib.ts` import `./api.ts` *with* the `.ts` extension. A comment there
-says so.
+That is why `rtc.ts`, `lib/utils.ts` and `account.ts` (run by `account.test.ts`) import with the `.ts`
+extension. A comment in each says so.
 
-**Effects are rare, by design.** There are 23 `useEffect` calls in about 2 400 lines. Every one
+**Effects are rare, by design.** There are 27 `useEffect` calls in about 3 000 lines. Every one
 synchronizes with something outside React:
 
 - an `RTCPeerConnection`;
@@ -869,8 +941,9 @@ synchronizes with something outside React:
 **Nothing else needs an effect:**
 - **Derived values are computed during render.** For example `live`, `controlling`, `clipReason`,
   `filesReason` and `chatReason` in `Viewer.tsx`, and `next` in `useFiles`.
-- **User actions do their work in the event handler.** For example `connect()`, `updateSettings()`
-  and `toggleSharing()` in `App.tsx`, and `saveServer()` in `Settings.tsx`.
+- **User actions do their work in the event handler.** For example `connect()` in `useConnect.ts`,
+  `updateSettings()` in `useSettings.ts`, `toggleSharing()` in `app/App.tsx`, and `saveServer()` in
+  `Settings.tsx`.
 
 **Why.** An effect that copies props into state, or reacts to state to do an action, renders twice,
 can loop, and hides cause and effect. `eslint-plugin-react-hooks` v7 with the React Compiler rules
@@ -888,14 +961,15 @@ But its callbacks need the *current* `quality`, `perms`, `hello`, `since`, `clip
 WebRTC session and reconnect. `onPhase`, `onHostMsg` and `onStats` are wrapped in `useEffectEvent`,
 so they always see the latest render's values and aren't dependencies. The same pattern appears in:
 
-- `onEvent` in `App.tsx`, which reads `chatOpen` without re-subscribing to `host-event`;
-- `firstRun` in `App.tsx`, which reads the settings once at mount;
-- `receive` in `viewer/Chat.tsx`, which reads `open`.
+- `onEvent` in `useHosting.ts`, which reads `chatOpen` without re-subscribing to `host-event`;
+- `firstRun` in `app/App.tsx`, which reads the settings once at mount;
+- `loginEnded` in `useAccount.ts`, which runs when the device list says the server ended this login;
+- `receive` in `Chat.tsx`, which reads `open`.
 
 **Rejected.** `useRef` mirrors of state, kept in sync by hand. It is the same idea, but easy to
 forget to update.
 
-### `api.ts`
+### `lib/api.ts`
 
 **What.** The typed mirror of PROTOCOL §4: the Tauri commands as one-line `invoke` wrappers, the
 `HostEvent` union, and the limits and presets from §1 and §3 (`MAX_MSG`, `MAX_CHAT`, `FILE_CHUNK`,
@@ -909,7 +983,7 @@ forget to update.
   display string.
 - `saveScreenshot` passes raw PNG bytes as the invoke body, so there is no base64 or JSON overhead.
 
-### `rtc.ts`
+### `features/remote-session/rtc.ts`
 
 **What.** The viewer:
 
@@ -1028,7 +1102,7 @@ every v2 feature is disabled with the reason "runs an older RemoteDesk that does
 **Screenshots.** The current frame is drawn to a canvas at native resolution. `toBlob` encodes it
 off the main thread, and the bytes go to `save_screenshot`.
 
-### `viewer/Chat.tsx`, `viewer/Files.tsx`, `viewer/ui.tsx`
+### `Chat.tsx`, `Files.tsx`, `Menu.tsx`
 
 **`useChat`.**
 - Lives in the Viewer, not per session, so chat history survives a reconnect.
@@ -1054,46 +1128,53 @@ Details:
 - **Session loss.** Losing the session aborts with "Connection lost" and marks the item `failed`.
   **Retry** re-queues the file under a new id, because the host has discarded the old one.
 
-**`viewer/ui.tsx`.** `Menu` (toolbar popover) and `Option`. The open-menu id lives in the Viewer, so
+**`Menu.tsx`.** `Menu` (toolbar popover) and `Option`. The open-menu id lives in the Viewer, so
 only one menu is open at a time.
 
-### `App.tsx`
+### `app/App.tsx` and the feature hooks
 
-**What.**
-- Top-level state: settings, recent connections, address book and history, all through `useStored`.
-- The host status, with event subscription and the safety poll.
-- Navigation and toasts.
-- The host-side red banner and chat.
-- The approval modal.
+**What `App.tsx` holds.**
+- The address book and history (`useStored`), navigation and toasts (`fail` turns any rejection
+  into an error toast).
+- The host-side red banner and chat, and the approval modal.
+- The wiring: it calls `useHosting`, `useSettings`, `useConnect` and `useAccount` and passes what
+  they return to the pages.
 
 **Why the banner and modal are here.** They are outside the page switch and outside the Viewer, so
 they show on every screen. The Viewer can't hide the "being controlled" banner or the approval
 dialog.
 
-**Settings flow** (§4.1): `updateSettings()` asks the engine first and saves only accepted values.
-The host keys are listed in `HOST_KEYS`.
+**`useHosting`** (`features/hosting/useHosting.ts`): the host status, the event subscription and
+the safety poll (§3.9), and incoming chat with its unread count.
 
-**`connect()`.**
+**`useSettings`** (`features/settings/useSettings.ts`): the stored settings and the theme. Settings
+flow (§4.1): `updateSettings()` asks the engine first and saves only accepted values. The host keys
+are listed in `HOST_KEYS`.
+
+**`useConnect`** (`features/remote-session/useConnect.ts`), `connect()`:
 - Validates before anything is recorded: by ID needs a server; an address must parse with
   `baseUrl()`; the code can't be empty.
 - Returns an error string for the form, or null.
 - **Recent entries never store the code.** `scrubRecent` also removes codes saved by older versions.
   A stale code replayed from Recent would only count toward the host's lockout.
 
-**`RequestModal` key.** The modal is keyed by `name|ip|expires_ms`, so a new request remounts it and
+**`RequestModal` key.** The modal is keyed by the request's `id`, so a new request remounts it and
 restarts its state.
 
-### `app/*`
+### The other screens and shared files
 
 | File | What | Notes |
 |---|---|---|
-| `lib.ts` | Shared types, `useStored` (localStorage-backed state), `useNow`, `hostOpts`, formatters, `secondsLeft` | `useStored` survives corrupt JSON by falling back to the default. Passwords in it are stored sealed (`seal`, DPAPI); `App.tsx` seals older plain-text ones on the first start. |
-| `Host.tsx` | `ControlBanner` (live permission toggles, chat, Disconnect) and `RequestModal` | Decline has focus by default, so Enter or Space can't accept by accident. Escape (`onCancel`) declines. Accept is disabled once the countdown reaches 0. "On your network" vs "Over the internet" comes from `via`. |
-| `Home.tsx` | Sharing switch, Your ID (online state), session code, addresses with copy-link | The online chip mirrors `HostStatus.online`. |
-| `Connect.tsx` | `ConnectForm` (pasting a share link fills both fields), LAN discovery list, recents | Discovery results from a page you already left are dropped (`stale` flag). |
-| `Book.tsx`, `History.tsx` | Address book (optional saved secret for one-click connect) and session history | History is capped at 200 entries, recents at 8. |
-| `Settings.tsx` | Device, security, internet server, viewing, folders | `serverUrl()` normalizes the URL before it is sent to the engine. Errors show under the field. |
-| `ui.tsx` | Icons, `Copy`, `Switch`, `SecretInput`, `ConfirmButton`, `Toasts`, `ChatPanel` | `ChatPanel` enforces `MAX_CHAT` in UTF-8 bytes. Error toasts and toasts with a button stay 10 s, others 6 s. At most 4 toasts are shown. |
+| `lib/utils.ts` | Shared data types, `useStored` (localStorage-backed state), `useNow`, `addMsg`, formatters, `secondsLeft`, `uid` | `useStored` survives corrupt JSON by falling back to the default. Passwords in it are stored sealed (`seal`, DPAPI); `App.tsx` seals older plain-text ones on the first start. |
+| `lib/settings.ts` | `Settings`, `Account`, `DEFAULT_SETTINGS`, `hostOpts` | `hostOpts` turns the settings into the engine's `HostOptions`. |
+| `features/hosting/Host.tsx` | `ControlBanner` (live permission toggles, chat, Disconnect) and `RequestModal` | Decline has focus by default, so Enter or Space can't accept by accident. Escape (`onCancel`) declines. Accept is disabled once the countdown reaches 0. "On your network" vs "Over the internet" comes from `via`. |
+| `features/hosting/Home.tsx` | Sharing switch, Your ID (online state), session code, addresses with copy-link | The online chip mirrors `HostStatus.online`. |
+| `features/remote-session/Connect.tsx` | `ConnectForm` (pasting a share link fills both fields), LAN discovery list, recents | Discovery results from a page you already left are dropped (`stale` flag). |
+| `features/address-book/Book.tsx`, `features/history/History.tsx` | Address book (optional saved secret for one-click connect) and session history | History is capped at 200 entries, recents at 8. |
+| `features/devices/MyDevices.tsx` | `useMyDevices` (polls the device list every 15 s), `MyDevices` (Home) | A list fetched for an earlier login is never shown for a new one. Own PCs connect only while online; offline ones can be removed. |
+| `features/authentication/` | `AccountSettings` (Settings), `useAccount` (`signIn`, `signOut`, `openMine`, `removeMine`, `loginEnded`), `account.ts` | Sign-up asks for the password twice: there's no reset. |
+| `features/settings/Settings.tsx` | Device, security, internet server, viewing, folders | `serverUrl()` normalizes the URL before it is sent to the engine. Errors show under the field. |
+| `components/ui.tsx` | Icons, `Copy`, `Switch`, `SecretInput`, `ConfirmButton`, `Toasts`, `ChatPanel` | `ChatPanel` enforces `MAX_CHAT` in UTF-8 bytes. Error toasts and toasts with a button stay 10 s, others 6 s. At most 4 toasts are shown. |
 
 ### `main.tsx` and `eslint.config.js`
 
@@ -1107,6 +1188,13 @@ restarts its state.
 
 The engine is a Rust library (`host/src/lib.rs` and its modules) plus a small CLI (`main.rs`). The
 Tauri shell and the CLI both drive it through one type, `Host`.
+
+**Why modules, not crates.** Each file is one responsibility (types, shared state, the WebRTC
+session, the data channel, signaling, secret checks, capture, input, …), so a change is read and
+reviewed in one place. They stay modules of one crate: they share `pub(crate)` state (`Shared`,
+`Live`) and constants, and separate crates would turn that into public API and slower builds with no
+boundary that needs it yet. Split a crate out when something real needs one, such as a second
+consumer or a platform-specific backend.
 
 ### Threads and the runtime, and why both
 
@@ -1140,9 +1228,52 @@ Each connected session adds:
 
 ### `lib.rs`
 
-**Public types.** `HostOptions`, `Perms`, `Via`, `Online`, `ApprovalRequest`, `SessionInfo`, `Peer`
-and `HostEvent` are the PROTOCOL §4 serde shapes. The shell serializes them as they are, so the
-field names are the contract.
+**What.** The module list, the constants several modules share (`MAX_MSG`, `MAX_CHAT`,
+`GATHER_TIMEOUT`, `OUT_QUEUE`, …), small helpers (`clean`, `now_ms`, `new_token`), and `Host`, the
+public API. Everything else is a module by responsibility, below.
+
+**`clean()`.** Strips control characters and invisible bidi/format characters from any name shown
+to a person: the device name, the viewer name, discovered names and file names. Without it, a
+viewer named `invoice\u{202E}fdp.exe` would display as `invoiceexe.pdf`.
+
+**`Host`** (the public API):
+
+- `update_options` restarts the relay only when `server` changed.
+- `set_permissions` releases held input when control is turned off, and tells the viewer.
+- `respond` answers the pending request.
+- `disconnect_viewer` clears **all** resume tokens and kicks the live session and any session still
+  connecting.
+
+**`Drop for Host`** shuts everything down in order:
+
+1. Declines the pending request.
+2. Stops discovery, kicks sessions, unblocks and joins the HTTP thread.
+3. **Frees the port.** It pokes the port over loopback until it is free. tiny_http on Windows can't
+   wake its accept thread by connecting to `0.0.0.0`, so without this the port stays bound and
+   "Stop sharing" → "Start sharing" would fail. The test `stop_frees_the_port` covers this.
+4. Aborts the relay.
+5. Shuts the runtime down on a plain thread, because tokio panics if a runtime is dropped inside
+   async code.
+
+### `types.rs`
+
+**Public types.** `HostOptions`, `Account`, `Perms`, `Via`, `OnlineState`, `Online`,
+`ApprovalRequest`, `SessionInfo`, `Peer` and `HostEvent` are the PROTOCOL §4 serde shapes. The shell
+serializes them as they are, so the field names are the contract.
+
+**`validate_options()`.** The single validator. It is used by `Host::start`,
+`Host::update_options`, and the shell's `update_host_options` when not sharing. It does three
+things:
+
+- **Normalizes:** an empty password or server becomes none, the trailing `/` is stripped, and a
+  blank name becomes the PC's name.
+- **Rejects:** passwords under 12 characters (`MIN_PASSWORD`) or shaped like a session code
+  (`looks_like_code()`, 16 hex digits: the viewer would prove it as a code, §10), plain `http://`
+  servers outside this network, and servers that aren't `http(s)://` or that contain whitespace, `?`
+  or `#`. A query or fragment would end up inside the derived `/host` WebSocket URL.
+- **Cleans the device name** with `clean()`.
+
+### `state.rs`
 
 **`Shared`.** The state every thread sees. Each field has its own `Mutex`:
 
@@ -1158,20 +1289,20 @@ It also holds a `kick: Notify` and the `on_event` callback. **`Live`** holds one
 its outgoing queue, monitor, quality, monitor rect, `stop` flag, `want_idr`, clipboard echo guard,
 its own resume token, and the token it was accepted with.
 
-**`validate_options()`.** The single validator. It is used by `Host::start`,
-`Host::update_options`, and the shell's `update_host_options` when not sharing. It does three
-things:
+**`clip_msg()`** builds a `clip` message and returns `None` if it would be over `MAX_MSG` once
+serialized (the test `clip_fits_serialized`).
 
-- **Normalizes:** an empty password or server becomes none, the trailing `/` is stripped, and a
-  blank name becomes the PC's name.
-- **Rejects:** passwords under 12 characters or shaped like a session code (16 hex digits: the viewer
-  would prove it as a code, §10), plain `http://` servers outside this network, and servers that aren't `http(s)://` or that contain
-  whitespace, `?` or `#`. A query or fragment would end up inside the derived `/host` WebSocket URL.
-- **Cleans the device name** with `clean()`.
+**`Guard`.** Its `Drop` does the cleanup on every exit path:
 
-**`clean()`.** Strips control characters and invisible bidi/format characters from any name shown
-to a person: the device name, the viewer name, discovered names and file names. Without it, a
-viewer named `invoice\u{202E}fdp.exe` would display as `invoiceexe.pdf`.
+- sets `stop`, which ends capture and `poll_host`;
+- calls `release_all()` so no key or button stays held;
+- starts the resume token's 60 s grace (`Resumes::ended`);
+- clears `Shared::session` *only if it is still this session*;
+- emits `Disconnected`.
+
+Doing this in `Drop` means an early `return`, or a panic, can't skip it.
+
+### `session.rs`
 
 **`ice_servers()`.** Converts the browser-style `RTCIceServer[]` JSON from the server into
 webrtc-rs servers. It drops entries webrtc-rs would reject, such as a bad URL or TURN without
@@ -1193,14 +1324,6 @@ fewer ICE servers rather than fail the session.
 It then sets the remote description, creates the answer, and waits up to `GATHER_TIMEOUT` (5 s) for
 gathering. It spawns `stream_session` and returns the local description as JSON. Any error becomes
 a 500 with the error text, logged as `offer failed`.
-
-**`ViewerFeedback`** is an RTCP interceptor. webrtc-rs swallows inbound RTCP at the end of the
-interceptor chain unless one marks it `DeliverToApplication`. This interceptor sits last and marks
-only the packets the session acts on:
-
-- **PLI and FIR.** Without them the viewer's keyframe requests never reach the encoder, and after
-  packet loss the picture would stay broken until the next timed keyframe.
-- **Receiver reports.** Bandwidth adaptation reads loss from them (§3.15).
 
 **`stream_session()`.** The life of one session:
 
@@ -1226,15 +1349,17 @@ only the packets the session acts on:
 `Disconnected` is deliberately ignored in `on_connection_state_change`. It is often a short blip,
 and webrtc-rs moves on to `Failed` by itself if it doesn't recover.
 
-**`Guard`.** Its `Drop` does the cleanup on every exit path:
+### `feedback.rs`
 
-- sets `stop`, which ends capture and `poll_host`;
-- calls `release_all()` so no key or button stays held;
-- starts the resume token's 60 s grace (`Resumes::ended`);
-- clears `Shared::session` *only if it is still this session*;
-- emits `Disconnected`.
+**`ViewerFeedback`** is an RTCP interceptor. webrtc-rs swallows inbound RTCP at the end of the
+interceptor chain unless one marks it `DeliverToApplication`. This interceptor sits last and marks
+only the packets the session acts on:
 
-Doing this in `Drop` means an early `return`, or a panic, can't skip it.
+- **PLI and FIR.** Without them the viewer's keyframe requests never reach the encoder, and after
+  packet loss the picture would stay broken until the next timed keyframe.
+- **Receiver reports.** Bandwidth adaptation reads loss from them (§3.15).
+
+### `channel.rs`
 
 **`channel_task()`.** Owns the data channel:
 
@@ -1280,28 +1405,17 @@ permissions:
   Text equal to `last_clip` (what the viewer last set) isn't echoed back. Text over `MAX_MSG` once
   serialized (`clip_msg()`) is logged and skipped.
 
-**`Host`** (the public API):
+### `platform.rs`
 
-- `update_options` restarts the relay only when `server` changed.
-- `set_permissions` releases held input when control is turned off, and tells the viewer.
-- `respond` answers the pending request.
-- `disconnect_viewer` clears **all** resume tokens and kicks the live session and any session still
-  connecting.
-
-**`Drop for Host`** shuts everything down in order:
-
-1. Declines the pending request.
-2. Stops discovery, kicks sessions, unblocks and joins the HTTP thread.
-3. **Frees the port.** It pokes the port over loopback until it is free. tiny_http on Windows can't
-   wake its accept thread by connecting to `0.0.0.0`, so without this the port stays bound and
-   "Stop sharing" → "Start sharing" would fail. The test `stop_frees_the_port` covers this.
-4. Aborts the relay.
-5. Shuts the runtime down on a plain thread, because tokio panics if a runtime is dropped inside
-   async code.
+`device_name()`, `clipboard_text()`, `clipboard_seq()`, `cursor_shape()` and `set_clipboard_text()`:
+the Windows calls outside capture and input. They are public because the Tauri shell uses some of
+them too (`device_name`, the clipboard commands).
 
 ### `signal.rs`
 
-**What.** HTTP signaling and all offer authentication.
+**What.** HTTP signaling, and `handle_offer`: the one place that decides whether an offer gets in. The
+secret checks it calls are in `auth.rs`; every test of the two stays here, because they drive
+`handle_offer`.
 
 **`bind_http()`** tries ports 8080–8089 and reports which one it got. **`serve()`** handles each
 request on its own thread, because an offer can wait 30 s for approval. This is marked `ponytail:`:
@@ -1344,6 +1458,17 @@ or approved, since it proves nothing.
 - Emits `Request`, waits up to 30 s, clears only *its own* pending entry, and emits `RequestClosed`.
 - It can't tell that a viewer has given up: tiny_http and the relay give no signal for that.
   PROTOCOL §1 states this.
+
+### `auth.rs`
+
+**What.** Everything that checks a secret, with no I/O: the proofs (`auth_key`, `fingerprints`,
+`proves`, `device_key`, `answer_mac`; PROTOCOL §1.1), the SPAKE2 password handshake (`pw_scalar`,
+`pake_key`, `pake_respond`; §1.2), and the three stores below with their limits (`MAX_FAILS`,
+`GLOBAL_FAILS`, `LOCKOUT`, `RESUME_GRACE`, `MAX_PAKES`, `PAKE_TTL`). `handle_offer` in `signal.rs`
+makes the decision with them.
+
+**`Pakes`.** Password handshakes between step 1 and step 2: at most `MAX_PAKES` (64), each for
+`PAKE_TTL` (60 s); `take` is single-use, and a password change clears them all.
 
 **`Limiter`.** Per-IP `(count, window start)`. The 5th failure restarts the clock as a 60 s
 lockout. Entries older than 60 s are pruned on each new failure, so the map can't grow without
@@ -1504,7 +1629,7 @@ The browser viewer served at `GET /`. It speaks the v1 subset (video, mouse, key
 
 ## 9. Tauri shell: `apps/desktop/src-tauri/`
 
-**What.** `src/lib.rs` is about 320 lines. It holds the commands from PROTOCOL §4, the tray, window
+**What.** `src/lib.rs` is about 380 lines. It holds the commands from PROTOCOL §4, the tray, window
 behavior and logging. `main.rs` only calls `desktop_lib::run()`.
 
 **`AppState`.** `host: Mutex<Option<Host>>` plus `perms: Mutex<Perms>`. Permissions live here, not
@@ -1636,6 +1761,18 @@ so the host can't be used to reflect traffic at internet addresses.
 **Visibility.** A red banner while controlled, which is shown on every screen and kept visible after
 a UI crash.
 
+**Accounts** (§3.17, PROTOCOL §5.3).
+- The account key, not the server, lets a viewer in: it's random, held only by signed-in PCs, and
+  stored on the server only AES-GCM-encrypted under a key derived from the password.
+- The server stores SHA-256 of `auth` and of login tokens, never the tokens themselves.
+- Login guesses: 10 a minute per IP, 100 wrong a minute per email from all IPs (so one IP can't lock the
+  owner out); sign-ups 10 an hour per
+  IP (/48). An account sees and removes only its own devices.
+- An account proof is bound to the device ID dialled, so the server can't redirect it to another of
+  the account's PCs.
+- Anyone with the account password can control every signed-in, sharing PC without a prompt. The app
+  says so at sign-up and asks for at least 12 characters.
+
 **Identity on the server.**
 - Device IDs are proven by a 256-bit key that is stored only hashed on the server.
 - A stolen ID without the key gets `bad_key`.
@@ -1675,6 +1812,12 @@ a backup or another account's admin copy of the disk yields nothing. Malware run
 user can still call `unseal`, as with any per-user secret store. Older plain-text values are sealed on
 the first start. The address book never shows a saved password again: it can only be kept, replaced
 or forgotten. Test: `seal_round_trip`.
+
+**Accounts have no email check, reset or password change.** The email is just a name, so someone can
+take yours first. Changing the password would mean re-wrapping the key on one PC and logging in again
+everywhere; not built yet. A stolen PC still holds the account key until the account is replaced:
+removing it from "Your devices" logs it out on the server (it can't list itself again), but the key it
+already has keeps working. Real revocation needs per-device keys or replacing the key on every PC.
 
 **`identity.json` holds the device key in plain text** in the user's config directory. Anyone who
 can read it can register as that ID.

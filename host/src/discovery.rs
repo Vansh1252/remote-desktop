@@ -91,7 +91,13 @@ pub fn discover(timeout: Duration) -> Vec<Peer> {
 pub(crate) fn local_ipv4() -> Vec<Ipv4Addr> {
     let mut ips: Vec<Ipv4Addr> = (device_name().as_str(), 0)
         .to_socket_addrs()
-        .map(|it| it.filter_map(|a| match a.ip() { IpAddr::V4(v) if !v.is_loopback() => Some(v), _ => None }).collect())
+        .map(|it| {
+            it.filter_map(|a| match a.ip() {
+                IpAddr::V4(v) if !v.is_loopback() => Some(v),
+                _ => None,
+            })
+            .collect()
+        })
         .unwrap_or_default();
     ips.dedup();
     ips
@@ -119,8 +125,21 @@ mod tests {
             assert!(!lan_source(bad.parse().unwrap()), "{bad}");
         }
 
-        let opts = crate::HostOptions { device_name: "T".into(), password: None, require_approval: true, server: None };
-        let sh = Arc::new(Shared::new("t".into(), 1234, opts, crate::Perms::default(), Box::new(|_| {}), std::sync::mpsc::channel().0));
+        let opts = crate::HostOptions {
+            device_name: "T".into(),
+            password: None,
+            require_approval: true,
+            server: None,
+            account: None,
+        };
+        let sh = Arc::new(Shared::new(
+            "t".into(),
+            1234,
+            opts,
+            crate::Perms::default(),
+            Box::new(|_| {}),
+            std::sync::mpsc::channel().0,
+        ));
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = sock.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));

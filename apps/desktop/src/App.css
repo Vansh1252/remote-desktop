@@ -348,3 +348,10 @@ input[type="checkbox"] { accent-color: var(--live); width: 16px; height: 16px; m
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* Account (Settings) */
+.account-in { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 6px 0; }
+.account-in p { margin: 0; }
+.account-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; padding: 6px 0; }
+.account-form .hint, .account-form .error, .account-actions { grid-column: 1 / -1; margin: 0; }
+.account-actions { display: flex; gap: 8px; }

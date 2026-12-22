@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { errText, FILE_CHUNK } from '../api';
-import { fmtSize } from '../app/lib';
-import { Icon } from '../app/ui';
-import type { HostMsg, Session } from '../rtc';
+import { errText, FILE_CHUNK } from '../../lib/api';
+import { fmtSize } from '../../lib/utils';
+import { Icon } from '../../components/ui';
+import type { HostMsg, Session } from './rtc';
 
 type Status = 'queued' | 'sending' | 'saving' | 'done' | 'failed' | 'cancelled';
 export type Item = { id: number; file: File; sent: number; speed: number; status: Status; error?: string };

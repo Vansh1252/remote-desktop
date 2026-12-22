@@ -1,8 +1,9 @@
 import { useState, type FormEvent, type ReactNode } from 'react';
-import { errText, openFolder, QUALITIES, type Quality } from '../api';
-import { serverUrl } from '../rtc';
-import type { Settings, Theme, ToastFn } from './lib';
-import { Icon, SecretInput, Switch } from './ui';
+import { errText, openFolder, QUALITIES, type Quality } from '../../lib/api';
+import { serverUrl } from '../remote-session/rtc';
+import type { Settings, Theme } from '../../lib/settings';
+import type { ToastFn } from '../../lib/utils';
+import { Icon, SecretInput, Switch } from '../../components/ui';
 
 function Row({ id, title, desc, children }: { id: string; title: string; desc?: ReactNode; children: ReactNode }) {
   return (
@@ -34,8 +35,9 @@ function Segmented<T extends string>({ name, labelledBy, value, options, onChang
 const QUALITY_OPTIONS: [Quality | 'auto', string][] = [['auto', 'Automatic'], ...QUALITIES.map(x => [x.q, x.label] as [Quality, string])];
 
 // `update` rejects with the engine's message when it refuses a host option; nothing is saved then.
-export default function SettingsPage({ settings, update, toast, fail }: {
-  settings: Settings; update: (p: Partial<Settings>) => Promise<void>; toast: ToastFn; fail: (e: unknown) => void;
+// account: the Account section (features/authentication/AccountSettings.tsx).
+export default function SettingsPage({ settings, update, toast, fail, account }: {
+  settings: Settings; update: (p: Partial<Settings>) => Promise<void>; toast: ToastFn; fail: (e: unknown) => void; account: ReactNode;
 }) {
   const [name, setName] = useState(settings.deviceName);
   const [pw, setPw] = useState('');
@@ -67,6 +69,11 @@ export default function SettingsPage({ settings, update, toast, fail }: {
   return (
     <div className="page">
       <header className="page-head"><h1>Settings</h1></header>
+
+      <section className="card set-group" aria-labelledby="sg-account">
+        <h2 id="sg-account">Account</h2>
+        {account}
+      </section>
 
       <section className="card set-group" aria-labelledby="sg-device">
         <h2 id="sg-device">This device</h2>
@@ -106,7 +113,8 @@ export default function SettingsPage({ settings, update, toast, fail }: {
       <section className="card set-group" aria-labelledby="sg-net">
         <h2 id="sg-net">Internet</h2>
         <Row id="s-server" title="Connection server"
-          desc={<>Needed to connect over the internet by device ID, both ways. Leave empty to use only your local network.
+          desc={<>Needed to connect over the internet by device ID, both ways, and for your account. Changing it logs you out.
+            Leave empty to use only your local network.
             Set up your own: see docs/DEPLOY.md.</>}>
           <form className="pw-form" onSubmit={saveServer}>
             <input aria-labelledby="s-server" inputMode="url" value={server} spellCheck={false} autoComplete="off"

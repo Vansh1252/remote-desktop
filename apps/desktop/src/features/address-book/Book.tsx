@@ -1,8 +1,8 @@
 import { useState, type FormEvent } from 'react';
-import { baseUrl, classify, fmtId } from '../rtc';
-import { seal } from '../api';
-import { uid, type Device } from './lib';
-import { ConfirmButton, Icon, SecretInput } from './ui';
+import { baseUrl, classify, fmtId } from '../remote-session/rtc';
+import { seal } from '../../lib/api';
+import { uid, type Device } from '../../lib/utils';
+import { ConfirmButton, Icon, SecretInput } from '../../components/ui';
 
 export default function Book({ book, setBook, openDevice }: {
   book: Device[]; setBook: (f: (b: Device[]) => Device[]) => void; openDevice: (address: string, name?: string) => void;

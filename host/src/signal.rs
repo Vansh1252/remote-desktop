@@ -1,5 +1,5 @@
-//! Signaling (PROTOCOL.md §1): the HTTP offer endpoint, and the auth every offer goes through
-//! whichever way it arrived (secrets, rate limit, resume tokens, the host user's approval).
+//! Signaling (PROTOCOL.md §1): the HTTP offer endpoint, and the one decision every offer goes through
+//! whichever way it arrived (`handle_offer`: rate limit, secret via `auth`, the host user's approval).
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -8,24 +8,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
-use curve25519_dalek::scalar::Scalar;
-use curve25519_dalek::traits::Identity;
-use ring::{digest, hmac, pbkdf2};
 use serde_json::json;
 use webrtc::peer_connection::RTCIceServer;
 
+use crate::auth::{
+    GLOBAL_FAILS, answer_mac, device_key, fingerprints, hex, pake_respond, proves, random_scalar, unhex,
+};
 use crate::{ApprovalRequest, HostEvent, MAX_NAME, Pending, Shared, Via, answer, clean, now_ms};
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_FAILS: u32 = 5;
-/// Wrong secrets from all IPs together per LOCKOUT window before password logins pause (`Limiter`).
-const GLOBAL_FAILS: u32 = 20;
-const LOCKOUT: Duration = Duration::from_secs(60);
 /// Wrong secrets from all IPs per LOCKOUT window that make the host user hear about it.
 const WARN_FAILS: u32 = 5;
-/// How long a resume token outlives its session, to cover an auto-reconnect after a network drop.
-const RESUME_GRACE: Duration = Duration::from_secs(60);
 /// SDP offer cap, for the HTTP body and the relayed `sdp` alike.
 const MAX_BODY: usize = 64 * 1024;
 /// HTTP request headers cap.
@@ -35,232 +28,14 @@ const READ_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10
 /// Open HTTP connections, in all and per client IP. An offer holds one while it awaits approval.
 const MAX_CONNS: usize = 32;
 const MAX_CONNS_PER_IP: usize = 4;
-/// Password handshakes waiting for their second request (`Pakes`), and how long each may wait.
-const MAX_PAKES: usize = 64;
-const PAKE_TTL: Duration = Duration::from_secs(60);
 static INDEX: &str = include_str!("../static/index.html");
 
 #[derive(Debug, PartialEq)]
 enum Auth {
+    Account,
     Code,
     Password,
     Resume,
-}
-
-// ---- Proof of the secret (PROTOCOL.md §1.1) ----
-// The viewer never sends the code/password: whoever relays the SDP (the LAN, the connection server)
-// could read it, and could swap the DTLS fingerprints to sit in the middle. It sends
-// HMAC(K, offer fingerprints + name) instead, and we answer with HMAC(K, both sides' fingerprints).
-// Session code and resume tokens: K = PBKDF2(secret); they are random, so a recorded proof can't be
-// guessed back. The password is human-chosen: its K comes from a PAKE (§1.2) instead. Mirrors rtc.ts.
-
-pub(crate) fn hex(b: &[u8]) -> String {
-    b.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Lowercase or uppercase hex → bytes. None on an odd length or any other character.
-pub(crate) fn unhex(h: &str) -> Option<Vec<u8>> {
-    if !h.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..h.len()).step_by(2).map(|i| h.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok())).collect()
-}
-
-/// K for a secret. ~100k HMACs: derive once per secret (start, new code, new resume token).
-pub(crate) fn auth_key(secret: &str) -> hmac::Key {
-    let mut k = [0u8; 32];
-    let rounds = std::num::NonZeroU32::new(100_000).expect("non-zero");
-    pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, rounds, b"remotedesk-v3", secret.as_bytes(), &mut k);
-    hmac::Key::new(hmac::HMAC_SHA256, &k)
-}
-
-/// Every `a=fingerprint` value, lowercased, sorted, deduped, '\n'-joined. "" = none.
-pub(crate) fn fingerprints(sdp: &str) -> String {
-    const P: &str = "a=fingerprint:";
-    let mut v: Vec<String> = sdp
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.get(..P.len()).is_some_and(|p| p.eq_ignore_ascii_case(P)))
-        .map(|l| l[P.len()..].trim().to_lowercase())
-        .collect();
-    v.sort();
-    v.dedup();
-    v.join("\n")
-}
-
-/// `tag` (hex, the token after its prefix) is HMAC(key, offer fingerprints + the name as sent). Constant-time.
-fn proves(key: &hmac::Key, tag: &str, offer_fp: &str, name: &str) -> bool {
-    let tag = Some(tag).filter(|h| h.len() == 64).and_then(unhex);
-    tag.is_some_and(|t| hmac::verify(key, format!("rd3|offer|{offer_fp}|{name}").as_bytes(), &t).is_ok())
-}
-
-/// The answer's `mac`: we know the secret and saw these offer fingerprints.
-fn answer_mac(key: &hmac::Key, offer_fp: &str, answer_sdp: &str) -> String {
-    hex(hmac::sign(key, format!("rd3|answer|{offer_fp}|{}", fingerprints(answer_sdp)).as_bytes()).as_ref())
-}
-
-// ---- Password handshake (PROTOCOL.md §1.2): SPAKE2 over ristretto255 ----
-// A MAC keyed by PBKDF2(password) lets whoever records it try passwords offline as fast as they can
-// hash. With SPAKE2 the key comes from a Diffie-Hellman exchange blinded by the password, so a
-// recording is useless and each guess costs a live attempt (counted by `Limiter`). Mirrors rtc.ts.
-
-fn sha512(parts: &[&[u8]]) -> [u8; 64] {
-    let mut c = digest::Context::new(&digest::SHA512);
-    parts.iter().for_each(|p| c.update(p));
-    c.finish().as_ref().try_into().expect("SHA-512 is 64 bytes")
-}
-
-/// SPAKE2's M and N: hashed onto the group, so nobody knows their discrete logs.
-fn spake_m() -> RistrettoPoint {
-    RistrettoPoint::from_uniform_bytes(&sha512(&[b"remotedesk spake2 M"]))
-}
-
-fn spake_n() -> RistrettoPoint {
-    RistrettoPoint::from_uniform_bytes(&sha512(&[b"remotedesk spake2 N"]))
-}
-
-fn pw_scalar(password: &str) -> Scalar {
-    Scalar::from_bytes_mod_order_wide(&sha512(&[b"rd4|pw|", password.as_bytes()]))
-}
-
-fn random_scalar() -> Scalar {
-    Scalar::from_bytes_mod_order_wide(&rand::random())
-}
-
-/// The shared key both sides derive. Every field is 32 bytes, so plain concatenation is unambiguous.
-fn pake_key(x: &[u8; 32], y: &[u8; 32], z: RistrettoPoint, w: &Scalar) -> [u8; 32] {
-    if z == RistrettoPoint::identity() {
-        return rand::random(); // only a peer who knows w can force this; give it a key nobody has
-    }
-    let mut c = digest::Context::new(&digest::SHA256);
-    for p in [b"rd4|key|".as_slice(), x, y, z.compress().as_bytes(), w.as_bytes()] {
-        c.update(p);
-    }
-    c.finish().as_ref().try_into().expect("SHA-256 is 32 bytes")
-}
-
-/// Our half for the viewer's `x_hex` (X = x·B + w·M): (Y, the key). None if X isn't a group element.
-/// No password set: a random w, so the reply looks the same and every key just fails later.
-fn pake_respond(password: Option<&str>, x_hex: &str, y: Scalar) -> Option<([u8; 32], [u8; 32])> {
-    let xb: [u8; 32] = unhex(x_hex)?.try_into().ok()?;
-    let x = CompressedRistretto(xb).decompress()?;
-    let w = password.map_or_else(random_scalar, pw_scalar);
-    let yb = (RistrettoPoint::mul_base(&y) + w * spake_n()).compress().to_bytes();
-    Some((yb, pake_key(&xb, &yb, y * (x - w * spake_m()), &w)))
-}
-
-/// Handshakes between their two requests: (sid, key, started). Single-use; PAKE_TTL each; at most
-/// MAX_PAKES, the oldest dropped first (a flood can only make a password login retry).
-#[derive(Default)]
-pub(crate) struct Pakes(Vec<(String, [u8; 32], Instant)>);
-
-impl Pakes {
-    fn add(&mut self, key: [u8; 32], now: Instant) -> String {
-        self.0.retain(|(_, _, t)| now.duration_since(*t) < PAKE_TTL);
-        if self.0.len() >= MAX_PAKES {
-            self.0.remove(0);
-        }
-        let sid = format!("{:016x}", rand::random::<u64>());
-        self.0.push((sid.clone(), key, now));
-        sid
-    }
-
-    fn take(&mut self, sid: &str, now: Instant) -> Option<hmac::Key> {
-        self.0.retain(|(_, _, t)| now.duration_since(*t) < PAKE_TTL);
-        let i = self.0.iter().position(|(s, _, _)| s == sid)?;
-        Some(hmac::Key::new(hmac::HMAC_SHA256, &self.0.remove(i).1))
-    }
-
-    /// The password changed: handshakes begun with the old one must not finish.
-    pub(crate) fn clear(&mut self) {
-        self.0.clear();
-    }
-}
-
-/// Wrong secrets per IP: (count, window start). The 5th failure restarts the clock as a 60 s lockout.
-/// Plus every IP's together (`all`): a viewer with many addresses (or a server that claims them, §5.1)
-/// must not get 5 guesses per address per minute at a user-chosen password.
-#[derive(Default)]
-pub(crate) struct Limiter(HashMap<IpAddr, (u32, Instant)>, Option<(u32, Instant)>);
-
-/// One budget per IPv6 /64 (what one customer or one machine gets), or every address of it would
-/// be a fresh one. IPv4 per address.
-fn limit_key(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v) => IpAddr::V6((u128::from(v) & (u128::MAX << 64)).into()),
-        v4 => v4,
-    }
-}
-
-impl Limiter {
-    fn blocked(&self, ip: IpAddr, now: Instant) -> bool {
-        self.0.get(&limit_key(ip)).is_some_and(|&(n, t)| n >= MAX_FAILS && now.duration_since(t) < LOCKOUT)
-    }
-
-    /// GLOBAL_FAILS wrong secrets from anywhere within a LOCKOUT window: passwords are off until it ends.
-    fn flooded(&self, now: Instant) -> bool {
-        self.1.is_some_and(|(n, t)| n >= GLOBAL_FAILS && now.duration_since(t) < LOCKOUT)
-    }
-
-    /// Counts a wrong secret; returns how many came from all IPs in the current window.
-    fn fail(&mut self, ip: IpAddr, now: Instant) -> u32 {
-        self.0.retain(|_, (_, t)| now.duration_since(*t) < LOCKOUT);
-        let e = self.0.entry(limit_key(ip)).or_insert((0, now));
-        e.0 += 1;
-        if e.0 == MAX_FAILS {
-            e.1 = now;
-        }
-        let all = self.1.get_or_insert((0, now));
-        if now.duration_since(all.1) >= LOCKOUT {
-            *all = (0, now);
-        }
-        all.0 += 1;
-        all.0
-    }
-}
-
-/// Resume tokens (`hello.resume`): one per session, each `(token, its key, when its session ended)`.
-/// Valid while the session is live and for RESUME_GRACE after it ends. Single-use, but used up only
-/// when a session started with it connects, so an attempt whose ICE fails doesn't burn it.
-#[derive(Default)]
-pub(crate) struct Resumes(Vec<(String, hmac::Key, Option<Instant>)>);
-
-impl Resumes {
-    /// The session holding `token` is live.
-    pub(crate) fn add(&mut self, token: &str) {
-        self.0.push((token.to_owned(), auth_key(token), None));
-    }
-
-    /// The session holding `token` ended on its own (not kicked): start its grace period.
-    pub(crate) fn ended(&mut self, token: &str, now: Instant) {
-        for (t, _, end) in &mut self.0 {
-            if t == token {
-                *end = Some(now);
-            }
-        }
-    }
-
-    pub(crate) fn revoke(&mut self, token: &str) {
-        self.0.retain(|(t, _, _)| t != token);
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    /// The valid token (and its key) that `tag` proves, if any. It stays valid until `consume`d.
-    fn valid(&mut self, tag: &str, offer_fp: &str, name: &str, now: Instant) -> Option<(String, hmac::Key)> {
-        self.0.retain(|(_, _, end)| end.is_none_or(|e| now.duration_since(e) < RESUME_GRACE));
-        self.0.iter().find(|(_, k, _)| proves(k, tag, offer_fp, name)).map(|(t, k, _)| (t.clone(), k.clone()))
-    }
-
-    /// A session started with `token` connected: use the token up. False if it is gone meanwhile
-    /// (another session connected with it first, or the host user revoked it).
-    pub(crate) fn consume(&mut self, token: &str) -> bool {
-        let n = self.0.len();
-        self.revoke(token);
-        self.0.len() < n
-    }
 }
 
 /// Query parameter, url-decoded (`+` = space, as URLSearchParams encodes it).
@@ -481,6 +256,7 @@ pub(crate) fn handle_offer(
         .filter(|f| !f.is_empty())
         .ok_or((400, "offer without a DTLS fingerprint".to_owned()))?;
 
+    let me = sh.online.lock().unwrap().id.clone(); // our ID on the server: account logins name it
     let (ask, resumed, by_code, key) = {
         let mut lim = sh.limiter.lock().unwrap();
         let now = Instant::now();
@@ -493,8 +269,13 @@ pub(crate) fn handle_offer(
             k.filter(|k| proves(k, tag, &offer_fp, raw_name)).map(|k| (Auth::Password, k, None))
         } else if let Some(tag) = proof.strip_prefix("v3.") {
             let code_key = sh.code.lock().unwrap().1.clone();
+            // The account key: random 256 bits, so this proof needs no PBKDF2 (§5.3). Only over the server:
+            // with no ID there is nothing to bind it to.
+            let account = opts.account.as_ref().and_then(|a| Some(device_key(&unhex(&a.key)?, me.as_deref()?)));
             if proves(&code_key, tag, &offer_fp, raw_name) {
                 Some((Auth::Code, code_key, None))
+            } else if let Some(k) = account.filter(|k| proves(k, tag, &offer_fp, raw_name)) {
+                Some((Auth::Account, k, None))
             } else {
                 sh.resumes.lock().unwrap().valid(tag, &offer_fp, raw_name, now).map(|(t, k)| (Auth::Resume, k, Some(t)))
             }
@@ -504,6 +285,8 @@ pub(crate) fn handle_offer(
         match auth {
             Some((Auth::Resume, k, t)) => (false, t, false, k),
             Some((Auth::Code, k, _)) => (opts.require_approval, None, true, k),
+            // Our own account: never asks, even with require_approval, and doesn't spend the code.
+            Some((Auth::Account, k, _)) => (false, None, false, k),
             // Guessing from many addresses: right and wrong passwords alike get 429 (no oracle, no
             // count) until the window ends. Random codes and resume tokens don't need this, so they
             // keep working: the flood can only pause unattended password access.
@@ -561,26 +344,72 @@ fn approve(sh: &Shared, mut req: ApprovalRequest) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
+    use curve25519_dalek::scalar::Scalar;
+    use ring::hmac;
+
     use super::*;
+    use crate::auth::*;
     use crate::{HostOptions, validate_options};
 
     #[test]
     fn secret_and_rate_limit() {
         assert_eq!(param("token=a%2Bb+c&name=Bob%27s%20PC", "token").as_deref(), Some("a+b c"));
         assert_eq!(param("token=a%2Bb+c&name=Bob%27s%20PC", "name").as_deref(), Some("Bob's PC"));
-        assert!(validate_options(HostOptions { device_name: "x".into(), password: Some("short".into()), require_approval: true, server: None }).is_err());
-        assert_eq!(validate_options(HostOptions { device_name: " ".into(), password: Some("".into()), require_approval: true, server: None }).unwrap().password, None);
+        assert!(
+            validate_options(HostOptions {
+                device_name: "x".into(),
+                password: Some("short".into()),
+                require_approval: true,
+                server: None,
+                account: None
+            })
+            .is_err()
+        );
+        assert_eq!(
+            validate_options(HostOptions {
+                device_name: " ".into(),
+                password: Some("".into()),
+                require_approval: true,
+                server: None,
+                account: None
+            })
+            .unwrap()
+            .password,
+            None
+        );
         let opt = |pw: Option<&str>, server: &str| {
-            validate_options(HostOptions { device_name: "x".into(), password: pw.map(Into::into), require_approval: true, server: Some(server.into()) })
+            validate_options(HostOptions {
+                device_name: "x".into(),
+                password: pw.map(Into::into),
+                require_approval: true,
+                server: Some(server.into()),
+                account: None,
+            })
         };
         assert!(opt(Some("elevenchars"), "").is_err());
         assert!(opt(Some("twelve chars"), "").is_ok());
         assert!(opt(Some("0123 4567 89ab cdef"), "").is_err(), "the viewer would take it for a session code");
         // Plain http only to this network: the device key would cross the internet in clear text.
-        for ok in ["https://connect.example.com", "http://192.168.1.5:8090", "http://localhost:8090/rd", "http://[::1]:80", "http://[fd00::1]", "http://100.101.1.2", "http://homeserver:8090"] {
+        for ok in [
+            "https://connect.example.com",
+            "http://192.168.1.5:8090",
+            "http://localhost:8090/rd",
+            "http://[::1]:80",
+            "http://[fd00::1]",
+            "http://100.101.1.2",
+            "http://homeserver:8090",
+        ] {
             assert!(opt(None, ok).is_ok(), "{ok}");
         }
-        for bad in ["http://connect.example.com", "http://8.8.8.8:80", "http://[2001:db8::1]", "http://user@evil.example", "http://100.128.0.1", "http://evil@pc"] {
+        for bad in [
+            "http://connect.example.com",
+            "http://8.8.8.8:80",
+            "http://[2001:db8::1]",
+            "http://user@evil.example",
+            "http://100.128.0.1",
+            "http://evil@pc",
+        ] {
             assert!(opt(None, bad).is_err(), "{bad}");
         }
 
@@ -654,7 +483,9 @@ mod tests {
         r.ended("old", t0);
         r.revoke("kicked");
         let at = t0 + Duration::from_secs(65);
-        let ok = |r: &mut Resumes, t: &str| r.valid(&proof(t, OFFER_SDP, "n")[3..], &fingerprints(OFFER_SDP), "n", at).is_some();
+        let ok = |r: &mut Resumes, t: &str| {
+            r.valid(&proof(t, OFFER_SDP, "n")[3..], &fingerprints(OFFER_SDP), "n", at).is_some()
+        };
 
         assert!(!ok(&mut r, ""));
         assert!(!ok(&mut r, "liv"));
@@ -682,7 +513,13 @@ mod tests {
     }
 
     fn shared(password: Option<&str>) -> Arc<Shared> {
-        let opts = HostOptions { device_name: "T".into(), password: password.map(Into::into), require_approval: false, server: None };
+        let opts = HostOptions {
+            device_name: "T".into(),
+            password: password.map(Into::into),
+            require_approval: false,
+            server: None,
+            account: None,
+        };
         Arc::new(Shared::new("code".into(), 0, opts, crate::Perms::default(), Box::new(|_| {}), mpsc::channel().0))
     }
 
@@ -699,10 +536,17 @@ mod tests {
 
     /// A whole password login as rtc.ts does it: step 1, then the offer proven under the PAKE key.
     /// `tamper` changes the step-2 token before it's sent.
-    fn pw_login(sh: &Arc<Shared>, rt: &tokio::runtime::Runtime, password: &str, ip: &str, tamper: impl Fn(String) -> String) -> Result<String, u16> {
+    fn pw_login(
+        sh: &Arc<Shared>,
+        rt: &tokio::runtime::Runtime,
+        password: &str,
+        ip: &str,
+        tamper: impl Fn(String) -> String,
+    ) -> Result<String, u16> {
         let ip: IpAddr = ip.parse().unwrap();
         let (x, finish) = viewer_pake(password, random_scalar());
-        let r = handle_offer(sh, rt.handle(), &format!("pw1.{x}"), "x", ip, Via::Internet, "", vec![]).map_err(|e| e.0)?;
+        let r =
+            handle_offer(sh, rt.handle(), &format!("pw1.{x}"), "x", ip, Via::Internet, "", vec![]).map_err(|e| e.0)?;
         let v: serde_json::Value = serde_json::from_str(&r).unwrap();
         assert_eq!(v["type"], "pake");
         let key = hmac::Key::new(hmac::HMAC_SHA256, &finish(v["pake"].as_str().unwrap()));
@@ -726,7 +570,11 @@ mod tests {
 
         let (x2, finish2) = viewer_pake("correct horsf", fixed(b"x"));
         let (y2, key2) = pake_respond(Some("correct horse"), &x2, fixed(b"y")).unwrap();
-        assert_ne!(finish2(&hex(&y2)), key2, "a wrong password gets a different key, and Y alone gives nothing to check it against");
+        assert_ne!(
+            finish2(&hex(&y2)),
+            key2,
+            "a wrong password gets a different key, and Y alone gives nothing to check it against"
+        );
         assert!(pake_respond(Some("p"), "zz", fixed(b"y")).is_none());
         assert!(pake_respond(Some("p"), &"ff".repeat(32), fixed(b"y")).is_none(), "not a group element");
         assert!(pake_respond(Some("p"), &x[..62], fixed(b"y")).is_none());
@@ -738,25 +586,134 @@ mod tests {
     const PAKE_Y: &str = "04f5a84163f517535a5ba4ee3acaad75ac9c46b78be91594550dd345def8fe42";
     const PAKE_K: &str = "2fb0cd6e8d77329a9d2345fedf32d84d179635ae93688ffcebabe20972c5bad7";
 
+    /// Our own account (§5.3): the raw account key proves the offer, and the host never asks.
+    #[test]
+    fn account_logins() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let key = "AB".repeat(32);
+        let account = Some(crate::Account { token: "t".into(), key: key.clone() });
+        let opts =
+            HostOptions { device_name: "T".into(), password: None, require_approval: true, server: None, account };
+        let sh = Arc::new(Shared::new(
+            "code".into(),
+            0,
+            validate_options(opts).unwrap(),
+            crate::Perms::default(),
+            Box::new(|_| {}),
+            mpsc::channel().0,
+        ));
+        // Pinned (computed independently): rtc.test.ts checks the app derives the same.
+        let dk = hmac::sign(&device_key(&[0xab; 32], "123456789"), b"");
+        let want = hmac::sign(
+            &hmac::Key::new(
+                hmac::HMAC_SHA256,
+                &unhex("c974bdacae0f1fe9c1e19cf42f755cf4339e5361db4df035f3d055bc9412b317").unwrap(),
+            ),
+            b"",
+        );
+        assert_eq!(dk.as_ref(), want.as_ref(), "device key vector");
+        let tag = |k: &[u8], id: &str| {
+            let t = hmac::sign(&device_key(k, id), format!("rd3|offer|{}|x", fingerprints(OFFER_SDP)).as_bytes());
+            format!("v3.{}", hex(t.as_ref()))
+        };
+        let offer = |p: &str, ip: &str| {
+            handle_offer(&sh, rt.handle(), p, "x", ip.parse().unwrap(), Via::Internet, OFFER, vec![]).map_err(|e| e.0)
+        };
+        assert_eq!(
+            offer(&tag(&[0xab; 32], "123456789"), "10.0.0.9").unwrap_err(),
+            401,
+            "no ID yet: account logins can't work"
+        );
+        sh.online.lock().unwrap().id = Some("123456789".into());
+        // Approval is on, so anything that asked would wait 30 s for nobody: 500 means it went straight on.
+        assert_eq!(offer(&tag(&[0xab; 32], "123456789"), "10.0.0.1").unwrap_err(), 500, "right key, no prompt");
+        assert_eq!(offer(&tag(&[0xac; 32], "123456789"), "10.0.0.2").unwrap_err(), 401, "another account's key");
+        assert_eq!(
+            offer(&tag(&[0xab; 32], "987654321"), "10.0.0.5").unwrap_err(),
+            401,
+            "a login meant for another of our PCs"
+        );
+        assert_eq!(
+            offer(&proof(&key, OFFER_SDP, "x"), "10.0.0.3").unwrap_err(),
+            401,
+            "the key as a password-style secret"
+        );
+
+        sh.opts.lock().unwrap().account = None;
+        assert_eq!(
+            offer(&tag(&[0xab; 32], "123456789"), "10.0.0.4").unwrap_err(),
+            401,
+            "signed out: the key no longer works"
+        );
+
+        let check = |token: &str, key: &str| {
+            let account = Some(crate::Account { token: token.into(), key: key.into() });
+            validate_options(HostOptions {
+                device_name: "x".into(),
+                password: None,
+                require_approval: true,
+                server: None,
+                account,
+            })
+        };
+        assert_eq!(check("t", &"AB".repeat(32)).unwrap().account.unwrap().key, "ab".repeat(32));
+        for (t, k) in [
+            ("t", "ab".repeat(31)),
+            ("t", "zz".repeat(32)),
+            ("", "ab".repeat(32)),
+            ("a b", "ab".repeat(32)),
+            ("t", format!("{}é", "a".repeat(62))),
+        ] {
+            assert!(check(t, &k).is_err(), "{t:?} {k:?}");
+        }
+        assert_eq!(
+            format!("{:?}", check("secret-token", &"ab".repeat(32)).unwrap().account),
+            "Some(Account { .. })",
+            "never logged"
+        );
+    }
+
     /// Passwords only work through the handshake; each try is one live, counted guess.
     #[test]
     fn password_logins() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let sh = shared(Some("correct horse battery"));
         let ok = |r: Result<String, u16>| r.unwrap_err();
-        assert_eq!(ok(pw_login(&sh, &rt, "correct horse battery", "10.0.0.1", |t| t)), 500, "right password: on to the (bad) SDP");
+        assert_eq!(
+            ok(pw_login(&sh, &rt, "correct horse battery", "10.0.0.1", |t| t)),
+            500,
+            "right password: on to the (bad) SDP"
+        );
         assert_eq!(ok(pw_login(&sh, &rt, "correct horse batterz", "10.0.0.2", |t| t)), 401);
-        assert_eq!(ok(pw_login(&sh, &rt, "correct horse battery", "10.0.0.3", |t| t.replace("pw2.", "pw2.0"))), 401, "unknown handshake");
+        assert_eq!(
+            ok(pw_login(&sh, &rt, "correct horse battery", "10.0.0.3", |t| t.replace("pw2.", "pw2.0"))),
+            401,
+            "unknown handshake"
+        );
         let v3 = proof("correct horse battery", OFFER_SDP, "x");
-        let offer = |p: &str| handle_offer(&sh, rt.handle(), p, "x", "10.0.0.4".parse().unwrap(), Via::Internet, OFFER, vec![]).map_err(|e| e.0);
-        assert_eq!(offer(&v3).unwrap_err(), 401, "a PBKDF2 proof of the password is refused: it could be cracked from a recording");
+        let offer = |p: &str| {
+            handle_offer(&sh, rt.handle(), p, "x", "10.0.0.4".parse().unwrap(), Via::Internet, OFFER, vec![])
+                .map_err(|e| e.0)
+        };
+        assert_eq!(
+            offer(&v3).unwrap_err(),
+            401,
+            "a PBKDF2 proof of the password is refused: it could be cracked from a recording"
+        );
 
         // Single-use: the same step-2 token again fails.
         let (x, finish) = viewer_pake("correct horse battery", random_scalar());
         let ip = "10.0.0.5".parse().unwrap();
-        let v: serde_json::Value = serde_json::from_str(&handle_offer(&sh, rt.handle(), &format!("pw1.{x}"), "x", ip, Via::Lan, "", vec![]).unwrap()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(
+            &handle_offer(&sh, rt.handle(), &format!("pw1.{x}"), "x", ip, Via::Lan, "", vec![]).unwrap(),
+        )
+        .unwrap();
         let key = hmac::Key::new(hmac::HMAC_SHA256, &finish(v["pake"].as_str().unwrap()));
-        let token = format!("pw2.{}.{}", v["sid"].as_str().unwrap(), hex(hmac::sign(&key, format!("rd3|offer|{}|x", fingerprints(OFFER_SDP)).as_bytes()).as_ref()));
+        let token = format!(
+            "pw2.{}.{}",
+            v["sid"].as_str().unwrap(),
+            hex(hmac::sign(&key, format!("rd3|offer|{}|x", fingerprints(OFFER_SDP)).as_bytes()).as_ref())
+        );
         let step2 = || handle_offer(&sh, rt.handle(), &token, "x", ip, Via::Lan, OFFER, vec![]).map_err(|e| e.0);
         assert_eq!(step2().unwrap_err(), 500);
         assert_eq!(step2().unwrap_err(), 401, "a handshake is used up by its first offer");
@@ -788,7 +745,13 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let warned = Arc::new(Mutex::new(Vec::new()));
         let w = warned.clone();
-        let opts = HostOptions { device_name: "T".into(), password: Some("password1".into()), require_approval: false, server: None };
+        let opts = HostOptions {
+            device_name: "T".into(),
+            password: Some("password1".into()),
+            require_approval: false,
+            server: None,
+            account: None,
+        };
         let on_event = Box::new(move |e| {
             if let HostEvent::WrongSecrets { count, passwords_paused } = e {
                 w.lock().unwrap().push((count, passwords_paused));
@@ -803,9 +766,14 @@ mod tests {
         assert_eq!(login("password1", "10.2.0.1"), 429, "right password, during the flood");
         assert_eq!(login("guess", "10.2.0.2"), 429);
         let code = proof("code", OFFER_SDP, "x");
-        let offer = handle_offer(&sh, rt.handle(), &code, "x", "10.2.0.3".parse().unwrap(), Via::Internet, OFFER, vec![]);
+        let offer =
+            handle_offer(&sh, rt.handle(), &code, "x", "10.2.0.3".parse().unwrap(), Via::Internet, OFFER, vec![]);
         assert_eq!(offer.unwrap_err().0, 500, "the session code still works");
-        assert_eq!(*warned.lock().unwrap(), [(WARN_FAILS, false), (GLOBAL_FAILS, true)], "told once, then once more when paused");
+        assert_eq!(
+            *warned.lock().unwrap(),
+            [(WARN_FAILS, false), (GLOBAL_FAILS, true)],
+            "told once, then once more when paused"
+        );
 
         let t0 = Instant::now();
         let mut l = Limiter::default();
@@ -821,7 +789,10 @@ mod tests {
     fn new_code_retires_the_old_one() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let sh = shared(None);
-        let offer = |p: &str| handle_offer(&sh, rt.handle(), p, "x", "10.0.0.1".parse().unwrap(), Via::Lan, OFFER, vec![]).map_err(|e| e.0);
+        let offer = |p: &str| {
+            handle_offer(&sh, rt.handle(), p, "x", "10.0.0.1".parse().unwrap(), Via::Lan, OFFER, vec![])
+                .map_err(|e| e.0)
+        };
         assert_eq!(offer(&proof("code", OFFER_SDP, "x")).unwrap_err(), 500);
         sh.new_code();
         let code = sh.code.lock().unwrap().0.clone();
@@ -871,19 +842,31 @@ mod tests {
         let resp = request(b"POST /offer?token=code HTTP/1.1\r\nContent-Length: 100\r\n\r\n{");
         assert!(resp.starts_with("HTTP/1.1 408"), "{resp}");
         // Too big: refused on the header, the body never read.
-        let resp = request(format!("POST /offer?token=code HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_BODY + 1).as_bytes());
+        let resp =
+            request(format!("POST /offer?token=code HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_BODY + 1).as_bytes());
         assert!(resp.starts_with("HTTP/1.1 413"), "{resp}");
         assert!(request(&[b'a'; MAX_HEAD + 10]).starts_with("HTTP/1.1 431"));
         assert!(request(b"POST /offer HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").starts_with("HTTP/1.1 411"));
 
         // Well-formed requests work as before.
         let resp = request(b"GET /?token=x HTTP/1.1\r\nHost: a\r\n\r\n");
-        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n") && resp.contains("text/html") && resp.contains("Access-Control-Allow-Origin: *"), "{resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK\r\n")
+                && resp.contains("text/html")
+                && resp.contains("Access-Control-Allow-Origin: *"),
+            "{resp}"
+        );
         assert!(request(b"OPTIONS /offer HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 204"));
-        let resp = request(format!("POST /offer?token=nope&name=a HTTP/1.1\r\nContent-Length: {}\r\n\r\n{OFFER}", OFFER.len()).as_bytes());
+        let resp = request(
+            format!("POST /offer?token=nope&name=a HTTP/1.1\r\nContent-Length: {}\r\n\r\n{OFFER}", OFFER.len())
+                .as_bytes(),
+        );
         assert!(resp.starts_with("HTTP/1.1 401") && resp.ends_with("bad token"), "{resp}");
         let resp = request(b"POST /offer?token=code HTTP/1.1\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n{}");
-        assert!(resp.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 400"), "an offer without a fingerprint: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 400"),
+            "an offer without a fingerprint: {resp}"
+        );
 
         stop.store(true, Ordering::Relaxed);
         _ = TcpStream::connect(addr);

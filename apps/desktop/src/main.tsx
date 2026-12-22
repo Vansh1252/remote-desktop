@@ -2,7 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 // Shared tokens + base styles load first so component sheets (Viewer.css) can override them.
 import "./App.css";
-import App from "./App";
+import App from "./app/App";
 
 // A render crash must never leave a blank window (that would also hide the "being controlled" banner).
 // Hosting lives in the Rust side, so reloading the UI doesn't stop a session.

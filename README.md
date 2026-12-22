@@ -23,6 +23,8 @@ basic viewer.
 
 **Connecting**
 - LAN discovery, connecting by address or pasted link, or by device ID over the internet.
+- An account: log in on each of your PCs, and they list each other ("Your devices") and connect in one
+  click, with no code and no prompt. Needs a connection server.
 - Recent connections, an address book with favorites and saved passwords, and history for both
   directions.
 
@@ -95,6 +97,9 @@ The CLI host doesn't ask for approval: anyone with the link controls the PC.
 - Passwords are proven with a PAKE (SPAKE2): a recorded login can't be used to guess the password
   offline; every guess is a live attempt, and the host locks out guessers (§1.2).
 - Saved passwords are sealed with Windows DPAPI, readable only by your Windows account.
+- Accounts: the server lists your devices but can't open them. A random account key, held only by
+  your signed-in PCs and stored on the server encrypted under your password, is what lets you in
+  (§5.3). There's no password reset, for the same reason.
 - The connection server still relays the SDP and sees who connects to which ID. Run your own.
 
 **Browser viewer**
@@ -120,4 +125,5 @@ host/                    Rust engine (library + CLI) and the plain-browser viewe
 server/                  Node connection server (device IDs, offer relay, TURN credentials)
 deploy/                  docker-compose: server + coturn + Caddy
 docs/                    the documents above
+.github/workflows/       CI: the checks in docs/TESTING.md §1, on a Windows runner
 ```

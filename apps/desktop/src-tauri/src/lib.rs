@@ -78,9 +78,14 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
 }
 
-/// The UI keeps the unattended password sealed (`seal`); the engine needs it in the clear.
+/// The UI keeps the unattended password and the account login sealed (`seal`); the engine needs
+/// them in the clear.
 fn opened(mut opts: HostOptions) -> Result<HostOptions, String> {
     opts.password = opts.password.as_deref().map(host::unseal).transpose()?;
+    if let Some(a) = &mut opts.account {
+        a.token = host::unseal(&a.token)?;
+        a.key = host::unseal(&a.key)?;
+    }
     Ok(opts)
 }
 
@@ -296,20 +301,27 @@ pub fn run() {
                     let app = app.clone();
                     match ev.id().as_ref() {
                         "show" => show_main(&app),
-                        "stop" => _ = tauri::async_runtime::spawn_blocking(move || {
-                            if stop(&app.state::<AppState>()) {
-                                _ = app.emit("host-event", HostEvent::Stopped);
-                            }
-                        }),
-                        "quit" => _ = tauri::async_runtime::spawn_blocking(move || {
-                            stop(&app.state::<AppState>()); // release held keys, stop capture first
-                            app.exit(0);
-                        }),
+                        "stop" => {
+                            _ = tauri::async_runtime::spawn_blocking(move || {
+                                if stop(&app.state::<AppState>()) {
+                                    _ = app.emit("host-event", HostEvent::Stopped);
+                                }
+                            })
+                        }
+                        "quit" => {
+                            _ = tauri::async_runtime::spawn_blocking(move || {
+                                stop(&app.state::<AppState>()); // release held keys, stop capture first
+                                app.exit(0);
+                            })
+                        }
                         _ => {}
                     }
                 })
                 .on_tray_icon_event(|tray, ev| {
-                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left, button_state: MouseButtonState::Up, ..
+                    } = ev
+                    {
                         show_main(tray.app_handle());
                     }
                 });

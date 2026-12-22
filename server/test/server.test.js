@@ -566,3 +566,221 @@ test('wrong secrets for one ID are capped across all viewer IPs', async (t) => {
   assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
   h.close();
 });
+
+// ---- accounts (PROTOCOL §5.3) ----
+
+const AUTH = 'a'.repeat(64);
+const WRAPPED = 'b'.repeat(120);
+const call = (base, method, path, { token, body, xff } = {}) =>
+  fetch(base + path, {
+    method,
+    headers: {
+      ...(body && { 'Content-Type': 'application/json' }),
+      ...(token && { Authorization: `Bearer ${token}` }),
+      ...(xff && { 'X-Forwarded-For': xff }),
+    },
+    body: body && JSON.stringify(body),
+  });
+
+async function signup(base, email = 'Me@Example.com', auth = AUTH) {
+  const r = await call(base, 'POST', '/account/signup', { body: { email, auth, wrapped: WRAPPED } });
+  assert.equal(r.status, 200);
+  return (await r.json()).token;
+}
+
+async function listDevices(base, token) {
+  const r = await call(base, 'GET', '/account/devices', { token });
+  assert.equal(r.status, 200);
+  return (await r.json()).devices;
+}
+
+test('signup, login, logout', async (t) => {
+  const { base } = await start(t);
+  const token = await signup(base);
+  assert.match(token, /^[A-Za-z0-9_-]{43}$/);
+  // Same email in another case and with spaces: taken.
+  let r = await call(base, 'POST', '/account/signup', { body: { email: ' me@EXAMPLE.com ', auth: AUTH, wrapped: WRAPPED } });
+  assert.equal(r.status, 409);
+
+  r = await call(base, 'POST', '/account/login', { body: { email: 'ME@example.com', auth: AUTH } });
+  assert.equal(r.status, 200);
+  const login = await r.json();
+  assert.equal(login.wrapped, WRAPPED);
+  assert.notEqual(login.token, token);
+
+  for (const body of [{ email: 'me@example.com', auth: 'c'.repeat(64) }, { email: 'nobody@example.com', auth: AUTH }]) {
+    r = await call(base, 'POST', '/account/login', { body });
+    assert.equal(r.status, 401, JSON.stringify(body));
+  }
+
+  assert.deepEqual(await listDevices(base, login.token), []);
+  r = await call(base, 'POST', '/account/logout', { token: login.token });
+  assert.equal(r.status, 204);
+  r = await call(base, 'GET', '/account/devices', { token: login.token });
+  assert.equal(r.status, 401);
+  assert.deepEqual(await listDevices(base, token), [], 'logging out one PC leaves the others signed in');
+});
+
+test('malformed account requests are 400s, unknown routes 404', async (t) => {
+  const { base } = await start(t);
+  const bad = [
+    { email: 'no-at-sign', auth: AUTH, wrapped: WRAPPED },
+    { email: 'a@b', auth: 'A'.repeat(64), wrapped: WRAPPED },
+    { email: 'a@b', auth: AUTH, wrapped: 'abc' },
+    { email: 'a@b', auth: AUTH, wrapped: 'zz'.repeat(60) },
+    { email: 'x'.repeat(300) + '@b', auth: AUTH, wrapped: WRAPPED },
+    { email: 5, auth: AUTH, wrapped: WRAPPED },
+  ];
+  for (const body of bad) assert.equal((await call(base, 'POST', '/account/signup', { body })).status, 400, JSON.stringify(body));
+  for (const raw of ['not json', '[]', 'null', '"s"']) {
+    const r = await fetch(base + '/account/login', { method: 'POST', body: raw });
+    assert.equal(r.status, 400, raw);
+  }
+  assert.equal((await call(base, 'GET', '/account/devices')).status, 401);
+  assert.equal((await call(base, 'GET', '/account/devices', { token: 'nope' })).status, 401);
+  assert.equal((await call(base, 'GET', '/account/nothing')).status, 404);
+  assert.equal((await call(base, 'POST', '/account/logout')).status, 204);
+});
+
+test('a host registered with a login token shows in that account, online or not', async (t) => {
+  const { base, wsUrl } = await start(t);
+  const token = await signup(base);
+  const other = await signup(base, 'other@example.com');
+  const office = (await (await call(base, 'POST', '/account/login', { body: { email: 'me@example.com', auth: AUTH } })).json()).token;
+
+  const ws = await host(wsUrl);
+  ws.json({ t: 'register', v: 1, id: null, key: null, account: office, name: ' Office\u0007 PC ' });
+  const m = await ws.next();
+  assert.equal(m.t, 'registered');
+  assert.deepEqual(await listDevices(base, token), [{ id: m.id, name: 'Office PC', online: true }]);
+  assert.deepEqual(await listDevices(base, other), [], "another account doesn't see it");
+
+  ws.close();
+  await ws.closed;
+  // Our side closed; the server notices a moment later.
+  for (let i = 0; i < 100 && (await listDevices(base, token))[0].online; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(await listDevices(base, token), [{ id: m.id, name: 'Office PC', online: false }]);
+
+  // Logging out unlinks the PC that login linked, though it's offline and can't re-register.
+  const ws2 = await host(wsUrl);
+  ws2.json({ t: 'register', v: 1, id: null, key: null, account: token, name: 'Laptop' });
+  const lap = await ws2.next();
+  ws2.close();
+  await ws2.closed;
+  const second = (await (await call(base, 'POST', '/account/login', { body: { email: 'me@example.com', auth: AUTH } })).json()).token;
+  const ws3 = await host(wsUrl);
+  ws3.json({ t: 'register', v: 1, id: lap.id, key: lap.key, account: second, name: 'Laptop' });
+  await ws3.next();
+  ws3.close();
+  await ws3.closed;
+  assert.equal((await listDevices(base, token)).length, 2);
+  await call(base, 'POST', '/account/logout', { token: second });
+  assert.deepEqual((await listDevices(base, token)).map((d) => d.name), ['Office PC']);
+
+  // Another account can't remove it; the owner can, and that ends the PC's login: it can't link itself back.
+  assert.equal((await call(base, 'DELETE', `/account/devices/${m.id}`, { token: other })).status, 404);
+  assert.equal((await call(base, 'DELETE', `/account/devices/${m.id}`, { token })).status, 204);
+  assert.deepEqual(await listDevices(base, token), []);
+  assert.equal((await call(base, 'GET', '/account/devices', { token: office })).status, 401);
+  const ws4 = await host(wsUrl);
+  ws4.json({ t: 'register', v: 1, id: m.id, key: m.key, account: office, name: 'Office PC' });
+  assert.equal((await ws4.next()).t, 'registered');
+  assert.deepEqual(await listDevices(base, token), []);
+  ws4.close();
+  await ws4.closed;
+});
+
+test('registering without a token, or with a stale one, leaves the account', async (t) => {
+  const { base, wsUrl } = await start(t);
+  const token = await signup(base);
+  let ws = await host(wsUrl);
+  ws.json({ t: 'register', v: 1, id: null, key: null, account: token, name: 'PC' });
+  const { id, key } = await ws.next();
+  assert.equal((await listDevices(base, token)).length, 1);
+  ws.close();
+  await ws.closed;
+
+  // Logged out on that PC: it registers with no token (an older host sends no field at all).
+  ws = await registered(wsUrl, id, key);
+  assert.deepEqual(await listDevices(base, token), []);
+  ws.close();
+  await ws.closed;
+
+  // Signed in again, then that login is revoked: the next register unlinks it.
+  const second = (await (await call(base, 'POST', '/account/login', { body: { email: 'me@example.com', auth: AUTH } })).json()).token;
+  ws = await host(wsUrl);
+  ws.json({ t: 'register', v: 1, id, key, account: second, name: 'PC' });
+  await ws.next();
+  assert.equal((await listDevices(base, token)).length, 1);
+  ws.close();
+  await ws.closed;
+  await call(base, 'POST', '/account/logout', { token: second });
+  ws = await host(wsUrl);
+  ws.json({ t: 'register', v: 1, id, key, account: second, name: 'PC' });
+  assert.equal((await ws.next()).t, 'registered', 'a stale token still lets the PC register');
+  assert.deepEqual(await listDevices(base, token), []);
+  ws.close();
+});
+
+test('bad account fields in register are refused', async (t) => {
+  const { wsUrl } = await start(t);
+  for (const extra of [{ account: 5 }, { account: 'x'.repeat(300) }, { name: 7 }, { name: 'x'.repeat(300) }]) {
+    const ws = await host(wsUrl);
+    ws.json({ t: 'register', v: 1, id: null, key: null, ...extra });
+    assert.deepEqual(await ws.next(), { t: 'error', code: 'bad_request' }, JSON.stringify(extra));
+    await ws.closed;
+  }
+});
+
+test('password guessing is capped per account across IPs, and per IP', async (t) => {
+  const { base } = await start(t, { TRUST_PROXY: '1' });
+  await signup(base);
+  const login = (auth, xff) => call(base, 'POST', '/account/login', { body: { email: 'me@example.com', auth }, xff });
+  // One IP's 10 tries a minute can't lock the owner out...
+  for (let i = 0; i < 10; i++) assert.equal((await login('c'.repeat(64), '10.0.0.1')).status, 401);
+  assert.equal((await login(AUTH, '10.0.0.1')).status, 429, 'that IP is capped');
+  assert.equal((await login(AUTH, '10.0.0.2')).status, 200, 'the owner, elsewhere, is not');
+  // ...but 100 wrong passwords from many IPs pause the account: even the right one gets 429 (no oracle).
+  for (let i = 0; i < 90; i++) assert.equal((await login('c'.repeat(64), `10.1.${i}.1`)).status, 401);
+  assert.equal((await login(AUTH, '10.0.1.1')).status, 429);
+
+  const other = await start(t, { TRUST_PROXY: '1' });
+  for (let i = 0; i < 10; i++) {
+    const r = await call(other.base, 'POST', '/account/login', { body: { email: `u${i}@example.com`, auth: AUTH }, xff: '10.9.9.9' });
+    assert.equal(r.status, 401);
+  }
+  const r = await call(other.base, 'POST', '/account/login', { body: { email: 'u99@example.com', auth: AUTH }, xff: '10.9.9.9' });
+  assert.equal(r.status, 429);
+});
+
+test('accounts and links survive a restart; logins of one account are capped', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rd-acct-'));
+  const env = { DB_PATH: join(dir, 'db.sqlite'), TRUST_PROXY: '1' };
+  try {
+    let s = createServer(configFromEnv(env));
+    s.server.listen(0, '127.0.0.1');
+    await once(s.server, 'listening');
+    let base = `http://127.0.0.1:${s.server.address().port}`;
+    const first = await signup(base);
+    // 60 logins from different IPs (the per-IP limit is 10/min): only the newest 50 stay valid.
+    const tokens = [];
+    for (let i = 0; i < 60; i++) {
+      const r = await call(base, 'POST', '/account/login', { body: { email: 'me@example.com', auth: AUTH }, xff: `10.1.${i}.1` });
+      assert.equal(r.status, 200);
+      tokens.push((await r.json()).token);
+    }
+    await s.close();
+
+    s = createServer(configFromEnv(env));
+    s.server.listen(0, '127.0.0.1');
+    await once(s.server, 'listening');
+    base = `http://127.0.0.1:${s.server.address().port}`;
+    assert.equal((await call(base, 'GET', '/account/devices', { token: tokens.at(-1) })).status, 200);
+    assert.equal((await call(base, 'GET', '/account/devices', { token: first })).status, 401, 'oldest login dropped');
+    const r = await call(base, 'POST', '/account/login', { body: { email: 'me@example.com', auth: AUTH }, xff: '10.2.0.1' });
+    assert.equal(r.status, 200);
+    await s.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

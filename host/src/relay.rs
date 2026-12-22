@@ -98,7 +98,12 @@ async fn session(sh: &Arc<Shared>, server: &str, ident: &Path, backoff: &mut Dur
     let (mut sink, mut stream) = ws.split();
 
     let (id, key) = load_identity(ident, server).map_or((Value::Null, Value::Null), |(i, k)| (i.into(), k.into()));
-    let register = json!({"t": "register", "v": 1, "id": id, "key": key});
+    // The login token lists us in that account's devices, under our name (§5.3); none = in no account.
+    let (account, name) = {
+        let o = sh.opts.lock().unwrap();
+        (o.account.as_ref().map(|a| a.token.clone()), o.device_name.clone())
+    };
+    let register = json!({"t": "register", "v": 1, "id": id, "key": key, "account": account, "name": name});
     sink.send(Message::text(register.to_string())).await.map_err(|e| e.to_string())?;
 
     // Offer handlers finish whenever their approval does; they hand answers back through here.
@@ -181,7 +186,13 @@ mod tests {
         assert_eq!(ws_url("https://connect.example.com"), "wss://connect.example.com/host");
         assert_eq!(ws_url("http://127.0.0.1:8090/rd"), "ws://127.0.0.1:8090/rd/host");
         let v = |s: &str| {
-            let o = HostOptions { device_name: "x".into(), password: None, require_approval: true, server: Some(s.into()) };
+            let o = HostOptions {
+                device_name: "x".into(),
+                password: None,
+                require_approval: true,
+                server: Some(s.into()),
+                account: None,
+            };
             crate::validate_options(o).map(|o| o.server)
         };
         assert_eq!(v(" https://a.example.com// "), Ok(Some("https://a.example.com".into())));
@@ -241,13 +252,13 @@ mod tests {
         rt.block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let server = format!("http://{}", listener.local_addr().unwrap());
-            let opts = HostOptions { device_name: "T".into(), password: None, require_approval: true, server: Some(server.clone()) };
+            let opts = HostOptions { device_name: "T".into(), password: None, require_approval: true, server: Some(server.clone()), account: None };
             let sh = Arc::new(Shared::new("right".into(), 0, opts, Perms::default(), Box::new(|_| {}), std::sync::mpsc::channel().0));
             let ident = temp("relay");
             let relay = tokio::spawn(run(sh.clone(), server.clone(), ident.clone()));
 
             let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0).await.unwrap();
-            assert_eq!(next_json(&mut ws).await, json!({"t": "register", "v": 1, "id": null, "key": null}));
+            assert_eq!(next_json(&mut ws).await, json!({"t": "register", "v": 1, "id": null, "key": null, "account": null, "name": "T"}));
             let send = |v: Value| Message::text(v.to_string());
             ws.send(send(json!({"t": "registered", "id": "123456789", "key": "k".repeat(43)}))).await.unwrap();
             let sdp = json!({"type": "offer", "sdp": "v=0\r\na=fingerprint:sha-256 AA\r\n"});

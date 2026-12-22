@@ -129,7 +129,7 @@ session code or password.
 - **Scaling**: one process holds every host WebSocket in memory, so the server runs as a single
   instance. A small VPS handles thousands of hosts because media never passes through it. To run
   several instances, the online-host map and offer routing would have to move to a shared
-  registry or pub/sub (for example Redis). This spot is marked `ponytail:` in `server/src/app.js`.
+  registry or pub/sub (for example Redis). This spot is marked `ponytail:` in `server/src/signaling.js`.
   What breaks first at very large scale (~100k hosts) is the reconnect wave after a restart: every
   host re-registers within ~30 s; each costs one indexed SELECT (no writes), so plan for it before
   then. Heartbeats are one pass over all sockets every 30 s.

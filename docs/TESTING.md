@@ -8,6 +8,10 @@ automated test. [ARCHITECTURE.md](ARCHITECTURE.md) explains why the code behaves
 ## 1. Automated suites
 
 Run all of these before you commit. They take a few minutes in total. `pnpm lint` is the slow one.
+CI (`.github/workflows/ci.yml`, on a Windows runner because the engine is Windows-only) runs the
+same list on every push to `main` and every pull request: the server tests; the app's lint, `tsc`,
+both test files and build; then the Rust checks in §1.3 (format, clippy with warnings as errors,
+tests). A red CI run means one of these failed locally too; run that one to see why.
 
 ### 1.1 Connection server
 
@@ -74,6 +78,18 @@ WebSocket clients and viewers use `fetch`, so nothing is mocked.
 | /health, CORS preflight, unknown route | 200 `ok`, a 204 preflight with CORS, 404 for anything else |
 | close() drops hosts and answers pending viewers 404 | Graceful shutdown |
 
+**Accounts** (PROTOCOL §5.3)
+
+| Test | What it covers |
+|---|---|
+| signup, login, logout | A 43-character token; the email is taken in any case or spacing (409); login returns `wrapped` and a new token; a wrong password and an unknown email are the same 401; a logged-out token is 401 while the account's other logins keep working |
+| malformed account requests are 400s, unknown routes 404 | Bad email, uppercase or short `auth`, short or non-hex `wrapped`, a 300-character email, non-object JSON bodies; no or unknown token is 401 |
+| a host registered with a login token shows in that account, online or not | Name cleaned of control characters; another account doesn't see it or can't remove it; logout unlinks the device its login linked, even offline; the owner can remove it, which ends that PC's login so it can't register itself back |
+| registering without a token, or with a stale one, leaves the account | No `account` (older hosts) unlinks; a revoked token still registers but unlinks |
+| bad account fields in register are refused | Non-string or over-256-character `account`/`name` get `bad_request` |
+| password guessing is capped per account across IPs, and per IP | One IP's 10 wrong tries cap that IP but not the owner elsewhere; 100 wrong passwords from many IPs, then the right one is 429 too; 10 logins a minute per IP |
+| accounts and links survive a restart; logins of one account are capped | A file DB; only the 50 newest logins stay valid |
+
 To run a single test: `node --test --test-name-pattern="504" test/server.test.js`.
 
 ### 1.2 Desktop UI
@@ -83,10 +99,18 @@ cd apps/desktop
 pnpm install
 pnpm build                                         # tsc (type check) + vite build
 pnpm lint                                          # eslint --max-warnings 0 src
-node --experimental-strip-types src/rtc.test.ts    # prints "rtc.test: ok"
+node --experimental-strip-types src/features/remote-session/rtc.test.ts      # prints "rtc.test: ok"
+node --experimental-strip-types src/features/authentication/account.test.ts  # prints "account.test: ok" (starts ../../server, ~5 s)
 ```
 
-**`pnpm build`.** `tsc` type-checks the whole UI against the `api.ts` contract types. A renamed
+**`account.test.ts`.** The PROTOCOL §5.3 vector (`auth`, checked against Python's hashlib); email case
+and spaces and Unicode normalization give the same keys; wrapping round-trips and fails for another
+password, another email or one changed byte. Then the real server from `server/src/app.js` (in-memory
+DB, needs `server`'s `pnpm install`): sign-up, the short-password and taken-email errors, a second
+PC's login unwraps the same key, wrong password and unknown email, a host registering with a token is
+listed online then offline, removal, logout (and the `signedOut` flag), an unreachable server.
+
+**`pnpm build`.** `tsc` type-checks the whole UI against the `lib/api.ts` contract types. A renamed
 field in `HostStatus` or `HostEvent` fails here.
 
 **`pnpm lint`.** typescript-eslint recommended plus `eslint-plugin-react-hooks` v7, which includes
@@ -112,7 +136,7 @@ framework.
 | `pakeStart` | The PROTOCOL §1.2 vector with x fixed (same bytes as `pake_vector` in signal.rs): X, and the key from the host's Y (compared by the MAC it makes); a Y that isn't a group element is refused |
 | `codeOf` | A session code is 16 hex digits with or without the UI's spaces or dashes, normalized to lowercase; 15 digits or a phrase is a password |
 | `serverUrl` (http rule) | Plain `http://` only to localhost, private, link-local, 100.64/10, ULA or one-word hosts; `http://connect.example.com` and public IPs are refused |
-| `connect()` with a fake `RTCPeerConnection` | The URL carries `token=v3.<64 hex>` (or `pw2.<sid>.<64 hex>`), never the code; a code typed in groups still works; a resume token is proven like a code; an answer with no `mac`, a `mac` over other fingerprints, or one made with another secret fails as `intercepted`; against a stand-in host doing the §1.2 handshake: the right password gets through, a wrong one is `auth`, a man in the middle without it (answering anyway) is `intercepted`, a bad Y is `intercepted`, an older host's 400 is `auth`; `drain()` rejects when the session closes (Chromium's `pc.close()` fires no channel `close`, so a file transfer hung in "Sending"); a second mouse button pressed and released mid-drag reaches the host (it arrives as `pointermove`, and left used to stay held); in fullscreen, a key's keyup is sent even when focus moved into our own UI meanwhile |
+| `connect()` with a fake `RTCPeerConnection` | The URL carries `token=v3.<64 hex>` (or `pw2.<sid>.<64 hex>`), never the code; a code typed in groups still works; a resume token is proven like a code; the account key, bound to the ID dialled, proves the offer with no code, a host with another key or another ID is `auth` and one answering anyway is `intercepted`, the device key matches the vector in `signal.rs`, and a resume token wins over the account key; an answer with no `mac`, a `mac` over other fingerprints, or one made with another secret fails as `intercepted`; against a stand-in host doing the §1.2 handshake: the right password gets through, a wrong one is `auth`, a man in the middle without it (answering anyway) is `intercepted`, a bad Y is `intercepted`, an older host's 400 is `auth`; `drain()` rejects when the session closes (Chromium's `pc.close()` fires no channel `close`, so a file transfer hung in "Sending"); a second mouse button pressed and released mid-drag reaches the host (it arrives as `pointermove`, and left used to stay held); in fullscreen, a key's keyup is sent even when focus moved into our own UI meanwhile |
 
 Not covered here: `toNorm`, `baseUrl`, `parseLink` and `linkQuality` have no
 assertions yet. See §4.
@@ -126,7 +150,7 @@ assertions yet. See §4.
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:LOCALAPPDATA\bin\NASM;$env:PATH"   # PowerShell
 # export PATH="$HOME/.cargo/bin:$LOCALAPPDATA/bin/NASM:$PATH"                     # Git Bash
 
-cargo test -p host --lib      # 30 tests, "test result: ok. 30 passed" (~15 s: PBKDF2 in debug builds)
+cargo test -p host --lib      # 31 tests, "test result: ok. 31 passed" (~25 s: PBKDF2 in debug builds)
 ```
 
 The first build compiles OpenH264 from C++. That needs VS 2022 Build Tools with the C++ workload
@@ -136,7 +160,18 @@ One OpenH264 warning in the output is expected: `bitrate can't be controlled ...
 skip frame`. The encoder is built with `skip_frames(false)` on purpose, choosing latency over exact
 bitrate (`new_encoder` in `capture.rs`).
 
+Before you commit, also run the format and lint checks CI runs:
+
+```sh
+cargo fmt --all -- --check                               # settings in the root rustfmt.toml (120 columns); `cargo fmt --all` fixes
+cargo clippy --workspace --all-targets -- -D warnings    # any warning fails
+```
+
 To run one test: `cargo test -p host --lib resume_tokens`.
+
+The secret checks live in `auth.rs`, but their tests stay in `signal.rs`, the module above: several
+of them (`account_logins`, `password_logins`, …) go through `handle_offer`, the one caller, so they
+test the decision and not just the arithmetic.
 
 | Module | Test | What it covers |
 |---|---|---|
@@ -144,6 +179,7 @@ To run one test: `cargo test -p host --lib resume_tokens`.
 | `signal.rs` | `proof_vector` | The PROTOCOL §1.1 vector, byte for byte the same as `rtc.test.ts`: fingerprint normalisation, proof and answer `mac`; a proof fails for another name, other fingerprints, another secret, the raw secret, a truncated or non-ASCII proof. Why: the two sides must derive identical bytes, and a relay must not be able to swap fingerprints or rename the viewer |
 | `signal.rs` | `pake_vector` | The PROTOCOL §1.2 vector with x and y fixed, byte for byte the same as `rtc.test.ts`: M and N from their labels, X, Y, the key; a wrong password gets another key; a bad or non-point X is refused |
 | `signal.rs` | `password_logins` | Whole two-step logins through `handle_offer`: the right password gets through, a wrong one or an unknown handshake is 401, a PBKDF2 (`v3.`) proof of the password is refused, a handshake works once, no password set still answers step 1 and then fails; handshakes expire after 60 s and at most 64 are kept |
+| `signal.rs` | `account_logins` | Device key vector; no proof works before the host has an ID; the account key's proof for this ID gets through with `require_approval` on and nothing to approve it (so it never asked); another key, a proof for another of our IDs, or the key used as a PBKDF2 secret, is 401; signed out, the key stops working; `validate_options` lowercases the key and rejects short, non-hex or non-ASCII keys and empty or spaced tokens; `Debug` hides the login |
 | `signal.rs` | `new_code_retires_the_old_one` | After `new_code()` the old code gets 401 and the new one (16 hex digits) works |
 | `signal.rs` | `password_guessing_from_many_ips_pauses_passwords` | 20 wrong password logins from 20 IPs: then the right password gets 429 too (no oracle) while the session code still works; the host user is told once at 5 and once at 20 (`WrongSecrets`) |
 | `signal.rs` | `http_withstands_idle_slow_and_big_clients` | Raw sockets on 127.0.0.1: connection caps, 408 for idle and slow clients, 413 / 431 / 411, and GET /, OPTIONS, 401 and `100-continue` still work |
@@ -151,12 +187,12 @@ To run one test: `cargo test -p host --lib resume_tokens`.
 | `signal.rs` | `port_fallback` | Port 18100 held → binds one of the next 9 |
 | `lib.rs` | `stop_frees_the_port` | Start and drop a `Host` twice on the same port; the port is free after each drop (the tiny_http loopback workaround) |
 | `lib.rs` | `clean_strips_controls_and_bidi` | Control, bidi and zero-width characters removed; non-Latin text kept; `max` counts kept characters; the device name is cleaned in `validate_options` |
-| `lib.rs` | `clip_fits_serialized` | `clip_msg` checks the serialized size, including quote escaping, at exact boundaries |
-| `lib.rs` | `cursor_changes` | Cursor messages only on change; a monitor switch resends; off-monitor gives `v:false`; normalization |
-| `lib.rs` | `chat_is_cleaned` | Chat from the viewer loses escape sequences and bidi overrides but keeps line breaks (the CLI host prints it) |
-| `lib.rs` | `only_the_current_session_routes` | A replaced or disconnecting session's input is ignored |
-| `lib.rs` | `outgoing_queue_is_bounded` | The host→viewer queue stops at 256 messages, cursor updates dropped first |
-| `lib.rs` | `routing_survives_bad_input` | 14 malformed messages and an orphan binary chunk are ignored and inject nothing; input is forwarded only while `control` is on; `release_all` always gets through; `file_start` is refused when files are off |
+| `state.rs` | `clip_fits_serialized` | `clip_msg` checks the serialized size, including quote escaping, at exact boundaries |
+| `channel.rs` | `cursor_changes` | Cursor messages only on change; a monitor switch resends; off-monitor gives `v:false`; normalization |
+| `channel.rs` | `chat_is_cleaned` | Chat from the viewer loses escape sequences and bidi overrides but keeps line breaks (the CLI host prints it) |
+| `channel.rs` | `only_the_current_session_routes` | A replaced or disconnecting session's input is ignored |
+| `state.rs` | `outgoing_queue_is_bounded` | The host→viewer queue stops at 256 messages, cursor updates dropped first |
+| `channel.rs` | `routing_survives_bad_input` | 14 malformed messages and an orphan binary chunk are ignored and inject nothing; input is forwarded only while `control` is on; `release_all` always gets through; `file_start` is refused when files are off |
 | `relay.rs` | `urls` | `ws_url` (`https`→`wss`, path kept, `/host` added); server URL validation, accepted and rejected |
 | `relay.rs` | `identity_round_trip` | Save and load per server; forgetting one keeps the others; no `.tmp` file left behind |
 | `relay.rs` | `ice_mapping` | `urls` as a string or an array; TURN without credentials, non-ICE URLs and junk are dropped |
@@ -180,12 +216,12 @@ The Tauri shell (`apps/desktop/src-tauri`) has no tests. `cargo build -p desktop
 
 ### 1.4 Contract drift check (manual, about 1 minute)
 
-The limits in `apps/desktop/src/api.ts` are copied by hand from PROTOCOL.md and the Rust engine.
+The limits in `apps/desktop/src/lib/api.ts` are copied by hand from PROTOCOL.md and the Rust engine.
 After changing either side, compare:
 
-- `MAX_MSG`, `MAX_CHAT`, `FILE_CHUNK`, `APPROVAL_S`, `DEFAULT_PORT` and `QUALITIES` in `api.ts`
+- `MAX_MSG`, `MAX_CHAT`, `FILE_CHUNK`, `APPROVAL_S`, `DEFAULT_PORT` and `QUALITIES` in `lib/api.ts`
   against PROTOCOL §1 and §3 and against the constants in `host/src/`;
-- `ANSWER_STATUSES` in `server/src/app.js` against PROTOCOL §5.1;
+- `ANSWER_STATUSES` in `server/src/signaling.js` against PROTOCOL §5.1;
 - the `Failure` mapping in `rtc.ts` (`connect()`) against the status tables in PROTOCOL §1 and
   §5.2.
 
@@ -392,7 +428,7 @@ NAT traversal. To test NAT traversal:
 | Tauri shell | No tests: commands, events, tray, window behavior. | §2.9 |
 | Engine against the real server | `relay_registers_and_answers` uses a stand-in server, and `server.test.js` uses fake hosts. Nothing runs the real engine against the real `server/`. | §2.4 and §3 |
 | Deploy | Caddy, the coturn configuration, `--denied-peer-ip`, cert renewal. | DEPLOY.md §5 `curl` checks, §2.5 |
-| Contract drift | Constants duplicated across `api.ts`, `host/` and `server/`. | §1.4, by hand |
+| Contract drift | Constants duplicated across `lib/api.ts`, `host/` and `server/`. | §1.4, by hand |
 | Performance | Encode time, latency, CPU. | Stats menu and `chrome://webrtc-internals` |
 | CI | Nothing runs the suites automatically. | Run §1 before committing |
 

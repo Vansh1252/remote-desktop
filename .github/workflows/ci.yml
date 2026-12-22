@@ -1,0 +1,50 @@
+# Every check docs/TESTING.md lists as "run before you commit". Windows: the engine is Windows-only.
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: ilammy/setup-nasm@v1 # openh264's assembly
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Server tests
+        working-directory: server
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test
+
+      - name: App install
+        working-directory: apps/desktop
+        run: pnpm install --frozen-lockfile
+      - name: App lint, types, tests
+        working-directory: apps/desktop
+        run: |
+          pnpm lint
+          npx tsc --noEmit
+          node --experimental-strip-types src/features/remote-session/rtc.test.ts
+          node --experimental-strip-types src/features/authentication/account.test.ts
+      - name: App build # the Tauri crate embeds dist/, so it must exist before cargo builds it
+        working-directory: apps/desktop
+        run: pnpm build
+
+      - name: Rust format
+        run: cargo fmt --all -- --check
+      - name: Rust clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Rust tests
+        run: cargo test --workspace

@@ -2,7 +2,7 @@
 //! DPAPI, so the file they sit in is useless to another Windows account, another PC, or a backup.
 //! (Malware running as this user can still unseal them; nothing on the same account stops that.)
 
-use crate::signal::{hex, unhex};
+use crate::auth::{hex, unhex};
 
 const PREFIX: &str = "dpapi:";
 /// Extra input to DPAPI: another program unsealing our blobs must also know this.
@@ -26,7 +26,9 @@ pub fn unseal(s: &str) -> Result<String, String> {
 fn crypt(data: &[u8], protect: bool) -> Result<Vec<u8>, String> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData};
+    use windows_sys::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+    };
     let blob = |d: &[u8]| CRYPT_INTEGER_BLOB { cbData: d.len() as u32, pbData: d.as_ptr().cast_mut() };
     let (input, entropy) = (blob(data), blob(ENTROPY));
     let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };

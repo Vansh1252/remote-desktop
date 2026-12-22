@@ -1,6 +1,6 @@
-import { fmtId } from '../rtc';
-import { fmtDuration, fmtWhen, type HistoryEntry } from './lib';
-import { ConfirmButton, Icon } from './ui';
+import { fmtId } from '../remote-session/rtc';
+import { fmtDuration, fmtWhen, type HistoryEntry } from '../../lib/utils';
+import { ConfirmButton, Icon } from '../../components/ui';
 
 export default function History({ history, clear, ongoing, openDevice }: {
   history: HistoryEntry[]; clear: () => void; ongoing?: string; openDevice: (address: string, name?: string) => void;

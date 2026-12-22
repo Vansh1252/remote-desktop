@@ -1,9 +1,10 @@
-import { useState } from 'react';
-import { shareLink, type HostStatus, type Online } from '../api';
-import { fmtId } from '../rtc';
-import { ConnectForm } from './Connect';
-import { groupCode, withPort, type Settings, type Target } from './lib';
-import { Copy, Icon, Switch } from './ui';
+import { useState, type ReactNode } from 'react';
+import { shareLink, type HostStatus, type Online } from '../../lib/api';
+import { fmtId } from '../remote-session/rtc';
+import { ConnectForm } from '../remote-session/Connect';
+import type { Settings } from '../../lib/settings';
+import { groupCode, withPort, type Target } from '../../lib/utils';
+import { Copy, Icon, Switch } from '../../components/ui';
 
 const CHIP: Record<Online['state'], [string, string]> = {
   online: ['Online', 'is-live'], connecting: ['Connecting', ''], error: ['Error', 'is-alarm'], off: ['Off', ''],
@@ -29,9 +30,10 @@ function IdBlock({ online, hasServer, goSettings }: { online: Online; hasServer:
   );
 }
 
-export default function Home({ status, engineErr, settings, name, onToggle, connect, goSettings }: {
+// mine: the signed-in account's devices (features/devices/MyDevices.tsx); null when signed out.
+export default function Home({ status, engineErr, settings, name, onToggle, connect, goSettings, mine }: {
   status: HostStatus | null; engineErr: string; settings: Settings; name: string;
-  onToggle: () => Promise<unknown>; connect: (t: Target) => string | null; goSettings: () => void;
+  onToggle: () => Promise<unknown>; connect: (t: Target) => string | null; goSettings: () => void; mine: ReactNode;
 }) {
   const [busy, setBusy] = useState(false);
   const on = !!status?.hosting;
@@ -63,7 +65,7 @@ export default function Home({ status, engineErr, settings, name, onToggle, conn
                 <span className="code">{groupCode(status.token)}</span>
                 <Copy text={status.token} />
               </div>
-              <span className="hint">A new code is made every time you start sharing.</span>
+              <span className="hint">It works once: a new code appears after each session.</span>
             </div>
             <div className="addr-block">
               <span className="label">Addresses</span>
@@ -94,6 +96,8 @@ export default function Home({ status, engineErr, settings, name, onToggle, conn
         </div>
         {engineErr && <p className="error" role="alert">The sharing service isn't responding: {engineErr}</p>}
       </section>
+
+      {mine}
 
       <section className="card" aria-labelledby="qc-title">
         <div className="card-head"><h2 id="qc-title">Connect to another PC</h2></div>

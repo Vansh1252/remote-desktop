@@ -1,20 +1,11 @@
+// Shared data types (stored lists, toasts, chat) and small generic helpers.
 import { useEffect, useState } from 'react';
 // '.ts' extension: rtc.test.ts runs this file directly in node.
-import { DEFAULT_PORT, type HostOptions, type Peer, type Quality } from '../api.ts';
+import { DEFAULT_PORT, type Peer } from './api.ts';
 
-export type Page = 'home' | 'connect' | 'book' | 'history' | 'settings';
-export type Theme = 'dark' | 'light' | 'system';
-// password and Device.secret are stored sealed (api.ts seal: DPAPI), never in plain text.
-// server: connection server base URL, already normalized by serverUrl(); '' = internet off.
-// quality: 'auto' = Balanced on the LAN, Fastest over the internet (by ID).
-export type Settings = {
-  deviceName: string; password: string; requireApproval: boolean; autoStart: boolean; quality: Quality | 'auto'; theme: Theme; server: string;
-};
-export const DEFAULT_SETTINGS: Settings = {
-  deviceName: '', password: '', requireApproval: true, autoStart: false, quality: 'auto', theme: 'dark', server: '',
-};
-// address: a LAN address, or a device ID stored as bare digits (see classify() in rtc.ts).
-export type Target = { address: string; code: string; name?: string };
+// address: a LAN address, or a device ID stored as bare digits (see classify() in features/remote-session/rtc.ts).
+// key: the account key (unsealed), for one of our own PCs: connects without a code.
+export type Target = { address: string; code: string; name?: string; key?: string };
 // No secret: a stale code replayed from here would only count toward the host's lockout.
 export type Recent = { address: string; name?: string; lastUsed: number };
 export type Device = { id: string; name: string; address: string; secret?: string; favorite: boolean; notes?: string };
@@ -47,13 +38,6 @@ export function useNow(on = true) {
   }, [on]);
   return n;
 }
-
-export const hostOpts = (s: Settings, fallbackName?: string): HostOptions => ({
-  device_name: s.deviceName || fallbackName || 'RemoteDesk PC',
-  password: s.password || null,
-  require_approval: s.requireApproval,
-  server: s.server || null,
-});
 
 /** Whole seconds until `expiresMs`, rounded up so it reads 0 only once it has actually expired. */
 export const secondsLeft = (expiresMs: number, now: number) => Math.max(0, Math.ceil((expiresMs - now) / 1000));

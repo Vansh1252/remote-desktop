@@ -2,7 +2,7 @@
 // Wire protocol: docs/PROTOCOL.md §1 and §3; internet (by device ID) via the connection server, §5. v1 hosts (no `hello`) still get video + input.
 // '.ts' extension: rtc.test.ts runs this file directly in node.
 import { ristretto255 } from '@noble/curves/ed25519.js';
-import { DEFAULT_PORT, MAX_CHAT, QUALITIES, type Perms, type Quality } from './api.ts';
+import { DEFAULT_PORT, MAX_CHAT, QUALITIES, type Perms, type Quality } from '../../lib/api.ts';
 
 const WAITING_AFTER_MS = 800; // an answer slower than this means the host user is being asked
 const GATHER_MS = { lan: 2000, id: 5000 }; // non-trickle ICE gathering; TURN allocations take a few round trips
@@ -175,7 +175,7 @@ export async function readCapped(r: Response, max: number): Promise<string> {
 // that only holders of the secret get, so a swapped fingerprint or a missing secret fails the check.
 // Session code: key = PBKDF2(code). Password: key from a PAKE (§1.2, below).
 const enc = new TextEncoder();
-const hex = (b: ArrayBuffer | Uint8Array) => Array.from(new Uint8Array(b), x => x.toString(16).padStart(2, '0')).join('');
+export const hex = (b: ArrayBuffer | Uint8Array) => Array.from(new Uint8Array(b), x => x.toString(16).padStart(2, '0')).join('');
 export const unhex = (h: string) => new Uint8Array((h.match(/../g) ?? []).map(x => parseInt(x, 16)));
 
 // The Connect box takes a session code or a password. A code is 16 hex digits (shown in groups of 4); the host
@@ -196,6 +196,13 @@ export async function authKey(secret: string): Promise<CryptoKey> {
   const base = await crypto.subtle.importKey('raw', enc.encode(secret), 'PBKDF2', false, ['deriveKey']);
   return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode('remotedesk-v3'), iterations: 100_000 },
     base, { name: 'HMAC', hash: 'SHA-256', length: 256 }, false, ['sign', 'verify']);
+}
+
+// The account key (§5.3) is 256 random bits, so it needs no PBKDF2. The proof key is bound to the device ID
+// dialled: HMAC(account key, "rd-account|device|" + id), so a server can't send the login to another of our PCs.
+export async function accountKey(keyHex: string, id: string): Promise<CryptoKey> {
+  const hmacKey = (raw: BufferSource) => crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+  return hmacKey(await crypto.subtle.sign('HMAC', await hmacKey(unhex(keyHex)), enc.encode(`rd-account|device|${id}`)));
 }
 
 // Sent as the `token` query param in place of the secret: `prefix` says which key (v3. = code / resume token).
@@ -276,6 +283,8 @@ type Opts = {
   code: string;
   /** `code` is a resume token (hello.resume): proven like a session code, whatever its shape. */
   resume?: boolean;
+  /** The account key (64 hex digits): connect to one of our own PCs, no code (§5.3). A resume token still wins. */
+  account?: string;
   name: string;
   onState: (p: Phase, f?: Failure) => void;
   onStats: (s: Stats) => void;
@@ -409,7 +418,8 @@ export function connect(o: Opts): Session {
       const base = to.kind === 'id' ? `${to.server}/d/${to.id}` : baseUrl(to.address);
       // Runs while ICE gathers: a session code's PBKDF2, or a password's handshake step 1.
       const code = o.resume ? o.code : codeOf(o.code);
-      const authP = code ? authKey(code).then(key => ({ key, prefix: 'v3.' })) : pakeLogin(base);
+      const authP = o.account && !o.resume && o.to.kind === 'id' ? accountKey(o.account, o.to.id).then(key => ({ key, prefix: 'v3.' }))
+        : code ? authKey(code).then(key => ({ key, prefix: 'v3.' })) : pakeLogin(base);
       authP.catch(() => {}); // awaited below; don't report it unhandled if we fail first
       if (to.kind === 'id') {
         // STUN/TURN credentials are short-lived, so fetch them per attempt. Gathering hasn't started yet

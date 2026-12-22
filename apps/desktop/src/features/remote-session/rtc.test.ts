@@ -1,10 +1,10 @@
-// Pure-function checks. Run: node --experimental-strip-types src/rtc.test.ts (from apps/desktop)
-import { fitsMsg, MAX_MSG } from './api.ts';
-import { addMsg, secondsLeft, type Msg } from './app/lib.ts';
+// Pure-function checks. Run: node --experimental-strip-types src/features/remote-session/rtc.test.ts (from apps/desktop)
+import { fitsMsg, MAX_MSG } from '../../lib/api.ts';
+import { addMsg, secondsLeft, type Msg } from '../../lib/utils.ts';
 // @ts-expect-error no @types/node in this package
 import { mock } from 'node:test';
 import {
-  adaptQuality, answerMac, answerOk, authKey, classify, codeOf, connect, fingerprints, fmtId, fromNorm, offerProof, pakeKeyBytes,
+  accountKey, adaptQuality, answerMac, answerOk, authKey, classify, codeOf, connect, fingerprints, fmtId, fromNorm, offerProof, pakeKeyBytes,
   pakeStart, parseHostMsg, pwScalar, readCapped, routeOf, serverUrl, SPAKE_M, SPAKE_N, unhex, wideScalar, type Failure,
 } from './rtc.ts';
 import { ristretto255 } from '@noble/curves/ed25519.js';
@@ -193,19 +193,24 @@ const settle = <T,>(p: Promise<T>) => Promise.race([p.then(() => 'resolved', () 
     for (const end = performance.now() + 5000; !ok() && performance.now() < end;) await new Promise<void>(r => setImmediate(r));
   };
   const run = async (reply: (signal: AbortSignal, offer: string, url: string) => Response | Promise<Response>, ms: number,
-    accepted = false, secret = CODE, resume = false) => {
+    accepted = false, secret = CODE, resume = false, account?: string) => {
     mock.timers.enable({ apis: ['setTimeout'] });
     const realWin = window.setTimeout;
     Object.assign(window, { setTimeout: globalThis.setTimeout });
     let url = '';
     const phases: string[] = [];
     Object.assign(globalThis, {
-      fetch: async (u: string, o: { signal: AbortSignal; body: string }) => { url = u; return reply(o.signal, JSON.parse(o.body).sdp, u); },
+      fetch: async (u: string, o: { signal: AbortSignal; body: string }) => {
+        if (u.endsWith('/ice')) return new Response('{"iceServers":[]}');
+        url = u;
+        return reply(o.signal, JSON.parse(o.body).sdp, u);
+      },
     });
     let got: Failure | undefined;
     const s = connect({
-      video: video as unknown as HTMLVideoElement, stage: stage as unknown as HTMLElement, to: { kind: 'lan', address: '127.0.0.1' },
-      code: secret, resume, name: '', onState: (p, f) => { phases.push(p); if (p === 'failed') got = f; }, onStats: () => {},
+      video: video as unknown as HTMLVideoElement, stage: stage as unknown as HTMLElement,
+      to: account ? { kind: 'id', id: '123456789', server: 'https://rd.example' } : { kind: 'lan', address: '127.0.0.1' }, // account logins go by ID
+      code: secret, resume, account, name: '', onState: (p, f) => { phases.push(p); if (p === 'failed') got = f; }, onStats: () => {},
     });
     await until(() => !!got || /token=(v3|pw2)\./.test(url));
     if (!got && !/\/offer\?token=(v3\.|pw2\.[0-9a-f]{16}\.)[0-9a-f]{64}$/.test(url)) throw new Error('the secret must not be sent: ' + url);
@@ -259,6 +264,27 @@ const settle = <T,>(p: Promise<T>) => Promise.race([p.then(() => 'resolved', () 
   eq(await run(() => new Response(JSON.stringify({ type: 'pake', pake: 'ff'.repeat(32), sid: '00112233aabbccdd' })), 0, false, PW),
     { kind: 'intercepted' }); // not a group element
   eq(await run(() => new Response('offer without a DTLS fingerprint', { status: 400 }), 0, false, PW), { kind: 'auth' }); // older host
+
+  // One of our own PCs (§5.3): the account key, bound to the ID dialled, proves the offer; no code needed. A host with
+  // another key, or another of our PCs (another ID), refuses (401); one that answers anyway can't sign the answer.
+  const ACCT = 'cd'.repeat(32);
+  const acctHost = (hostKey: string, mitm = false, id = '123456789') => async (_s: AbortSignal, offer: string, url: string) => {
+    const k = await accountKey(hostKey, id), token = decodeURIComponent(new URL(url).searchParams.get('token')!);
+    if (!mitm && token !== await offerProof(k, offer, '')) return new Response('bad token', { status: 401 });
+    return new Response(JSON.stringify({ type: 'answer', sdp: ANSWER, mac: await answerMac(k, offer, ANSWER) }));
+  };
+  eq(await run(acctHost(ACCT), 30_000, true, '', false, ACCT), { kind: 'network' });
+  eq(await run(acctHost('ce'.repeat(32)), 0, false, '', false, ACCT), { kind: 'auth' });
+  eq(await run(acctHost('ce'.repeat(32), true), 0, false, '', false, ACCT), { kind: 'intercepted' });
+  eq(await run(acctHost(ACCT, false, '987654321'), 0, false, '', false, ACCT), { kind: 'auth' });
+  eq(await run(acctHost(ACCT, true, '987654321'), 0, false, '', false, ACCT), { kind: 'intercepted' });
+  // The device key matches host/src/signal.rs (tests::account_logins).
+  const sig = async (k: CryptoKey) => Array.from(new Uint8Array(await crypto.subtle.sign('HMAC', k, new Uint8Array([1]))));
+  const pinned = await crypto.subtle.importKey('raw', unhex('c974bdacae0f1fe9c1e19cf42f755cf4339e5361db4df035f3d055bc9412b317'),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  eq(await sig(await accountKey('ab'.repeat(32), '123456789')), await sig(pinned));
+  // A resume token wins over the account key (the host's single-use token for this session).
+  eq(await run((_s, offer) => signed(offer, undefined, TOKEN), 30_000, true, TOKEN, true, ACCT), { kind: 'network' });
 }
 
 // Code or password: what the Connect box holds.

@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { discover, errText, type Peer } from '../api';
-import { classify, fmtId, parseLink } from '../rtc';
-import { fmtWhen, peerAddress, type Device, type Recent, type Target } from './lib';
-import { Icon, SecretInput } from './ui';
+import { discover, errText, type Peer } from '../../lib/api';
+import { classify, fmtId, parseLink } from './rtc';
+import { fmtWhen, peerAddress, type Device, type Recent, type Target } from '../../lib/utils';
+import { Icon, SecretInput } from '../../components/ui';
 
 export function ConnectForm({ connect, initial, idPrefix }: {
   connect: (t: Target) => string | null; initial?: Target | null; idPrefix: string;

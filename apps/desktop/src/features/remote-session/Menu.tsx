@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { Icon, type IconName } from '../app/ui';
+import { Icon, type IconName } from '../../components/ui';
 
 // Toolbar button that owns a popover. Open state lives in the Viewer so only one is open at a time.
 export function Menu(props: {

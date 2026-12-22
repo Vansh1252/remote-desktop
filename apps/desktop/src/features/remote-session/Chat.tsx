@@ -1,6 +1,6 @@
 import { useEffect, useEffectEvent, useState } from 'react';
-import { addMsg, type Msg } from '../app/lib';
-import type { Session } from '../rtc';
+import { addMsg, type Msg } from '../../lib/utils';
+import type { Session } from './rtc';
 
 // Chat history survives reconnects (the hook lives in the Viewer, not per session).
 // onIncoming fires only while the panel is closed (for the unread badge and a toast).

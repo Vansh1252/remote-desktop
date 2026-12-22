@@ -221,13 +221,15 @@ impl Injector {
                     2 => Button::Right,
                     _ => return log::warn!("input: unknown button {b}"),
                 };
-                if down { self.buttons.insert(btn) } else { self.buttons.remove(&btn) };
+                if down {
+                    self.buttons.insert(btn)
+                } else {
+                    self.buttons.remove(&btn)
+                };
                 self.enigo.button(btn, dir(down))
             }
-            Msg::Wheel { dx, dy } => {
-                scroll(&mut self.enigo, wheel_units(dy), Axis::Vertical)
-                    .and_then(|()| scroll(&mut self.enigo, wheel_units(dx), Axis::Horizontal))
-            }
+            Msg::Wheel { dx, dy } => scroll(&mut self.enigo, wheel_units(dy), Axis::Vertical)
+                .and_then(|()| scroll(&mut self.enigo, wheel_units(dx), Axis::Horizontal)),
             Msg::Key { ref code, down } => {
                 if cfg!(not(windows)) {
                     return log::warn!("input: keyboard injection is Windows-only (scan codes)");
@@ -235,7 +237,11 @@ impl Injector {
                 let Some(k) = phys_key(code) else {
                     return log::warn!("input: unmapped key code {code:?}");
                 };
-                if down { self.keys.insert(k) } else { self.keys.remove(&k) };
+                if down {
+                    self.keys.insert(k)
+                } else {
+                    self.keys.remove(&k)
+                };
                 self.key(k, dir(down))
             }
             Msg::ReleaseAll => return self.release_all(),

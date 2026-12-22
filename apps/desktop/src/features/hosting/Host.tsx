@@ -1,8 +1,8 @@
 // *This* PC being viewed: the red banner and the approval dialog.
 import { useEffect, useRef, useState } from 'react';
-import { APPROVAL_S, type HostSession, type Pending, type Perms, type Via } from '../api';
-import { fmtDuration, secondsLeft, useNow } from './lib';
-import { Icon, type IconName } from './ui';
+import { APPROVAL_S, type HostSession, type Pending, type Perms, type Via } from '../../lib/api';
+import { fmtDuration, secondsLeft, useNow } from '../../lib/utils';
+import { Icon, type IconName } from '../../components/ui';
 
 // So the user can tell a request from across the room from one across the world.
 const viaText = (via: Via) => (via === 'internet' ? 'Over the internet' : 'On your network');

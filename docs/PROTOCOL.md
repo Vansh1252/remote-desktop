@@ -12,7 +12,8 @@ React UI (`apps/desktop/src`). The browser viewer `host/static/index.html` speak
 The secret is either the **session code** (64 random bits as 16 hex digits, shown on the host screen;
 a new one on every start and after every session it let in), or the host's **unattended password**
 (optional, set in the host's settings, at least 12 characters, never shaped like a session code), or a
-**resume token** (see `hello.resume` in §3). It never goes on the wire: `<proof>` proves it (§1.1).
+**resume token** (see `hello.resume` in §3), or the **account key** when both PCs are signed in to the
+same account (§5.3). It never goes on the wire: `<proof>` proves it (§1.1).
 A password login takes two requests to `/offer` (§1.2); the first one's `token` is `pw1.<X>`.
 
 | Status | Body | Meaning |
@@ -39,14 +40,17 @@ closes both: a relay that doesn't know the secret can't make a valid proof for i
 ```
 K      = session code or resume token: PBKDF2-HMAC-SHA256(secret, salt "remotedesk-v3", 100 000 rounds, 32 bytes)
          password: the handshake key (§1.2)
+         account key (§5.3): HMAC-SHA256(account key, "rd-account|device|" + host's device ID)
+           (random 256 bits: nothing to slow down; the ID binds it to the PC dialled, so only by ID)
 fp(sdp) = every "a=fingerprint:" value (prefix case-insensitive), trimmed, lowercased,
           sorted, deduplicated, joined with "\n". An SDP with none is refused.
 proof  = prefix + hex(HMAC-SHA256(K, "rd3|offer|"  + fp(offer) + "|" + name))   // name exactly as sent, "" if none
-         prefix "v3." for a code or resume token, "pw2.<sid>." for a password
+         prefix "v3." for a code, resume token or account key, "pw2.<sid>." for a password
 mac    =          hex(HMAC-SHA256(K, "rd3|answer|" + fp(offer) + "|" + fp(answer)))
 ```
 
-- `v3.`: the host tries the session code's key and each live resume token's; `pw2.<sid>.`: the key of
+- `v3.`: the host tries the session code's key, then the account key (if signed in), then each live
+  resume token's; `pw2.<sid>.`: the key of
   handshake `sid`. The one that verifies decides the approval rule below and signs the answer.
   Verification is constant-time. A `v3.` proof made with the password is refused: see §1.2.
 - The viewer tells a code from a password by its shape: 16 hex digits once spaces and dashes are
@@ -58,8 +62,9 @@ mac    =          hex(HMAC-SHA256(K, "rd3|answer|" + fp(offer) + "|" + fp(answer
   connection server reports (§5.1) is still the server's word.
 - A session code (64 random bits) or resume token (128) can't be guessed back from a recorded proof,
   PBKDF2 or not. Keys are derived once per secret.
-- Test vector (both sides assert it: `host/src/signal.rs` `proof_vector`, `apps/desktop/src/rtc.test.ts`):
-  secret `correct horse`, name `Bob's PC`, offer fingerprints `sha-256 ab:cd:01` + `sha-512 ff:00`
+- Test vector (both sides assert it: `host/src/signal.rs` `proof_vector`,
+  `apps/desktop/src/features/remote-session/rtc.test.ts`): secret `correct horse`, name `Bob's PC`,
+  offer fingerprints `sha-256 ab:cd:01` + `sha-512 ff:00`
   → proof `v3.7073396370b14b984b6db88b70f29edda7db5d01d88ecd2ce8106f6d5dc016b1`; answer fingerprint
   `sha-256 12:34` → mac `e1f7193416224d12a7775f2fa6beb0ec0ea0d489fd248f31b6968e5b26ce3909`.
 - Older viewers and hosts get 401 / "Connection not trusted" / "Wrong code or password" from v4 ones:
@@ -94,15 +99,16 @@ then:   the offer, with token = "pw2.<sid>." + proof under K (§1.1); the answer
 - The viewer refuses a step-1 reply without a valid point (`sid` must be 16 hex) as "Connection not
   trusted", and a 400 to step 1 (a host older than v4) as "Wrong code or password".
 - Through the connection server step 1 is relayed like any offer (§5.2), so the server needs no change.
-- Test vector (`host/src/signal.rs` `pake_vector`, `apps/desktop/src/rtc.test.ts`): password
-  `correct horse`, x and y = SHA-512("x") / SHA-512("y") mod order →
+- Test vector (`host/src/signal.rs` `pake_vector`, `apps/desktop/src/features/remote-session/rtc.test.ts`):
+  password `correct horse`, x and y = SHA-512("x") / SHA-512("y") mod order →
   X `c4555806ed24d2f2431b51d130850c1cd097c85dd84d66c4a56da14f3eecea6e`,
   Y `04f5a84163f517535a5ba4ee3acaad75ac9c46b78be91594550dd345def8fe42`,
   K `2fb0cd6e8d77329a9d2345fedf32d84d179635ae93688ffcebabe20972c5bad7`.
 - Libraries: `curve25519-dalek` on the host, `@noble/curves` in the app. The browser page
   (`host/static/index.html`) takes only the session code from its link and doesn't do this.
 
-Approval rule: a valid **password** is accepted without asking. A valid **session code** asks the host
+Approval rule: a valid **password** or **account key** is accepted without asking (the account key even
+with `require_approval` on: it's your own PC, §5.3), and neither spends the session code. A valid **session code** asks the host
 user (Accept / Decline) when `require_approval` is on (default), else is accepted directly. Once a
 session it let in connects, the code is replaced (`HostStatus.token` changes; the CLI prints the new
 one): a code seen over someone's shoulder or left in a chat is spent. That viewer's reconnects use its
@@ -168,13 +174,13 @@ Files are ignored (and answered `file_done ok:false`) while `perms.files` is off
 | `{"t":"chat","text":"..."}` | |
 | `{"t":"file_done","id":n,"ok":bool,"error":"..."?}` | |
 
-The viewer drops any host message with a missing field or a wrong type (`parseHostMsg` in `rtc.ts`), and a
-chat longer than `MAX_CHAT` characters.
+The viewer drops any host message with a missing field or a wrong type (`parseHostMsg` in
+`features/remote-session/rtc.ts`), and a chat longer than `MAX_CHAT` characters.
 
 Received files are saved to `Downloads\RemoteDesk\` with the name sanitized (no path parts) and
 de-duplicated (`a (1).txt`). A file that sends more bytes than its declared `size` is aborted.
 
-## 4. Tauri commands (src-tauri ↔ React; wrappers in `apps/desktop/src/api.ts`)
+## 4. Tauri commands (src-tauri ↔ React; wrappers in `apps/desktop/src/lib/api.ts`)
 
 | Command | Args | Returns |
 |---|---|---|
@@ -198,7 +204,8 @@ de-duplicated (`a (1).txt`). A file that sends more bytes than its declared `siz
 Types (serde field names exactly as below):
 ```
 HostOptions { device_name: string, password: string | null, require_approval: bool,
-              server: string | null }            // connection server base URL (§5); null/"" = internet off
+              server: string | null,             // connection server base URL (§5); null/"" = internet off
+              account: { token: string, key: string } | null }   // §5.3; absent = null (signed out)
 Perms       { control: bool, clipboard: bool, files: bool }
 Via         "lan" | "internet"
 Online      { state: "off" | "connecting" | "online" | "error", id: string | null, error: string | null }
@@ -208,7 +215,10 @@ HostStatus  { hosting: bool, token: string, addresses: string[], port: number, d
               session: { name: string, ip: string, via: Via, since_ms: number, perms: Perms } | null }
 Peer        { name: string, address: string, port: number }
 ```
-`password` may be sealed (`seal`); the shell unseals it before the engine sees it. One shorter than 12
+`password`, `account.token` and `account.key` may be sealed (`seal`); the shell unseals them before the
+engine sees them. `account.key` must be 64 hex digits (any case) and `account.token` 1–256 printable
+ASCII characters, or it is rejected. Changing `account` or `device_name` while `server` is set makes
+the host register again (§5.1), so the account's device list follows. One shorter than 12
 characters, or shaped like a session code (§1.1), is rejected by `start_hosting`/`update_host_options`
 with an error string.
 `server` must be an `https://` URL, or `http://` to this network only (localhost, private, link-local or
@@ -247,7 +257,7 @@ The host connects while sharing and `server` is set. The **first** message must 
 
 | Direction | Message | Notes |
 |---|---|---|
-| H→S | `{"t":"register","v":1,"id":"123456789"\|null,"key":"…"\|null}` | `null`/`null` = give me a new ID. |
+| H→S | `{"t":"register","v":1,"id":"123456789"\|null,"key":"…"\|null,"account":"…"\|null,"name":"…"}` | `null`/`null` = give me a new ID. `account`: the host's login token (§5.3), which lists the device in that account as `name` (control characters dropped, ≤ 64 characters); `null`, absent (older hosts) or a token the server no longer knows takes it out of any account. `account`/`name` over 256 characters: `bad_request`. |
 | S→H | `{"t":"registered","id":"123456789","key":"…"}` | `key` (43-char base64url, 256-bit) is the proof of owning the ID. The host stores `{id,key}` per server URL in `<config dir>/RemoteDesk/identity.json` and reuses them forever. |
 | S→H | `{"t":"error","code":"bad_key"\|"bad_request"\|"replaced"}` then close | `bad_key`: host forgets that identity and registers again with `null`/`null`. `replaced`: the same ID registered from another connection; host shows state `error` and does **not** reconnect. |
 | S→H | `{"t":"offer","sid":"…","token":"…","name":"…","ip":"203.0.113.9","sdp":{"type":"offer","sdp":"…"},"ice":[RTCIceServer…]}` | A viewer wants in. `ip` is the viewer's public IP (host rate-limits on it exactly like §1). `ice` = STUN/TURN servers the host must use for this session. |
@@ -271,6 +281,53 @@ connection (stale, or the viewer gave up) is ignored, and an unparseable or malf
 | `GET /ice` | `{"iceServers":[RTCIceServer…]}`: STUN plus TURN with short-lived credentials (coturn `use-auth-secret`: username `<unix expiry>:rd`, credential `base64(HMAC-SHA1(secret, username))`, 24 h). 429 if > 30/min from one IP. |
 | `POST /d/<id>/offer?token=<proof>&name=` (body = SDP offer, ≤ 64 KB; a password login's step 1 is one of these too, §1.2) | Same table as §1, plus **404** `offline` (unknown or offline ID), **504** `timeout` (host gave no answer in 45 s), **429** also when one IP (one IPv6 /64) sends > 20 offers/min to the server, or when one device ID got > 10 wrong secrets (401s) in the last minute from any IPs (so a botnet can't guess a password through the server), 413 body too big, 400 `bad request` (body isn't `{"type":"offer","sdp":"…"}` JSON, or `token`/`name` > 256 chars). If the host disconnects while the viewer's offer to it is pending, the viewer gets **404** `offline`. |
 | `GET /health` | 200 `ok` |
+
+### 5.3 Accounts
+
+Why: typing a code or password for your own PCs every time is friction. Sign in to the same account
+on each PC, and they list each other and connect in one click, without asking.
+
+The server must not be able to let anyone in: whoever runs or breaks into it would then control every
+signed-in PC. So the server only stores which devices belong to which account. What lets a viewer in is
+the **account key**: 32 random bytes made by the app at sign-up. Every signed-in PC holds it (DPAPI-sealed),
+and the server only ever holds it encrypted under the password:
+
+```
+email  = trim + lowercase
+master = PBKDF2-HMAC-SHA256(NFC(password), "remotedesk-account|" + email, 600 000 rounds, 32 bytes)
+auth   = hex(HMAC-SHA256(master, "rd-account|auth"))    // sent; the server stores SHA-256(auth)
+wrap   =     HMAC-SHA256(master, "rd-account|wrap")     // never leaves the PC
+wrapped = hex(iv ‖ AES-256-GCM(wrap, iv, account key, additional data "rd-account|" + email))  // 12-byte iv
+```
+
+The host proves and checks offers with the account key exactly like a session code (§1.1, `v3.`), so
+the server can neither connect nor sit in between. The proof key is bound to the device ID dialled
+(§1.1), and the host checks it against its own: every PC of an account holds the same key, and without
+the ID a server could send a login meant for one of them to another. A recorded connection gives nothing to guess against
+(the key is random). Guessing the password needs the server: online, rate-limited below; or, with a stolen
+server database, 600 000 PBKDF2 rounds per guess.
+
+Endpoints (JSON bodies; `Authorization: Bearer <token>` where marked; every one 429s past 600 requests
+a minute from one IP, which leaves room for an office NAT full of PCs polling their device lists):
+
+| Request | Response |
+|---|---|
+| `POST /account/signup` `{email, auth, wrapped}` | 200 `{token}`; 409 email taken; 400 malformed (`auth` 64 lowercase hex, `wrapped` 40–128 bytes hex, email `x@y` ≤ 254). 429 past 10 new accounts an hour from one IP (IPv6 /48). |
+| `POST /account/login` `{email, auth}` | 200 `{token, wrapped}`; 401 wrong email or password (same reply for both); 429 past 10 attempts a minute from one IP, or 100 wrong passwords a minute for that email from any IPs (then the right one gets 429 too until the minute is up; high, so one IP can't lock the owner out). |
+| `POST /account/logout` (Bearer) | 204 always. Ends that login and takes the device it linked out of the account. |
+| `GET /account/devices` (Bearer) | 200 `{devices: [{id, name, online}]}`; 401 unknown login. |
+| `DELETE /account/devices/<id>` (Bearer) | 204; 404 if it isn't in this account. Also ends the login that linked it, so its next register can't add it back (that PC is logged out). It still holds the account key: see ARCHITECTURE Known limits. |
+
+- A login token is 32 random bytes (base64url); the server stores its SHA-256. Each account keeps its
+  50 newest logins (older ones stop working); logins unused for `DEVICE_TTL_DAYS` are pruned.
+- The email is a name, not verified: there is no mail. There is no password reset or change: nobody but
+  the password can open the key. A forgotten password means a new account and logging in again on each PC.
+- The app logs out when the connection server setting changes (a login belongs to one server), and
+  connects to an own PC only while it shows online. A viewer refused with 401 there sees "isn't signed in
+  to your account anymore".
+- Test vector (`apps/desktop/src/features/authentication/account.test.ts`, checked against Python's
+  `hashlib`): email `Me@Example.com `, password `correct horse battery` → auth
+  `70e2376676eb51235bc97f9e6521ee8785d3daf666829d31c53bd1136727d731`.
 
 The viewer calls `GET /ice` first and builds its `RTCPeerConnection` with those `iceServers`
 (non-trickle: wait for gathering, then POST the offer, like §1). LAN connects (§1) use no ICE servers.

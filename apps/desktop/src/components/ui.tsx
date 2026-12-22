@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type Ref } from 'react';
-import { clipboardWrite, MAX_CHAT, utf8Len } from '../api';
-import type { Msg, Toast } from './lib';
+import { clipboardWrite, MAX_CHAT, utf8Len } from '../lib/api';
+import type { Msg, Toast } from '../lib/utils';
 
 const circle = (cx: number, cy: number, r: number) => `M${cx - r} ${cy}a${r} ${r} 0 1 0 ${2 * r} 0a${r} ${r} 0 1 0 ${-2 * r} 0`;
 const PATHS = {

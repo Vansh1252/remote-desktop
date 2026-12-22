@@ -4,7 +4,10 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 
 export type Perms = { control: boolean; clipboard: boolean; files: boolean };
 // server: connection server base URL (§5); null = internet off.
-export type HostOptions = { device_name: string; password: string | null; require_approval: boolean; server: string | null };
+// account: the login (token, key) sealed like password; null = signed out (§5.3).
+export type HostOptions = {
+  device_name: string; password: string | null; require_approval: boolean; server: string | null; account: { token: string; key: string } | null;
+};
 export type Via = 'lan' | 'internet';
 export type Online = { state: 'off' | 'connecting' | 'online' | 'error'; id: string | null; error: string | null };
 // expires_ms: unix ms when the host declines the request by itself.

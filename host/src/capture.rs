@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use openh264::OpenH264API;
 use openh264::encoder::{BitRate, Complexity, Encoder, EncoderConfig, FrameRate, Profile, RateControlMode, UsageType};
-use openh264_sys2::{ENCODER_OPTION_BITRATE, SBitrateInfo, SPATIAL_LAYER_ALL};
 use openh264::formats::{RgbaSliceU8, YUVBuffer};
+use openh264_sys2::{ENCODER_OPTION_BITRATE, SBitrateInfo, SPATIAL_LAYER_ALL};
 use serde::Serialize;
 use xcap::{FrameBufferPool, Monitor};
 
@@ -26,21 +26,37 @@ const STATS_EVERY: Duration = Duration::from_secs(10);
 /// network task: nonzero means the 8-frame queue is full, i.e. the network side can't keep up.
 #[derive(Default)]
 /// `rate` is the encoder's target at the end of the window (bandwidth adaptation, §3.15).
-struct Timing { frames: u32, idr: u32, bytes: usize, convert: Duration, encode: Duration, encode_max: Duration, send: Duration, rate: u32 }
+struct Timing {
+    frames: u32,
+    idr: u32,
+    bytes: usize,
+    convert: Duration,
+    encode: Duration,
+    encode_max: Duration,
+    send: Duration,
+    rate: u32,
+}
 
 impl Timing {
     fn log(&self, secs: f32) {
         let ms = |d: Duration| d.as_secs_f32() * 1000.0 / self.frames.max(1) as f32;
         log::info!(
             "video: {:.1} fps | rgba->yuv {:.1} ms | encode {:.1} ms (max {:.0}) | send wait {:.1} ms | {} kbps of {} target | {} IDR",
-            self.frames as f32 / secs, ms(self.convert), ms(self.encode), self.encode_max.as_secs_f32() * 1000.0,
-            ms(self.send), (self.bytes as f32 * 8.0 / secs / 1000.0) as u32, self.rate / 1000, self.idr,
+            self.frames as f32 / secs,
+            ms(self.convert),
+            ms(self.encode),
+            self.encode_max.as_secs_f32() * 1000.0,
+            ms(self.send),
+            (self.bytes as f32 * 8.0 / secs / 1000.0) as u32,
+            self.rate / 1000,
+            self.idr,
         );
     }
 }
 
 /// `(name, bits/s, fps)` per PROTOCOL §3 `quality`. Index 1 (balanced) is the default.
-pub const QUALITIES: [(&str, u32, u32); 3] = [("quality", 12_000_000, 60), ("balanced", 6_000_000, 60), ("speed", 2_500_000, 30)];
+pub const QUALITIES: [(&str, u32, u32); 3] =
+    [("quality", 12_000_000, 60), ("balanced", 6_000_000, 60), ("speed", 2_500_000, 30)];
 pub const DEFAULT_QUALITY: usize = 1;
 /// The lowest bitrate bandwidth adaptation goes to: below this a 1080p desktop is unreadable anyway.
 pub const MIN_BPS: u32 = 300_000;
@@ -137,7 +153,8 @@ pub fn stream(
         let (_, bps, fps) = QUALITIES[qi.min(QUALITIES.len() - 1)];
         let all = Monitor::all().map_err(|e| e.to_string())?;
         let m = all.get(mi).or(all.first()).ok_or("no monitor")?;
-        let r = (|| Ok::<_, xcap::XCapError>(Rect { x: m.x()?, y: m.y()?, w: m.width()? as i32, h: m.height()? as i32 }))();
+        let r =
+            (|| Ok::<_, xcap::XCapError>(Rect { x: m.x()?, y: m.y()?, w: m.width()? as i32, h: m.height()? as i32 }))();
         *rect.lock().unwrap() = r.map_err(|e| e.to_string())?;
 
         // DXGI desktop duplication: frames arrive only when the screen changes, capped at `fps`,
@@ -204,7 +221,7 @@ pub fn stream(
             }
             t.rate = rate;
 
-            let src =if (ew, eh) == (w, h) {
+            let src = if (ew, eh) == (w, h) {
                 &rgba[..]
             } else {
                 cropped.clear();
@@ -273,9 +290,8 @@ mod tests {
         let out = enc.encode(&yuv).unwrap().to_vec();
 
         assert!(out.starts_with(&[0, 0, 0, 1]) || out.starts_with(&[0, 0, 1]));
-        let nals: Vec<&[u8]> = openh264::nal_units(&out)
-            .map(|n| &n[n.iter().position(|&b| b == 1).unwrap() + 1..])
-            .collect();
+        let nals: Vec<&[u8]> =
+            openh264::nal_units(&out).map(|n| &n[n.iter().position(|&b| b == 1).unwrap() + 1..]).collect();
         assert!(nals.iter().any(|n| n[0] & 0x1f == 5), "no IDR NAL");
         let sps = nals.iter().find(|n| n[0] & 0x1f == 7).expect("no SPS");
         assert_eq!(sps[1], 66, "profile_idc should be baseline");
@@ -290,8 +306,14 @@ mod tests {
             // A detailed pattern scrolling diagonally: every frame changes, as when dragging a window.
             // (Pure noise doesn't work: it costs ~16 KB a frame even at the highest quantizer.)
             f += 1;
-            let rgba: Vec<u8> = (0..320 * 240 * 4u32).map(|i| { let (x, y) = ((i / 4) % 320 + f * 3, (i / 4) / 320 + f); ((x ^ y) * (i % 4 + 1)) as u8 }).collect();
-            let yuv = openh264::formats::YUVBuffer::from_rgba8_source(openh264::formats::RgbaSliceU8::new(&rgba, (320, 240)));
+            let rgba: Vec<u8> = (0..320 * 240 * 4u32)
+                .map(|i| {
+                    let (x, y) = ((i / 4) % 320 + f * 3, (i / 4) / 320 + f);
+                    ((x ^ y) * (i % 4 + 1)) as u8
+                })
+                .collect();
+            let yuv =
+                openh264::formats::YUVBuffer::from_rgba8_source(openh264::formats::RgbaSliceU8::new(&rgba, (320, 240)));
             enc.encode(&yuv).unwrap().to_vec().len()
         };
         let high: usize = (0..30).map(|_| frame(&mut enc)).skip(10).sum();
@@ -309,7 +331,9 @@ mod tests {
         assert_eq!(b.on_loss(0.20, cap), 5_400_000, "20% loss: down 10%");
         assert_eq!(b.on_loss(0.0, cap), 5_832_000, "no loss: up 8%");
         assert_eq!(b.on_loss(0.0, cap), cap, "never above the preset");
-        for _ in 0..100 { b.on_loss(1.0, cap); }
+        for _ in 0..100 {
+            b.on_loss(1.0, cap);
+        }
         assert_eq!(b.on_loss(1.0, cap), super::MIN_BPS, "floor");
     }
 }

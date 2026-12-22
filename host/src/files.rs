@@ -70,7 +70,11 @@ pub(crate) fn sanitize(name: &str) -> String {
         || port.is_some_and(|n| matches!(n.chars().collect::<Vec<_>>()[..], ['0'..='9' | '¹' | '²' | '³']));
     let clean = if device { format!("_{clean}") } else { clean.to_owned() };
     let ext = clean.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    if RISKY.contains(&ext.as_str()) || clean.eq_ignore_ascii_case("desktop.ini") { format!("{clean}.txt") } else { clean }
+    if RISKY.contains(&ext.as_str()) || clean.eq_ignore_ascii_case("desktop.ini") {
+        format!("{clean}.txt")
+    } else {
+        clean
+    }
 }
 
 /// Whether `size` more bytes fit on `path`'s volume with DISK_RESERVE to spare (true if unknown).
@@ -83,7 +87,12 @@ pub(crate) fn room_for(path: &Path, size: u64) -> bool {
         // SAFETY: `dir` is NUL-terminated and outlives the call; the out pointer is valid, the
         // other two may be null.
         let ok = unsafe {
-            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(dir.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut())
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                dir.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
         };
         ok == 0 || size <= free.saturating_sub(DISK_RESERVE)
     }
@@ -180,10 +189,42 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rd-hostile-{}", rand::random::<u32>()));
         let long = "é".repeat(300);
         let names = [
-            "", ".", "..", "../x", "..\\..\\x", "/", "\\", "C:", "C:x", "C:\\Windows\\x.dll", r"\\?\C:\x",
-            r"\\.\COM1", r"\\server\share\x", "CON", "con.txt", "NUL.tar.gz", "AUX ", "COM1", "LPT9.log",
-            "COM0", "COM¹", "COM².txt", "LPT³", "CONIN$", "CONOUT$", "CLOCK$", "a::$DATA", "a:b", "x.",
-            "x. . .", " x ", "\u{0}", "\u{202E}", &long, "日本語.txt", "😀😀😀.png",
+            "",
+            ".",
+            "..",
+            "../x",
+            "..\\..\\x",
+            "/",
+            "\\",
+            "C:",
+            "C:x",
+            "C:\\Windows\\x.dll",
+            r"\\?\C:\x",
+            r"\\.\COM1",
+            r"\\server\share\x",
+            "CON",
+            "con.txt",
+            "NUL.tar.gz",
+            "AUX ",
+            "COM1",
+            "LPT9.log",
+            "COM0",
+            "COM¹",
+            "COM².txt",
+            "LPT³",
+            "CONIN$",
+            "CONOUT$",
+            "CLOCK$",
+            "a::$DATA",
+            "a:b",
+            "x.",
+            "x. . .",
+            " x ",
+            "\u{0}",
+            "\u{202E}",
+            &long,
+            "日本語.txt",
+            "😀😀😀.png",
         ];
         for name in names {
             let clean = sanitize(name);

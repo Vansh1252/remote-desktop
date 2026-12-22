@@ -4,7 +4,7 @@ import { fmtDuration, useNow, type ToastFn } from '../../lib/utils';
 import { ChatPanel, Icon } from '../../components/ui';
 import {
   adaptQuality, classify, connect, fmtId, fromNorm, linkQuality,
-  type Failure, type Hello, type HostMsg, type Phase, type Session, type Stats,
+  type Failure, type Hello, type HostMsg, type Member, type Phase, type Session, type Stats,
 } from './rtc';
 import { Menu, Option } from './Menu';
 import { useChat } from './Chat';
@@ -43,9 +43,9 @@ const HOST_CURSORS = new Set(['default', 'text', 'pointer', 'wait', 'progress', 
 // quality: 'auto' = Balanced on the LAN, Fastest by ID (internet links are often slower).
 export default function Viewer(props: {
   address: string; server: string; code: string; label: string; myName: string; quality: Quality | 'auto'; toast: ToastFn; onExit: () => void;
-  accountKey?: string; // one of our own PCs (§5.3): connect with the account key instead of `code`
+  account?: Member; // one of our own PCs (§5.3): connect with our account login instead of `code`
 }) {
-  const { address, server, code, accountKey, label, myName, toast, onExit } = props;
+  const { address, server, code, account, label, myName, toast, onExit } = props;
   const byId = classify(address).kind === 'id';
   const video = useRef<HTMLVideoElement>(null), stage = useRef<HTMLDivElement>(null), screen = useRef<HTMLDivElement>(null);
   const cursorEl = useRef<SVGSVGElement>(null), bar = useRef<HTMLDivElement>(null);
@@ -163,7 +163,7 @@ export default function Viewer(props: {
     cur.current = null; placeCursor();
     let s: Session | null = null; // set right below; rtc reports 'connecting' before connect() returns
     s = connect({
-      video: video.current!, stage: stage.current!, code: attempt.resume ?? code, resume: !!attempt.resume, account: accountKey, name: myName,
+      video: video.current!, stage: stage.current!, code: attempt.resume ?? code, resume: !!attempt.resume, account, name: myName,
       to: byId ? { kind: 'id', id: address, server } : { kind: 'lan', address },
       onState: (p, f) => onPhase(p, f, s),
       onStats: st => onStats(st, s),
@@ -174,7 +174,7 @@ export default function Viewer(props: {
       off(); s.close();
       setSession(null); setStats(null); setHello(null); setPerms(null);
     };
-  }, [address, byId, server, code, accountKey, myName, attempt]);
+  }, [address, byId, server, code, account, myName, attempt]);
 
   // ---- auto-reconnect (backoff) ----
   useEffect(() => {
@@ -321,8 +321,8 @@ export default function Viewer(props: {
 
   const failText = (f: Failure | null): [string, string] => {
     switch (f?.kind) {
-      case 'auth': return accountKey
-        ? ['Not signed in to your account', `${label} isn't signed in to your account anymore. Log in on ${label} again, or connect with its session code.`]
+      case 'auth': return account
+        ? ['Not signed in to your account', `${label} isn't signed in to your account anymore, or this PC was locked out of it. Log in again, or connect with its session code.`]
         : ['Wrong code or password', `Check the session code or password for ${label}. A session code works once: ${label} shows a new one after each session. Both PCs need the same RemoteDesk version.`];
       case 'intercepted': return ['Connection not trusted', `The reply didn't prove it came from ${label}: something between the two PCs may be intercepting it, or ${label} runs an older RemoteDesk. Not connected.`];
       case 'declined': return [`${label} didn't accept`, `The request was declined, or nobody answered within ${APPROVAL_S} seconds.`];

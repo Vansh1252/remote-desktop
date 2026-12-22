@@ -1,11 +1,12 @@
 // Shared data types (stored lists, toasts, chat) and small generic helpers.
 import { useEffect, useState } from 'react';
+import type { Member } from '../features/remote-session/rtc';
 // '.ts' extension: rtc.test.ts runs this file directly in node.
 import { DEFAULT_PORT, type Peer } from './api.ts';
 
 // address: a LAN address, or a device ID stored as bare digits (see classify() in features/remote-session/rtc.ts).
-// key: the account key (unsealed), for one of our own PCs: connects without a code.
-export type Target = { address: string; code: string; name?: string; key?: string };
+// account: our account login (unsealed), for one of our own PCs: connects without a code.
+export type Target = { address: string; code: string; name?: string; account?: Member };
 // No secret: a stale code replayed from here would only count toward the host's lockout.
 export type Recent = { address: string; name?: string; lastUsed: number };
 export type Device = { id: string; name: string; address: string; secret?: string; favorite: boolean; notes?: string };

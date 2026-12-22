@@ -8,11 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use ring::hmac;
 use serde_json::json;
 use webrtc::peer_connection::RTCIceServer;
 
 use crate::auth::{
-    GLOBAL_FAILS, answer_mac, device_key, fingerprints, hex, pake_respond, proves, random_scalar, unhex,
+    GLOBAL_FAILS, account_answer, account_offer_ok, answer_mac, fingerprints, hex, pake_respond, proves, random_scalar,
 };
 use crate::{ApprovalRequest, HostEvent, MAX_NAME, Pending, Shared, Via, answer, clean, now_ms};
 
@@ -29,6 +30,14 @@ const READ_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10
 const MAX_CONNS: usize = 32;
 const MAX_CONNS_PER_IP: usize = 4;
 static INDEX: &str = include_str!("../static/index.html");
+
+/// How the answer proves we're the host the viewer meant (§1.1, §5.3).
+enum Proof {
+    /// HMAC with the key the offer was proven with (code, password, resume token).
+    Mac(hmac::Key),
+    /// Signed with our device key, under our account certificate.
+    Account,
+}
 
 #[derive(Debug, PartialEq)]
 enum Auth {
@@ -257,7 +266,7 @@ pub(crate) fn handle_offer(
         .ok_or((400, "offer without a DTLS fingerprint".to_owned()))?;
 
     let me = sh.online.lock().unwrap().id.clone(); // our ID on the server: account logins name it
-    let (ask, resumed, by_code, key) = {
+    let (ask, resumed, by_code, key, device) = {
         let mut lim = sh.limiter.lock().unwrap();
         let now = Instant::now();
         if lim.blocked(ip, now) {
@@ -266,32 +275,40 @@ pub(crate) fn handle_offer(
         let opts = sh.opts.lock().unwrap();
         let auth = if let Some((sid, tag)) = proof.strip_prefix("pw2.").and_then(|r| r.split_once('.')) {
             let k = sh.pakes.lock().unwrap().take(sid, now).filter(|_| opts.password.is_some());
-            k.filter(|k| proves(k, tag, &offer_fp, raw_name)).map(|k| (Auth::Password, k, None))
+            k.filter(|k| proves(k, tag, &offer_fp, raw_name)).map(|k| (Auth::Password, Proof::Mac(k), None, None))
         } else if let Some(tag) = proof.strip_prefix("v3.") {
             let code_key = sh.code.lock().unwrap().1.clone();
-            // The account key: random 256 bits, so this proof needs no PBKDF2 (§5.3). Only over the server:
-            // with no ID there is nothing to bind it to.
-            let account = opts.account.as_ref().and_then(|a| Some(device_key(&unhex(&a.key)?, me.as_deref()?)));
             if proves(&code_key, tag, &offer_fp, raw_name) {
-                Some((Auth::Code, code_key, None))
-            } else if let Some(k) = account.filter(|k| proves(k, tag, &offer_fp, raw_name)) {
-                Some((Auth::Account, k, None))
+                Some((Auth::Code, Proof::Mac(code_key), None, None))
             } else {
-                sh.resumes.lock().unwrap().valid(tag, &offer_fp, raw_name, now).map(|(t, k)| (Auth::Resume, k, Some(t)))
+                sh.resumes
+                    .lock()
+                    .unwrap()
+                    .valid(tag, &offer_fp, raw_name, now)
+                    .map(|(t, k, d)| (Auth::Resume, Proof::Mac(k), Some(t), d))
             }
+        } else if let Some(cred) = proof.strip_prefix("ac1.") {
+            // One of our account's PCs (§5.3). Only over the server: with no ID there is nothing to bind it to.
+            let ok = opts
+                .account
+                .as_ref()
+                .zip(me.as_deref())
+                .is_some_and(|(a, me)| account_offer_ok(a, cred, &offer_fp, raw_name, me));
+            // The device key (checked lowercase) tags the session, so revoking it ends the session (§5.3).
+            ok.then(|| (Auth::Account, Proof::Account, None, Some(cred[..64].to_owned())))
         } else {
             None
         };
         match auth {
-            Some((Auth::Resume, k, t)) => (false, t, false, k),
-            Some((Auth::Code, k, _)) => (opts.require_approval, None, true, k),
+            Some((Auth::Resume, k, t, d)) => (false, t, false, k, d),
+            Some((Auth::Code, k, ..)) => (opts.require_approval, None, true, k, None),
             // Our own account: never asks, even with require_approval, and doesn't spend the code.
-            Some((Auth::Account, k, _)) => (false, None, false, k),
+            Some((Auth::Account, k, _, d)) => (false, None, false, k, d),
             // Guessing from many addresses: right and wrong passwords alike get 429 (no oracle, no
             // count) until the window ends. Random codes and resume tokens don't need this, so they
             // keep working: the flood can only pause unattended password access.
             _ if lim.flooded(now) => return Err((429, "too many attempts".into())),
-            Some((Auth::Password, k, _)) => (false, None, false, k),
+            Some((Auth::Password, k, ..)) => (false, None, false, k, None),
             None => {
                 let n = lim.fail(ip, now);
                 drop((opts, lim));
@@ -309,11 +326,19 @@ pub(crate) fn handle_offer(
     if ask && !approve(sh, viewer.clone()) {
         return Err((403, "declined".into()));
     }
-    let local = rt.block_on(answer(sh.clone(), body, viewer, resumed, by_code, ice)).map_err(|e| {
+    let local = rt.block_on(answer(sh.clone(), body, viewer, resumed, by_code, device, ice)).map_err(|e| {
         log::warn!("offer failed: {e}");
         (500, e.to_string())
     })?;
-    let mac = answer_mac(&key, &offer_fp, &local.sdp);
+    let mac = match key {
+        Proof::Mac(k) => answer_mac(&k, &offer_fp, &local.sdp),
+        Proof::Account => {
+            let o = sh.opts.lock().unwrap();
+            let signed = o.account.as_ref().zip(me.as_deref());
+            let signed = signed.and_then(|(a, me)| account_answer(a, &offer_fp, &local.sdp, me));
+            signed.ok_or((500, "signed out of the account".to_owned()))? // since the offer was checked
+        }
+    };
     Ok(json!({"type": "answer", "sdp": local.sdp, "mac": mac}).to_string())
 }
 
@@ -475,10 +500,10 @@ mod tests {
     fn resume_tokens() {
         let t0 = Instant::now();
         let mut r = Resumes::default();
-        r.add("live");
-        r.add("ended");
-        r.add("old");
-        r.add("kicked");
+        r.add("live", None);
+        r.add("ended", None);
+        r.add("old", None);
+        r.add("kicked", None);
         r.ended("ended", t0 + Duration::from_secs(10));
         r.ended("old", t0);
         r.revoke("kicked");
@@ -498,9 +523,16 @@ mod tests {
         assert!(!ok(&mut r, "kicked"), "revoked");
         assert!(ok(&mut r, "ended"), "still within its grace period");
 
-        r.add("x");
+        r.add("x", None);
         r.clear();
         assert!(!ok(&mut r, "x"), "cleared by Disconnect");
+
+        r.add("pc1", Some("aa".into()));
+        r.add("pc2", Some("bb".into()));
+        r.add("code", None);
+        r.revoke_devices(&["aa".into()]);
+        assert!(!ok(&mut r, "pc1"), "its device key was revoked");
+        assert!(ok(&mut r, "pc2") && ok(&mut r, "code"), "other sessions' tokens stay");
     }
 
     #[test]
@@ -586,14 +618,48 @@ mod tests {
     const PAKE_Y: &str = "04f5a84163f517535a5ba4ee3acaad75ac9c46b78be91594550dd345def8fe42";
     const PAKE_K: &str = "2fb0cd6e8d77329a9d2345fedf32d84d179635ae93688ffcebabe20972c5bad7";
 
-    /// Our own account (§5.3): the raw account key proves the offer, and the host never asks.
+    // Account vectors (§5.3), from Node's own Ed25519 (rtc.test.ts and the server tests pin the same ones).
+    // Seeds: account 0a×32, this host's device 0d×32, a viewer's device 0e×32.
+    const A_PUB: &str = "43a72e714401762df66b68c26dfbdf2682aaec9f2474eca4613e424a0fbafd3c";
+    const H_CERT: &str = "0d39919e5660a2dda7ab4abe68c0f7bc855d797ddeea5b7414d0f5043ddb7d2b360a6504eeb3fc8f052dd927078deec1cb12828cb37c9bb776f81f3239ef130c";
+    const V_PUB: &str = "0beef5a9e679e6a3e134fe27837bff32c7cb5f5d44ea09bcb0e542bad6a4c0cc";
+    /// The viewer's `ac1.` credential for OFFER, name "x", device 123456789.
+    const V_CRED: &str = "0beef5a9e679e6a3e134fe27837bff32c7cb5f5d44ea09bcb0e542bad6a4c0ccf16604f399a22fbe5767ed1272552b2cc2accbaf19ed0a5ba0b911b676e130ae9e8f34902314c1f26fb63564f91e842cf6aada5e706d080201945755f31f390c56356068c5f5bdb5ad1eb9556fdb4f5953aef90db1eda051cfe528b999e1fbe0b6155b226fb4fe55a1ea98cae8c3e0c938fd8794d21961f8e44fa0b8da33fc07";
+    /// The host's answer `mac` for that offer and an answer with fingerprint sha-256 12:34.
+    const H_ANSWER: &str = "91a28a0b74381593a4d9469579208926afc8ad82c8839b7644359b9eba9a4b3a0d39919e5660a2dda7ab4abe68c0f7bc855d797ddeea5b7414d0f5043ddb7d2b360a6504eeb3fc8f052dd927078deec1cb12828cb37c9bb776f81f3239ef130c9da8e92595aaf15f52e821704b8c4ab432ae47e7fc4d8cc4200264dc04d58686da8a003bc2df4da26117420894a2a437378bdcb7a6bc522b42f78a7b9ef7380c";
+
+    fn host_account(revoked: &[&str]) -> crate::Account {
+        crate::Account {
+            token: "t".into(),
+            account_pub: A_PUB.into(),
+            device_seed: "0d".repeat(32),
+            cert: H_CERT.into(),
+            revoked: revoked.iter().map(|r| r.to_string()).collect(),
+        }
+    }
+
+    /// A credential as a viewer makes it: device `seed`, certified by account `signer`, for device `id`.
+    fn cred(seed: u8, signer: u8, id: &str) -> String {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let pair = |b: u8| Ed25519KeyPair::from_seed_unchecked(&[b; 32]).unwrap();
+        let (dev, acct) = (pair(seed), pair(signer));
+        let cert = acct.sign(format!("rd-account|cert|{}", hex(dev.public_key().as_ref())).as_bytes());
+        let sig = dev.sign(format!("rd4|offer|{}|x|{id}", fingerprints(OFFER_SDP)).as_bytes());
+        format!("ac1.{}{}{}", hex(dev.public_key().as_ref()), hex(cert.as_ref()), hex(sig.as_ref()))
+    }
+
+    /// Our own account (§5.3): a device key the account certified gets in without a prompt; another
+    /// account's, a revoked one, or one meant for another of our PCs doesn't.
     #[test]
     fn account_logins() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let key = "AB".repeat(32);
-        let account = Some(crate::Account { token: "t".into(), key: key.clone() });
-        let opts =
-            HostOptions { device_name: "T".into(), password: None, require_approval: true, server: None, account };
+        let opts = HostOptions {
+            device_name: "T".into(),
+            password: None,
+            require_approval: true,
+            server: None,
+            account: Some(host_account(&[])),
+        };
         let sh = Arc::new(Shared::new(
             "code".into(),
             0,
@@ -602,75 +668,61 @@ mod tests {
             Box::new(|_| {}),
             mpsc::channel().0,
         ));
-        // Pinned (computed independently): rtc.test.ts checks the app derives the same.
-        let dk = hmac::sign(&device_key(&[0xab; 32], "123456789"), b"");
-        let want = hmac::sign(
-            &hmac::Key::new(
-                hmac::HMAC_SHA256,
-                &unhex("c974bdacae0f1fe9c1e19cf42f755cf4339e5361db4df035f3d055bc9412b317").unwrap(),
-            ),
-            b"",
-        );
-        assert_eq!(dk.as_ref(), want.as_ref(), "device key vector");
-        let tag = |k: &[u8], id: &str| {
-            let t = hmac::sign(&device_key(k, id), format!("rd3|offer|{}|x", fingerprints(OFFER_SDP)).as_bytes());
-            format!("v3.{}", hex(t.as_ref()))
-        };
+        assert_eq!(cred(0x0e, 0x0a, "123456789"), format!("ac1.{V_CRED}"), "ring signs as Node does");
         let offer = |p: &str, ip: &str| {
             handle_offer(&sh, rt.handle(), p, "x", ip.parse().unwrap(), Via::Internet, OFFER, vec![]).map_err(|e| e.0)
         };
-        assert_eq!(
-            offer(&tag(&[0xab; 32], "123456789"), "10.0.0.9").unwrap_err(),
-            401,
-            "no ID yet: account logins can't work"
-        );
+        let mine = format!("ac1.{V_CRED}");
+        assert_eq!(offer(&mine, "10.0.0.9").unwrap_err(), 401, "no ID yet: account logins can't work");
         sh.online.lock().unwrap().id = Some("123456789".into());
         // Approval is on, so anything that asked would wait 30 s for nobody: 500 means it went straight on.
-        assert_eq!(offer(&tag(&[0xab; 32], "123456789"), "10.0.0.1").unwrap_err(), 500, "right key, no prompt");
-        assert_eq!(offer(&tag(&[0xac; 32], "123456789"), "10.0.0.2").unwrap_err(), 401, "another account's key");
-        assert_eq!(
-            offer(&tag(&[0xab; 32], "987654321"), "10.0.0.5").unwrap_err(),
-            401,
-            "a login meant for another of our PCs"
-        );
-        assert_eq!(
-            offer(&proof(&key, OFFER_SDP, "x"), "10.0.0.3").unwrap_err(),
-            401,
-            "the key as a password-style secret"
-        );
+        assert_eq!(offer(&mine, "10.0.0.1").unwrap_err(), 500, "certified, no prompt");
+        assert_eq!(offer(&cred(0x0e, 0x0b, "123456789"), "10.0.0.2").unwrap_err(), 401, "another account's PC");
+        assert_eq!(offer(&cred(0x0e, 0x0a, "987654321"), "10.0.0.3").unwrap_err(), 401, "meant for another of our PCs");
+        assert_eq!(offer(&mine[..mine.len() - 2], "10.0.0.4").unwrap_err(), 401, "truncated");
+        assert_eq!(offer(&format!("v3.{}", &V_CRED[..64]), "10.0.0.5").unwrap_err(), 401, "not a code proof");
 
+        sh.opts.lock().unwrap().account = Some(host_account(&[V_PUB]));
+        assert_eq!(offer(&mine, "10.0.0.6").unwrap_err(), 401, "revoked");
+        assert_eq!(
+            offer(&cred(0x0f, 0x0a, "123456789"), "10.0.0.7").unwrap_err(),
+            500,
+            "another of our PCs still gets in"
+        );
         sh.opts.lock().unwrap().account = None;
-        assert_eq!(
-            offer(&tag(&[0xab; 32], "123456789"), "10.0.0.4").unwrap_err(),
-            401,
-            "signed out: the key no longer works"
-        );
+        assert_eq!(offer(&mine, "10.0.0.8").unwrap_err(), 401, "signed out");
 
-        let check = |token: &str, key: &str| {
-            let account = Some(crate::Account { token: token.into(), key: key.into() });
+        // Our answer: our own credential over both fingerprints and our ID.
+        let answer = "v=0\r\na=fingerprint:sha-256 12:34\r\n";
+        let a = host_account(&[]);
+        assert_eq!(crate::auth::account_answer(&a, &fingerprints(OFFER_SDP), answer, "123456789").unwrap(), H_ANSWER);
+
+        let check = |a: crate::Account| {
             validate_options(HostOptions {
                 device_name: "x".into(),
                 password: None,
                 require_approval: true,
                 server: None,
-                account,
+                account: Some(a),
             })
         };
-        assert_eq!(check("t", &"AB".repeat(32)).unwrap().account.unwrap().key, "ab".repeat(32));
-        for (t, k) in [
-            ("t", "ab".repeat(31)),
-            ("t", "zz".repeat(32)),
-            ("", "ab".repeat(32)),
-            ("a b", "ab".repeat(32)),
-            ("t", format!("{}é", "a".repeat(62))),
-        ] {
-            assert!(check(t, &k).is_err(), "{t:?} {k:?}");
+        let upper =
+            crate::Account { account_pub: A_PUB.to_uppercase(), revoked: vec![V_PUB.to_uppercase()], ..a.clone() };
+        let ok = check(upper).unwrap().account.unwrap();
+        assert_eq!((ok.account_pub.as_str(), ok.revoked[0].as_str()), (A_PUB, V_PUB), "lowercased");
+        let bad = [
+            crate::Account { token: "".into(), ..a.clone() },
+            crate::Account { token: "a b".into(), ..a.clone() },
+            crate::Account { account_pub: "zz".repeat(32), ..a.clone() },
+            crate::Account { device_seed: "0e".repeat(32), ..a.clone() }, // the cert is for another device key
+            crate::Account { cert: "00".repeat(64), ..a.clone() },
+            crate::Account { revoked: vec!["ab".into()], ..a.clone() },
+            crate::Account { revoked: vec![V_PUB.into(); crate::auth::MAX_REVOKED + 1], ..a.clone() },
+        ];
+        for b in bad {
+            assert!(check(b).is_err());
         }
-        assert_eq!(
-            format!("{:?}", check("secret-token", &"ab".repeat(32)).unwrap().account),
-            "Some(Account { .. })",
-            "never logged"
-        );
+        assert_eq!(format!("{:?}", check(a).unwrap().account), "Some(Account { .. })", "never logged");
     }
 
     /// Passwords only work through the handshake; each try is one live, counted guess.

@@ -4,10 +4,11 @@ import { addMsg, secondsLeft, type Msg } from '../../lib/utils.ts';
 // @ts-expect-error no @types/node in this package
 import { mock } from 'node:test';
 import {
-  accountKey, adaptQuality, answerMac, answerOk, authKey, classify, codeOf, connect, fingerprints, fmtId, fromNorm, offerProof, pakeKeyBytes,
-  pakeStart, parseHostMsg, pwScalar, readCapped, routeOf, serverUrl, SPAKE_M, SPAKE_N, unhex, wideScalar, type Failure,
+  adaptQuality, answerMac, answerOk, authKey, certMsg, classify, codeOf, connect, fingerprints, fmtId, fromNorm, hex, memberAnswerOk,
+  memberProof, offerProof, pakeKeyBytes, pakeStart, parseHostMsg, pwScalar, readCapped, routeOf, serverUrl, SPAKE_M, SPAKE_N, unhex,
+  wideScalar, type Failure, type Member,
 } from './rtc.ts';
-import { ristretto255 } from '@noble/curves/ed25519.js';
+import { ed25519, ristretto255 } from '@noble/curves/ed25519.js';
 
 declare const setImmediate: (f: () => void) => void; // no @types/node here
 
@@ -193,7 +194,7 @@ const settle = <T,>(p: Promise<T>) => Promise.race([p.then(() => 'resolved', () 
     for (const end = performance.now() + 5000; !ok() && performance.now() < end;) await new Promise<void>(r => setImmediate(r));
   };
   const run = async (reply: (signal: AbortSignal, offer: string, url: string) => Response | Promise<Response>, ms: number,
-    accepted = false, secret = CODE, resume = false, account?: string) => {
+    accepted = false, secret = CODE, resume = false, account?: Member) => {
     mock.timers.enable({ apis: ['setTimeout'] });
     const realWin = window.setTimeout;
     Object.assign(window, { setTimeout: globalThis.setTimeout });
@@ -212,8 +213,8 @@ const settle = <T,>(p: Promise<T>) => Promise.race([p.then(() => 'resolved', () 
       to: account ? { kind: 'id', id: '123456789', server: 'https://rd.example' } : { kind: 'lan', address: '127.0.0.1' }, // account logins go by ID
       code: secret, resume, account, name: '', onState: (p, f) => { phases.push(p); if (p === 'failed') got = f; }, onStats: () => {},
     });
-    await until(() => !!got || /token=(v3|pw2)\./.test(url));
-    if (!got && !/\/offer\?token=(v3\.|pw2\.[0-9a-f]{16}\.)[0-9a-f]{64}$/.test(url)) throw new Error('the secret must not be sent: ' + url);
+    await until(() => !!got || /token=(v3|pw2|ac1)\./.test(url));
+    if (!got && !/\/offer\?token=((v3\.|pw2\.[0-9a-f]{16}\.)[0-9a-f]{64}|ac1\.[0-9a-f]{320})$/.test(url)) throw new Error('the secret must not be sent: ' + url);
     if (accepted) await until(() => !!got || phases.filter(p => p === 'connecting').length > 1);
     mock.timers.tick(ms);
     await until(() => !!got);
@@ -265,26 +266,48 @@ const settle = <T,>(p: Promise<T>) => Promise.race([p.then(() => 'resolved', () 
     { kind: 'intercepted' }); // not a group element
   eq(await run(() => new Response('offer without a DTLS fingerprint', { status: 400 }), 0, false, PW), { kind: 'auth' }); // older host
 
-  // One of our own PCs (§5.3): the account key, bound to the ID dialled, proves the offer; no code needed. A host with
-  // another key, or another of our PCs (another ID), refuses (401); one that answers anyway can't sign the answer.
-  const ACCT = 'cd'.repeat(32);
-  const acctHost = (hostKey: string, mitm = false, id = '123456789') => async (_s: AbortSignal, offer: string, url: string) => {
-    const k = await accountKey(hostKey, id), token = decodeURIComponent(new URL(url).searchParams.get('token')!);
-    if (!mitm && token !== await offerProof(k, offer, '')) return new Response('bad token', { status: 401 });
-    return new Response(JSON.stringify({ type: 'answer', sdp: ANSWER, mac: await answerMac(k, offer, ANSWER) }));
-  };
-  eq(await run(acctHost(ACCT), 30_000, true, '', false, ACCT), { kind: 'network' });
-  eq(await run(acctHost('ce'.repeat(32)), 0, false, '', false, ACCT), { kind: 'auth' });
-  eq(await run(acctHost('ce'.repeat(32), true), 0, false, '', false, ACCT), { kind: 'intercepted' });
-  eq(await run(acctHost(ACCT, false, '987654321'), 0, false, '', false, ACCT), { kind: 'auth' });
-  eq(await run(acctHost(ACCT, true, '987654321'), 0, false, '', false, ACCT), { kind: 'intercepted' });
-  // The device key matches host/src/signal.rs (tests::account_logins).
-  const sig = async (k: CryptoKey) => Array.from(new Uint8Array(await crypto.subtle.sign('HMAC', k, new Uint8Array([1]))));
-  const pinned = await crypto.subtle.importKey('raw', unhex('c974bdacae0f1fe9c1e19cf42f755cf4339e5361db4df035f3d055bc9412b317'),
-    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  eq(await sig(await accountKey('ab'.repeat(32), '123456789')), await sig(pinned));
+  // One of our own PCs (§5.3): our device key, certified by the account key, proves the offer; no code needed.
+  // Vectors from Node's Ed25519, as in host/src/signal.rs: seeds 0a×32 (the account), 0d×32 (the host), 0e×32 (us).
+  const A_PUB = '43a72e714401762df66b68c26dfbdf2682aaec9f2474eca4613e424a0fbafd3c';
+  const H_PUB = '91a28a0b74381593a4d9469579208926afc8ad82c8839b7644359b9eba9a4b3a';
+  const H_CERT = '0d39919e5660a2dda7ab4abe68c0f7bc855d797ddeea5b7414d0f5043ddb7d2b360a6504eeb3fc8f052dd927078deec1cb12828cb37c9bb776f81f3239ef130c';
+  const V_CERT = 'f16604f399a22fbe5767ed1272552b2cc2accbaf19ed0a5ba0b911b676e130ae9e8f34902314c1f26fb63564f91e842cf6aada5e706d080201945755f31f390c';
+  const V_CRED = '0beef5a9e679e6a3e134fe27837bff32c7cb5f5d44ea09bcb0e542bad6a4c0cc' + V_CERT
+    + '56356068c5f5bdb5ad1eb9556fdb4f5953aef90db1eda051cfe528b999e1fbe0b6155b226fb4fe55a1ea98cae8c3e0c938fd8794d21961f8e44fa0b8da33fc07';
+  const H_ANSWER = H_PUB + H_CERT
+    + '9da8e92595aaf15f52e821704b8c4ab432ae47e7fc4d8cc4200264dc04d58686da8a003bc2df4da26117420894a2a437378bdcb7a6bc522b42f78a7b9ef7380c';
+  const me: Member = { accountPub: A_PUB, deviceSeed: '0e'.repeat(32), cert: V_CERT, revoked: [] };
+  const vOffer = 'v=0\r\na=fingerprint:sha-256 AA:BB\r\n', vAnswer = 'v=0\r\na=fingerprint:sha-256 12:34\r\n';
+  eq(memberProof(me, vOffer, 'x', '123456789'), `ac1.${V_CRED}`);
+  eq(memberAnswerOk(me, vOffer, { sdp: vAnswer, mac: H_ANSWER }, '123456789'), true);
+  eq(memberAnswerOk(me, vOffer, { sdp: vAnswer, mac: H_ANSWER }, '987654321'), false); // another of our PCs answered
+  eq(memberAnswerOk({ ...me, revoked: [H_PUB] }, vOffer, { sdp: vAnswer, mac: H_ANSWER }, '123456789'), false); // a revoked PC answered
+  eq(memberAnswerOk(me, vOffer, { sdp: vAnswer, mac: 'ff'.repeat(160) }, '123456789'), false); // garbage must not throw
+
+  // A stand-in host (host/src/auth.rs): checks the viewer's credential against `account`, answers with its own
+  // credential under `signer`'s certificate. `mitm` answers whatever the offer said.
+  const pair = (b: number) => { const seed = new Uint8Array(32).fill(b); return { seed, pub: hex(ed25519.getPublicKey(seed)) }; };
+  const acctHost = ({ account = pair(0x0a), signer = pair(0x0a), revoked = [] as string[], mitm = false, id = '123456789' } = {}) =>
+    async (_s: AbortSignal, offer: string, url: string) => {
+      const cred = decodeURIComponent(new URL(url).searchParams.get('token')!).slice(4);
+      const [dev, cert, sig] = [cred.slice(0, 64), cred.slice(64, 192), cred.slice(192)];
+      const enc = new TextEncoder(), fp = fingerprints(offer);
+      const ok = ed25519.verify(unhex(cert), enc.encode(certMsg(dev)), unhex(account.pub)) && !revoked.includes(dev)
+        && ed25519.verify(unhex(sig), enc.encode(`rd4|offer|${fp}||${id}`), unhex(dev));
+      if (!ok && !mitm) return new Response('bad token', { status: 401 });
+      const host = pair(0x0d), hostCert = hex(ed25519.sign(enc.encode(certMsg(host.pub)), signer.seed));
+      const mac = host.pub + hostCert + hex(ed25519.sign(enc.encode(`rd4|answer|${fp}|${fingerprints(ANSWER)}|${id}`), host.seed));
+      return new Response(JSON.stringify({ type: 'answer', sdp: ANSWER, mac }));
+    };
+  eq(await run(acctHost(), 30_000, true, '', false, me), { kind: 'network' });
+  eq(await run(acctHost({ account: pair(0x0b) }), 0, false, '', false, me), { kind: 'auth' }); // another account's PC
+  eq(await run(acctHost({ revoked: [pair(0x0e).pub] }), 0, false, '', false, me), { kind: 'auth' }); // we were locked out
+  eq(await run(acctHost({ id: '987654321' }), 0, false, '', false, me), { kind: 'auth' }); // meant for another of our PCs
+  eq(await run(acctHost({ signer: pair(0x0b), mitm: true }), 0, false, '', false, me), { kind: 'intercepted' }); // not ours
+  eq(await run(acctHost({ id: '987654321', mitm: true }), 0, false, '', false, me), { kind: 'intercepted' }); // another of ours
+  eq(await run(acctHost(), 0, false, '', false, { ...me, revoked: [H_PUB] }), { kind: 'intercepted' }); // a locked-out PC
   // A resume token wins over the account key (the host's single-use token for this session).
-  eq(await run((_s, offer) => signed(offer, undefined, TOKEN), 30_000, true, TOKEN, true, ACCT), { kind: 'network' });
+  eq(await run((_s, offer) => signed(offer, undefined, TOKEN), 30_000, true, TOKEN, true, me), { kind: 'network' });
 }
 
 // Code or password: what the Connect box holds.

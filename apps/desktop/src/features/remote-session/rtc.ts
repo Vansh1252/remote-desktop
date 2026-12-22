@@ -1,7 +1,7 @@
 // Framework-free WebRTC viewer: video in, input + control messages over the 'input' data channel.
 // Wire protocol: docs/PROTOCOL.md §1 and §3; internet (by device ID) via the connection server, §5. v1 hosts (no `hello`) still get video + input.
 // '.ts' extension: rtc.test.ts runs this file directly in node.
-import { ristretto255 } from '@noble/curves/ed25519.js';
+import { ed25519, ristretto255 } from '@noble/curves/ed25519.js';
 import { DEFAULT_PORT, MAX_CHAT, QUALITIES, type Perms, type Quality } from '../../lib/api.ts';
 
 const WAITING_AFTER_MS = 800; // an answer slower than this means the host user is being asked
@@ -198,11 +198,35 @@ export async function authKey(secret: string): Promise<CryptoKey> {
     base, { name: 'HMAC', hash: 'SHA-256', length: 256 }, false, ['sign', 'verify']);
 }
 
-// The account key (§5.3) is 256 random bits, so it needs no PBKDF2. The proof key is bound to the device ID
-// dialled: HMAC(account key, "rd-account|device|" + id), so a server can't send the login to another of our PCs.
-export async function accountKey(keyHex: string, id: string): Promise<CryptoKey> {
-  const hmacKey = (raw: BufferSource) => crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
-  return hmacKey(await crypto.subtle.sign('HMAC', await hmacKey(unhex(keyHex)), enc.encode(`rd-account|device|${id}`)));
+// ---- Account logins (§5.3): device keys certified by the account key. Mirrors host/src/auth.rs. ----
+// No shared secret: each PC has its own Ed25519 device key, certified at login by the account key (which only
+// the password opens). Revoking a device key locks that PC out: a stolen PC proves nothing the others don't refuse.
+
+/** One of the account's PCs, as a viewer or host needs it (unsealed). Hex throughout. */
+export type Member = { accountPub: string; deviceSeed: string; cert: string; revoked: string[] };
+/** What the account key signs to make `device` (an Ed25519 public key, hex) one of the account's PCs. */
+export const certMsg = (device: string) => `rd-account|cert|${device}`;
+
+/** The `ac1.` token: our device key, its certificate, and our signature on the offer, the name and the ID dialled. */
+export function memberProof(m: Member, offerSdp: string, name: string, id: string): string {
+  const fp = fingerprints(offerSdp);
+  if (!fp) throw new Error('the offer has no DTLS fingerprint');
+  const seed = unhex(m.deviceSeed);
+  return `ac1.${hex(ed25519.getPublicKey(seed))}${m.cert}${hex(ed25519.sign(enc.encode(`rd4|offer|${fp}|${name}|${id}`), seed))}`;
+}
+
+/** The answer came from one of our PCs (certified, not revoked) that is device `id` and saw our fingerprints. */
+export function memberAnswerOk(m: Member, offerSdp: string, answer: { sdp?: unknown; mac?: unknown }, id: string): boolean {
+  const { sdp, mac } = answer;
+  if (typeof sdp !== 'string' || typeof mac !== 'string' || !/^[0-9a-f]{320}$/.test(mac) || !fingerprints(sdp)) return false;
+  const [device, cert, sig] = [mac.slice(0, 64), mac.slice(64, 192), mac.slice(192)];
+  const msg = `rd4|answer|${fingerprints(offerSdp)}|${fingerprints(sdp)}|${id}`;
+  try {
+    return ed25519.verify(unhex(cert), enc.encode(certMsg(device)), unhex(m.accountPub)) && !m.revoked.includes(device)
+      && ed25519.verify(unhex(sig), enc.encode(msg), unhex(device));
+  } catch {
+    return false; // not a curve point
+  }
 }
 
 // Sent as the `token` query param in place of the secret: `prefix` says which key (v3. = code / resume token).
@@ -283,8 +307,8 @@ type Opts = {
   code: string;
   /** `code` is a resume token (hello.resume): proven like a session code, whatever its shape. */
   resume?: boolean;
-  /** The account key (64 hex digits): connect to one of our own PCs, no code (§5.3). A resume token still wins. */
-  account?: string;
+  /** Our account login: connect to one of our own PCs by ID, no code (§5.3). A resume token still wins. */
+  account?: Member;
   name: string;
   onState: (p: Phase, f?: Failure) => void;
   onStats: (s: Stats) => void;
@@ -418,9 +442,9 @@ export function connect(o: Opts): Session {
       const base = to.kind === 'id' ? `${to.server}/d/${to.id}` : baseUrl(to.address);
       // Runs while ICE gathers: a session code's PBKDF2, or a password's handshake step 1.
       const code = o.resume ? o.code : codeOf(o.code);
-      const authP = o.account && !o.resume && o.to.kind === 'id' ? accountKey(o.account, o.to.id).then(key => ({ key, prefix: 'v3.' }))
-        : code ? authKey(code).then(key => ({ key, prefix: 'v3.' })) : pakeLogin(base);
-      authP.catch(() => {}); // awaited below; don't report it unhandled if we fail first
+      const member = o.account && !o.resume && to.kind === 'id' ? { m: o.account, id: to.id } : null;
+      const authP = member ? null : code ? authKey(code).then(key => ({ key, prefix: 'v3.' })) : pakeLogin(base);
+      authP?.catch(() => {}); // awaited below; don't report it unhandled if we fail first
       if (to.kind === 'id') {
         // STUN/TURN credentials are short-lived, so fetch them per attempt. Gathering hasn't started yet
         // (no local description), so setConfiguration still applies to this connection.
@@ -442,13 +466,15 @@ export function connect(o: Opts): Session {
         pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); res(); } });
       });
       if (signal.aborted) return;
-      const offerSdp = pc.localDescription!.sdp, { key, prefix } = await authP;
-      let url = base + '/offer?token=' + encodeURIComponent(await offerProof(key, offerSdp, o.name, prefix));
+      const offerSdp = pc.localDescription!.sdp, auth = await authP;
+      const token = member ? memberProof(member.m, offerSdp, o.name, member.id) : await offerProof(auth!.key, offerSdp, o.name, auth!.prefix);
+      let url = base + '/offer?token=' + encodeURIComponent(token);
       if (o.name) url += '&name=' + encodeURIComponent(o.name);
       if (signal.aborted) return;
       const ans = JSON.parse(await post(url, offerSdp, true));
       // Never fall back to an unproven answer: a man in the middle would simply leave the mac out.
-      if (!isObj(ans) || !(await answerOk(key, offerSdp, ans))) throw { kind: 'intercepted' } satisfies Failure;
+      const proven = isObj(ans) && (member ? memberAnswerOk(member.m, offerSdp, ans, member.id) : await answerOk(auth!.key, offerSdp, ans));
+      if (!proven) throw { kind: 'intercepted' } satisfies Failure;
       if (signal.aborted) return;
       state('connecting');
       // Armed before ICE can start, so the 'connected' that clears it can't come first.

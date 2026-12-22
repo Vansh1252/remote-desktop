@@ -42,7 +42,7 @@ export default function App() {
   const { status, engineErr, gotStatus, refresh, chat, chatOpen, setChatOpen, unread, setUnread, sendMsg } = useHosting({ toast, fail, setHistory });
   const { settings, setSettings, updateSettings } = useSettings(status?.device_name, refresh);
   const { recent, setRecent, target, connect, exitViewer } = useConnect({ server: settings.server, book, setHistory });
-  const { account, mine, signIn, signOut, openMine, removeMine } = useAccount({
+  const { account, mine, signIn, signOut, openMine, revokeMine, removeMine } = useAccount({
     settings, updateSettings, hosting: !!status?.hosting, toast, fail, connect,
   });
 
@@ -107,7 +107,7 @@ export default function App() {
       )}
       {target ? (
         <div className="viewer-wrap">
-          <Viewer address={target.address} server={settings.server} code={target.code} accountKey={target.key}
+          <Viewer address={target.address} server={settings.server} code={target.code} account={target.account}
             label={target.name || fmtId(target.address)}
             myName={name} quality={settings.quality} toast={toast} onExit={exitViewer} />
         </div>
@@ -137,7 +137,7 @@ export default function App() {
             {page === 'home' && (
               <Home status={status} engineErr={engineErr} settings={settings} name={name}
                 onToggle={toggleSharing} connect={connect} goSettings={() => nav('settings')}
-                mine={account && <MyDevices mine={mine} selfId={selfId} open={openMine} remove={removeMine}
+                mine={account && <MyDevices mine={mine} selfId={selfId} open={openMine} revoke={revokeMine} remove={removeMine}
                   goSettings={() => nav('settings')} />} />
             )}
             {page === 'connect' && (

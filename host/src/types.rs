@@ -4,7 +4,7 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{MAX_NAME, clean, device_name, discovery};
+use crate::{MAX_NAME, auth, clean, device_name, discovery};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct HostOptions {
@@ -19,13 +19,21 @@ pub struct HostOptions {
     pub account: Option<Account>,
 }
 
-/// An account login (PROTOCOL.md §5.3). Debug never prints it: either half is a credential.
+/// An account login (PROTOCOL.md §5.3). Debug never prints it: the token and seed are credentials.
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct Account {
     /// Login token: registering with it lists this PC in the account's devices.
     pub token: String,
-    /// The account key, 64 hex digits. A viewer that proves it (§1.1) connects without asking.
-    pub key: String,
+    /// The account's public key (Ed25519, 64 hex digits). Derived from the password: only someone who types
+    /// it can certify a PC or revoke one. A viewer it certified (and not revoked) connects without asking.
+    pub account_pub: String,
+    /// This PC's device key: an Ed25519 seed, 64 hex digits. It never leaves the PC.
+    pub device_seed: String,
+    /// The account key's signature on this PC's device public key, 128 hex digits.
+    pub cert: String,
+    /// Device public keys the account revoked (64 hex digits each), from its signed list (§5.3).
+    #[serde(default)]
+    pub revoked: Vec<String>,
 }
 
 impl std::fmt::Debug for Account {
@@ -190,9 +198,18 @@ pub fn validate_options(mut opts: HostOptions) -> Result<HostOptions, String> {
         }
     }
     if let Some(a) = &mut opts.account {
-        a.key.make_ascii_lowercase();
-        if a.key.len() != 64 || !a.key.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("account key must be 64 hex digits".into());
+        let hex_of = |s: &mut String, n: usize| {
+            s.make_ascii_lowercase();
+            s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit())
+        };
+        if !hex_of(&mut a.account_pub, 64) || !hex_of(&mut a.device_seed, 64) || !hex_of(&mut a.cert, 128) {
+            return Err("bad account login".into());
+        }
+        if a.revoked.len() > auth::MAX_REVOKED || !a.revoked.iter_mut().all(|r| hex_of(r, 64)) {
+            return Err("bad revoked device list".into());
+        }
+        if !auth::cert_matches(a) {
+            return Err("the account certificate isn't for this PC's device key".into());
         }
         if a.token.is_empty() || a.token.len() > 256 || !a.token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("bad account login token".into());

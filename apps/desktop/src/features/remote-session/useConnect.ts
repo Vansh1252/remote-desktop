@@ -22,12 +22,12 @@ export function useConnect({ server, book, setHistory }: {
     } else try { baseUrl(address); } catch {
       return address ? `"${address}" isn't a valid ID or address.` : 'Enter the ID or address of the other PC.';
     }
-    if (!code && !t.key) return 'Enter the session code or password shown on the other PC.';
+    if (!code && !t.account) return 'Enter the session code or password shown on the other PC.';
     const label = t.name || book.find(d => d.address === address)?.name;
     setRecent(r => [{ address, name: label, lastUsed: Date.now() }, ...r.filter(x => x.address !== address)].slice(0, 8));
     const histId = uid();
     setHistory(h => [{ id: histId, dir: 'out' as const, name: label || fmtId(address), address, start: Date.now() }, ...h].slice(0, 200));
-    setTarget({ address, code, key: t.key, name: label, histId });
+    setTarget({ address, code, account: t.account, name: label, histId });
     return null;
   };
   const exitViewer = () => {

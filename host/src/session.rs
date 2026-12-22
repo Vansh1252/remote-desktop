@@ -87,13 +87,15 @@ impl PeerConnectionEventHandler for Handler {
 /// Answers one viewer offer and starts streaming once connected. Returns the answer JSON.
 /// ponytail: one viewer at a time, a newly connected one replaces the previous one; multi-viewer needs a session map.
 /// `ice` is empty on the LAN, else the STUN/TURN servers the connection server handed out.
-/// `resumed` is the resume token the offer was accepted with, if any; `by_code`, whether it was the session code.
+/// `resumed` is the resume token the offer was accepted with, if any; `by_code`, whether it was the session code;
+/// `device`, the account device key behind it, if any (so revoking that key ends the session).
 pub(crate) async fn answer(
     sh: Arc<Shared>,
     offer: &str,
     viewer: ApprovalRequest,
     resumed: Option<String>,
     by_code: bool,
+    device: Option<String>,
     ice: Vec<RTCIceServer>,
 ) -> Res<RTCSessionDescription> {
     let offer: RTCSessionDescription = serde_json::from_str(offer)?;
@@ -112,7 +114,7 @@ pub(crate) async fn answer(
     let registry = register_default_interceptors(Registry::new(), &mut media)?
         .with(Slot::from(FEEDBACK_SLOT), ViewerFeedback::default());
 
-    let live = Arc::new(Live { resumed_with: resumed, by_code, ..Live::new(viewer, capture::primary_index()) });
+    let live = Arc::new(Live { resumed_with: resumed, by_code, device, ..Live::new(viewer, capture::primary_index()) });
     let (gathered, mut gathered_rx) = tmpsc::channel(1);
     let (up, up_rx) = tmpsc::channel(4);
     let handler = Handler { gathered, up, sh: sh.clone(), live: live.clone() };
@@ -188,9 +190,8 @@ pub(crate) async fn stream_session(
         _ = tokio::time::sleep(CONNECT_TIMEOUT) => { _ = pc.close().await; return; }
     }
     // Single-use: a second session racing in with the same token (or one revoked meanwhile) stays out.
-    if let Some(t) = &live.resumed_with
-        && !sh.resumes.lock().unwrap().consume(t)
-    {
+    // So does one whose device key was revoked while it connected.
+    if live.resumed_with.as_ref().is_some_and(|t| !sh.resumes.lock().unwrap().consume(t)) || sh.revoked(&live) {
         _ = pc.close().await;
         return;
     }
@@ -202,7 +203,7 @@ pub(crate) async fn stream_session(
     tokio::pin!(kicked);
     kicked.as_mut().enable();
     *sh.session.lock().unwrap() = Some(live.clone());
-    sh.resumes.lock().unwrap().add(&live.resume);
+    sh.resumes.lock().unwrap().add(&live.resume, live.device.clone());
     // A session code lets one viewer in, then it's spent: a code seen over someone's shoulder, or
     // left in a chat, is no good later. (Before Connected, which makes the UI show the new one.)
     if live.by_code {

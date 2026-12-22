@@ -12,8 +12,8 @@ React UI (`apps/desktop/src`). The browser viewer `host/static/index.html` speak
 The secret is either the **session code** (64 random bits as 16 hex digits, shown on the host screen;
 a new one on every start and after every session it let in), or the host's **unattended password**
 (optional, set in the host's settings, at least 12 characters, never shaped like a session code), or a
-**resume token** (see `hello.resume` in §3), or the **account key** when both PCs are signed in to the
-same account (§5.3). It never goes on the wire: `<proof>` proves it (§1.1).
+**resume token** (see `hello.resume` in §3). It never goes on the wire: `<proof>` proves it (§1.1).
+When both PCs are signed in to the same account, the viewer proves membership instead (`ac1.`, §5.3).
 A password login takes two requests to `/offer` (§1.2); the first one's `token` is `pw1.<X>`.
 
 | Status | Body | Meaning |
@@ -40,17 +40,14 @@ closes both: a relay that doesn't know the secret can't make a valid proof for i
 ```
 K      = session code or resume token: PBKDF2-HMAC-SHA256(secret, salt "remotedesk-v3", 100 000 rounds, 32 bytes)
          password: the handshake key (§1.2)
-         account key (§5.3): HMAC-SHA256(account key, "rd-account|device|" + host's device ID)
-           (random 256 bits: nothing to slow down; the ID binds it to the PC dialled, so only by ID)
 fp(sdp) = every "a=fingerprint:" value (prefix case-insensitive), trimmed, lowercased,
           sorted, deduplicated, joined with "\n". An SDP with none is refused.
 proof  = prefix + hex(HMAC-SHA256(K, "rd3|offer|"  + fp(offer) + "|" + name))   // name exactly as sent, "" if none
-         prefix "v3." for a code, resume token or account key, "pw2.<sid>." for a password
+         prefix "v3." for a code or resume token, "pw2.<sid>." for a password (account logins: §5.3)
 mac    =          hex(HMAC-SHA256(K, "rd3|answer|" + fp(offer) + "|" + fp(answer)))
 ```
 
-- `v3.`: the host tries the session code's key, then the account key (if signed in), then each live
-  resume token's; `pw2.<sid>.`: the key of
+- `v3.`: the host tries the session code's key, then each live resume token's; `pw2.<sid>.`: the key of
   handshake `sid`. The one that verifies decides the approval rule below and signs the answer.
   Verification is constant-time. A `v3.` proof made with the password is refused: see §1.2.
 - The viewer tells a code from a password by its shape: 16 hex digits once spaces and dashes are
@@ -107,7 +104,7 @@ then:   the offer, with token = "pw2.<sid>." + proof under K (§1.1); the answer
 - Libraries: `curve25519-dalek` on the host, `@noble/curves` in the app. The browser page
   (`host/static/index.html`) takes only the session code from its link and doesn't do this.
 
-Approval rule: a valid **password** or **account key** is accepted without asking (the account key even
+Approval rule: a valid **password** or **account login** is accepted without asking (an account login even
 with `require_approval` on: it's your own PC, §5.3), and neither spends the session code. A valid **session code** asks the host
 user (Accept / Decline) when `require_approval` is on (default), else is accepted directly. Once a
 session it let in connects, the code is replaced (`HostStatus.token` changes; the CLI prints the new
@@ -205,7 +202,8 @@ Types (serde field names exactly as below):
 ```
 HostOptions { device_name: string, password: string | null, require_approval: bool,
               server: string | null,             // connection server base URL (§5); null/"" = internet off
-              account: { token: string, key: string } | null }   // §5.3; absent = null (signed out)
+              account: { token: string, account_pub: string, device_seed: string, cert: string,
+                         revoked: string[] } | null }   // §5.3; absent = null (signed out)
 Perms       { control: bool, clipboard: bool, files: bool }
 Via         "lan" | "internet"
 Online      { state: "off" | "connecting" | "online" | "error", id: string | null, error: string | null }
@@ -215,9 +213,10 @@ HostStatus  { hosting: bool, token: string, addresses: string[], port: number, d
               session: { name: string, ip: string, via: Via, since_ms: number, perms: Perms } | null }
 Peer        { name: string, address: string, port: number }
 ```
-`password`, `account.token` and `account.key` may be sealed (`seal`); the shell unseals them before the
-engine sees them. `account.key` must be 64 hex digits (any case) and `account.token` 1–256 printable
-ASCII characters, or it is rejected. Changing `account` or `device_name` while `server` is set makes
+`password`, `account.token` and `account.device_seed` may be sealed (`seal`); the shell unseals them before
+the engine sees them. `account.token` must be 1–256 printable ASCII characters; `account_pub` and
+`device_seed` 64 hex digits, `cert` 128 and each of the (at most 500) `revoked` keys 64 (any case); and
+`cert` must be `account_pub`'s signature on this `device_seed`'s public key; or it is rejected. Changing `account` or `device_name` while `server` is set makes
 the host register again (§5.1), so the account's device list follows. One shorter than 12
 characters, or shaped like a session code (§1.1), is rejected by `start_hosting`/`update_host_options`
 with an error string.
@@ -279,7 +278,7 @@ connection (stale, or the viewer gave up) is ignored, and an unparseable or malf
 | Request | Response |
 |---|---|
 | `GET /ice` | `{"iceServers":[RTCIceServer…]}`: STUN plus TURN with short-lived credentials (coturn `use-auth-secret`: username `<unix expiry>:rd`, credential `base64(HMAC-SHA1(secret, username))`, 24 h). 429 if > 30/min from one IP. |
-| `POST /d/<id>/offer?token=<proof>&name=` (body = SDP offer, ≤ 64 KB; a password login's step 1 is one of these too, §1.2) | Same table as §1, plus **404** `offline` (unknown or offline ID), **504** `timeout` (host gave no answer in 45 s), **429** also when one IP (one IPv6 /64) sends > 20 offers/min to the server, or when one device ID got > 10 wrong secrets (401s) in the last minute from any IPs (so a botnet can't guess a password through the server), 413 body too big, 400 `bad request` (body isn't `{"type":"offer","sdp":"…"}` JSON, or `token`/`name` > 256 chars). If the host disconnects while the viewer's offer to it is pending, the viewer gets **404** `offline`. |
+| `POST /d/<id>/offer?token=<proof>&name=` (body = SDP offer, ≤ 64 KB; a password login's step 1 is one of these too, §1.2) | Same table as §1, plus **404** `offline` (unknown or offline ID), **504** `timeout` (host gave no answer in 45 s), **429** also when one IP (one IPv6 /64) sends > 20 offers/min to the server, or when one device ID got > 10 wrong secrets (401s) in the last minute from any IPs (so a botnet can't guess a password through the server), 413 body too big, 400 `bad request` (body isn't `{"type":"offer","sdp":"…"}` JSON, or `token` > 512 or `name` > 256 chars), **401** `revoked` (an `ac1.` login with a device key the device's account revoked, §5.3). If the host disconnects while the viewer's offer to it is pending, the viewer gets **404** `offline`. |
 | `GET /health` | 200 `ok` |
 
 ### 5.3 Accounts
@@ -288,46 +287,79 @@ Why: typing a code or password for your own PCs every time is friction. Sign in 
 on each PC, and they list each other and connect in one click, without asking.
 
 The server must not be able to let anyone in: whoever runs or breaks into it would then control every
-signed-in PC. So the server only stores which devices belong to which account. What lets a viewer in is
-the **account key**: 32 random bytes made by the app at sign-up. Every signed-in PC holds it (DPAPI-sealed),
-and the server only ever holds it encrypted under the password:
+signed-in PC. And a lost or stolen PC must be lockable out of the others. So nothing the PCs share lets
+anyone in. The password gives an **account key** (Ed25519) that never leaves the PC it's typed on; each
+PC gets its own **device key** (Ed25519), which the account key certifies at login:
 
 ```
-email  = trim + lowercase
-master = PBKDF2-HMAC-SHA256(NFC(password), "remotedesk-account|" + email, 600 000 rounds, 32 bytes)
-auth   = hex(HMAC-SHA256(master, "rd-account|auth"))    // sent; the server stores SHA-256(auth)
-wrap   =     HMAC-SHA256(master, "rd-account|wrap")     // never leaves the PC
-wrapped = hex(iv ‖ AES-256-GCM(wrap, iv, account key, additional data "rd-account|" + email))  // 12-byte iv
+email   = trim + lowercase
+master  = PBKDF2-HMAC-SHA256(NFC(password), "remotedesk-account|" + email, 600 000 rounds, 32 bytes)
+auth    = hex(HMAC-SHA256(master, "rd-account|auth"))   // sent; the server stores SHA-256(auth)
+account = Ed25519 key from seed HMAC-SHA256(master, "rd-account|sign")   // public half: account_pub
+device  = Ed25519 key from 32 random bytes, new at each login            // seed DPAPI-sealed on that PC
+cert    = Sign(account, "rd-account|cert|" + hex(device public key))
 ```
 
-The host proves and checks offers with the account key exactly like a session code (§1.1, `v3.`), so
-the server can neither connect nor sit in between. The proof key is bound to the device ID dialled
-(§1.1), and the host checks it against its own: every PC of an account holds the same key, and without
-the ID a server could send a login meant for one of them to another. A recorded connection gives nothing to guess against
-(the key is random). Guessing the password needs the server: online, rate-limited below; or, with a stolen
-server database, 600 000 PBKDF2 rounds per guess.
+Logging in to one of the account's PCs (always by device ID, over the server: §5.1):
+
+```
+token = "ac1." + hex(viewer device public key) + cert + hex(Sign(viewer device, "rd4|offer|" + fp(offer) + "|" + name + "|" + host ID))
+mac   =          hex(host device public key)   + cert + hex(Sign(host device,   "rd4|answer|" + fp(offer) + "|" + fp(answer) + "|" + host ID))
+```
+
+`fp` and `name` as in §1.1. Hex is lowercase only (the host refuses any other spelling, so a key has one
+form for the revoked checks below). Each side checks the other's `cert` against its own `account_pub`, that the
+device key isn't revoked, and the signature; the host also needs its own ID to be the one signed (it has
+none until it registered, so account logins only work over the server). Signing the ID stops a server
+from sending a login meant for one of your PCs to another. No approval prompt, no session code spent.
+
+**Revoking** (the "Remove" button, which asks for the password): the app re-derives the account key,
+checks it against `account_pub`, and signs the next list:
+
+```
+revoked = { v, revoked: [device public keys, hex, ascending, unique, ≤ 500], sig }
+sig     = Sign(account, "rd-account|revoked|" + v + "|" + revoked joined with ",")   // v counts up from 1
+```
+
+The server checks `sig` with the account's stored public key, ends every login of those device keys (so
+their PCs leave the list and their tokens stop working), and hands the list to every PC: in the device
+list and at login. Apps check `sig` and keep the newest; the engine gets the keys (`HostOptions.account.revoked`)
+and refuses them as viewers, and the app refuses them as hosts. A new list also ends the session of a
+revoked device key on the host, and drops that session's resume tokens (they remember the device key
+that first let the viewer in), so a PC that was connected when it got locked out can't stay or come
+back. The server's offer relay also refuses an
+`ac1.` token (lowercased first) whose device key the target device's account revoked, covering a host that just started and
+hasn't loaded the list yet. Only the password can sign a list, so neither the server nor a stolen PC can
+lift a revocation or make new members. A stolen PC whose thief also knows the password can log in again:
+revoke it, then change accounts (there's no password change yet).
 
 Endpoints (JSON bodies; `Authorization: Bearer <token>` where marked; every one 429s past 600 requests
 a minute from one IP, which leaves room for an office NAT full of PCs polling their device lists):
 
 | Request | Response |
 |---|---|
-| `POST /account/signup` `{email, auth, wrapped}` | 200 `{token}`; 409 email taken; 400 malformed (`auth` 64 lowercase hex, `wrapped` 40–128 bytes hex, email `x@y` ≤ 254). 429 past 10 new accounts an hour from one IP (IPv6 /48). |
-| `POST /account/login` `{email, auth}` | 200 `{token, wrapped}`; 401 wrong email or password (same reply for both); 429 past 10 attempts a minute from one IP, or 100 wrong passwords a minute for that email from any IPs (then the right one gets 429 too until the minute is up; high, so one IP can't lock the owner out). |
+| `POST /account/signup` `{email, auth, pub, device}` | 200 `{token}`; 409 email taken; 400 malformed (`auth`, `pub` (account_pub) and `device` (this PC's device public key) 64 lowercase hex each, email `x@y` ≤ 254). 429 past 10 new accounts an hour from one IP (IPv6 /48). |
+| `POST /account/login` `{email, auth, pub, device}` | 200 `{token, revoked}` (`revoked`: the signed list, or null); accounts made before `pub` existed store the first one sent; 401 wrong email or password (same reply for both); 429 past 10 attempts a minute from one IP, or 100 wrong passwords a minute for that email from any IPs (then the right one gets 429 too until the minute is up; high, so one IP can't lock the owner out). |
 | `POST /account/logout` (Bearer) | 204 always. Ends that login and takes the device it linked out of the account. |
-| `GET /account/devices` (Bearer) | 200 `{devices: [{id, name, online}]}`; 401 unknown login. |
-| `DELETE /account/devices/<id>` (Bearer) | 204; 404 if it isn't in this account. Also ends the login that linked it, so its next register can't add it back (that PC is logged out). It still holds the account key: see ARCHITECTURE Known limits. |
+| `GET /account/devices` (Bearer) | 200 `{devices: [{id, name, online, device}], revoked}`; `device`: the device public key of the login that linked it (null for logins from before device keys). 401 unknown login. |
+| `POST /account/revoke` (Bearer) `{v, revoked, sig}` | 204: stored, those device keys' logins ended. 400 malformed (unsorted, duplicates, > 500, bad hex), 403 `bad signature` (not the account key's, or the account has no `pub`), 409 `not newer` (v not above the stored one: reload and sign again). |
+| `DELETE /account/devices/<id>` (Bearer) | 204; 404 if it isn't in this account. Also ends the login that linked it, so its next register can't add it back. For PCs without a device key (logged in before revocation existed); those with one are revoked instead. |
 
 - A login token is 32 random bytes (base64url); the server stores its SHA-256. Each account keeps its
   50 newest logins (older ones stop working); logins unused for `DEVICE_TTL_DAYS` are pruned.
-- The email is a name, not verified: there is no mail. There is no password reset or change: nobody but
-  the password can open the key. A forgotten password means a new account and logging in again on each PC.
+- The email is a name, not verified: there is no mail. There is no password reset or change: the account
+  key comes from the password. A forgotten password means a new account and logging in again on each PC.
+- The server can still withhold a revocation from a PC, or show a device key next to the wrong PC's name;
+  it can't let anyone in.
+- Logins from before revocation (they held a shared account key) are dropped by the app: log in again.
 - The app logs out when the connection server setting changes (a login belongs to one server), and
   connects to an own PC only while it shows online. A viewer refused with 401 there sees "isn't signed in
-  to your account anymore".
-- Test vector (`apps/desktop/src/features/authentication/account.test.ts`, checked against Python's
-  `hashlib`): email `Me@Example.com `, password `correct horse battery` → auth
-  `70e2376676eb51235bc97f9e6521ee8785d3daf666829d31c53bd1136727d731`.
+  to your account anymore, or this PC was locked out".
+- Test vectors (checked against Node's `crypto`): email `Me@Example.com `, password `correct horse battery`
+  → auth `70e2376676eb51235bc97f9e6521ee8785d3daf666829d31c53bd1136727d731`, account_pub
+  `0d1e57f066cef0080bb2ee234b52235b53558471fcaacbc8b02512cebc791317` (`account.test.ts`). Certificates,
+  `ac1.` tokens, answers and lists from fixed seeds are pinned alike in `host/src/signal.rs`
+  (`account_logins`), `rtc.test.ts` and `server/test/server.test.js`.
 
 The viewer calls `GET /ice` first and builds its `RTCPeerConnection` with those `iceServers`
 (non-trickle: wait for gathering, then POST the offer, like §1). LAN connects (§1) use no ICE servers.

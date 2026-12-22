@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
 use curve25519_dalek::scalar::Scalar;
 use curve25519_dalek::traits::Identity;
+use ring::signature::{self, Ed25519KeyPair, KeyPair};
 use ring::{digest, hmac, pbkdf2};
+
+use crate::Account;
 
 pub(crate) const MAX_FAILS: u32 = 5;
 /// Wrong secrets from all IPs together per LOCKOUT window before password logins pause (`Limiter`).
@@ -67,17 +70,68 @@ pub(crate) fn proves(key: &hmac::Key, tag: &str, offer_fp: &str, name: &str) -> 
     tag.is_some_and(|t| hmac::verify(key, format!("rd3|offer|{offer_fp}|{name}").as_bytes(), &t).is_ok())
 }
 
-/// The proof key for account logins to device `id` (§5.3): HMAC(account key, "rd-account|device|" + id).
-/// Every PC of an account shares the key, so binding the ID stops a server from sending a login meant
-/// for one of them to another.
-pub(crate) fn device_key(account_key: &[u8], id: &str) -> hmac::Key {
-    let k = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, account_key), format!("rd-account|device|{id}").as_bytes());
-    hmac::Key::new(hmac::HMAC_SHA256, k.as_ref())
-}
-
 /// The answer's `mac`: we know the secret and saw these offer fingerprints.
 pub(crate) fn answer_mac(key: &hmac::Key, offer_fp: &str, answer_sdp: &str) -> String {
     hex(hmac::sign(key, format!("rd3|answer|{offer_fp}|{}", fingerprints(answer_sdp)).as_bytes()).as_ref())
+}
+
+// ---- Account logins (PROTOCOL.md §5.3): device keys certified by the account key ----
+// Each signed-in PC has its own Ed25519 device key. The account key (derived from the password, so only
+// someone who types it can sign) certifies it at login. A PC proves membership with its device key and
+// certificate; revoking its device key (a list the account key signs) locks it out. Nothing here is
+// secret to the host, so no constant-time care is needed.
+
+/// Most revoked device keys an account may list (fits the server's 64 KB body cap).
+pub(crate) const MAX_REVOKED: usize = 500;
+
+fn ed25519_ok(public: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    signature::UnparsedPublicKey::new(&signature::ED25519, public).verify(msg, sig).is_ok()
+}
+
+/// What the account key signs to make `device` (an Ed25519 public key) one of the account's PCs.
+fn cert_msg(device: &[u8]) -> String {
+    format!("rd-account|cert|{}", hex(device))
+}
+
+/// A member's credential, `device(32) ‖ cert(64) ‖ sig(64)` as 320 lowercase hex digits (one spelling
+/// per key, so the server's revoked check can't be dodged with uppercase): certified by the
+/// account, not revoked, and `sig` is the device key's signature on `msg`.
+fn member_ok(acct: &Account, cred: &str, msg: &str) -> bool {
+    let canonical = |c: &&str| c.len() == 320 && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let (Some(b), Some(account)) = (Some(cred).filter(canonical).and_then(unhex), unhex(&acct.account_pub)) else {
+        return false;
+    };
+    let (device, cert, sig) = (&b[..32], &b[32..96], &b[96..]);
+    ed25519_ok(&account, cert_msg(device).as_bytes(), cert)
+        && !acct.revoked.contains(&hex(device))
+        && ed25519_ok(device, msg.as_bytes(), sig)
+}
+
+/// This PC's device key pair, from its seed.
+fn device_pair(acct: &Account) -> Option<Ed25519KeyPair> {
+    Ed25519KeyPair::from_seed_unchecked(&unhex(&acct.device_seed)?).ok()
+}
+
+/// The login's certificate is the account key's, for this PC's device key: catches a mixed-up login.
+pub(crate) fn cert_matches(acct: &Account) -> bool {
+    let (Some(pair), Some(account), Some(cert)) = (device_pair(acct), unhex(&acct.account_pub), unhex(&acct.cert))
+    else {
+        return false;
+    };
+    ed25519_ok(&account, cert_msg(pair.public_key().as_ref()).as_bytes(), &cert)
+}
+
+/// An account login to this PC: `cred` (the token after `ac1.`) signs the offer's fingerprints, the
+/// viewer's name and our device ID `me`, so a server can't send it to another of the account's PCs.
+pub(crate) fn account_offer_ok(acct: &Account, cred: &str, offer_fp: &str, name: &str, me: &str) -> bool {
+    member_ok(acct, cred, &format!("rd4|offer|{offer_fp}|{name}|{me}"))
+}
+
+/// The answer's `mac` for an account login: our own credential, signing both sides' fingerprints and our ID.
+pub(crate) fn account_answer(acct: &Account, offer_fp: &str, answer_sdp: &str, me: &str) -> Option<String> {
+    let pair = device_pair(acct)?;
+    let sig = pair.sign(format!("rd4|answer|{offer_fp}|{}|{me}", fingerprints(answer_sdp)).as_bytes());
+    Some(format!("{}{}{}", hex(pair.public_key().as_ref()), acct.cert, hex(sig.as_ref())))
 }
 
 // ---- Password handshake (PROTOCOL.md §1.2): SPAKE2 over ristretto255 ----
@@ -200,21 +254,25 @@ impl Limiter {
     }
 }
 
-/// Resume tokens (`hello.resume`): one per session, each `(token, its key, when its session ended)`.
-/// Valid while the session is live and for RESUME_GRACE after it ends. Single-use, but used up only
-/// when a session started with it connects, so an attempt whose ICE fails doesn't burn it.
+/// Resume tokens (`hello.resume`): one per session, each `(token, its key, when its session ended,
+/// the account device key that first let it in)`. Valid while the session is live and for
+/// RESUME_GRACE after it ends. Single-use, but used up only when a session started with it connects,
+/// so an attempt whose ICE fails doesn't burn it.
+/// A valid resume token: `(token, its key, its device key)`.
+pub(crate) type Resumed = (String, hmac::Key, Option<String>);
+
 #[derive(Default)]
-pub(crate) struct Resumes(Vec<(String, hmac::Key, Option<Instant>)>);
+pub(crate) struct Resumes(Vec<(String, hmac::Key, Option<Instant>, Option<String>)>);
 
 impl Resumes {
-    /// The session holding `token` is live.
-    pub(crate) fn add(&mut self, token: &str) {
-        self.0.push((token.to_owned(), auth_key(token), None));
+    /// The session holding `token` is live. `device`: its account device key, if it came in by one.
+    pub(crate) fn add(&mut self, token: &str, device: Option<String>) {
+        self.0.push((token.to_owned(), auth_key(token), None, device));
     }
 
     /// The session holding `token` ended on its own (not kicked): start its grace period.
     pub(crate) fn ended(&mut self, token: &str, now: Instant) {
-        for (t, _, end) in &mut self.0 {
+        for (t, _, end, _) in &mut self.0 {
             if t == token {
                 *end = Some(now);
             }
@@ -222,17 +280,25 @@ impl Resumes {
     }
 
     pub(crate) fn revoke(&mut self, token: &str) {
-        self.0.retain(|(t, _, _)| t != token);
+        self.0.retain(|(t, ..)| t != token);
+    }
+
+    /// Drops the tokens of device keys the account revoked: a locked-out PC can't resume either.
+    pub(crate) fn revoke_devices(&mut self, revoked: &[String]) {
+        self.0.retain(|(.., d)| d.as_ref().is_none_or(|d| !revoked.contains(d)));
     }
 
     pub(crate) fn clear(&mut self) {
         self.0.clear();
     }
 
-    /// The valid token (and its key) that `tag` proves, if any. It stays valid until `consume`d.
-    pub(crate) fn valid(&mut self, tag: &str, offer_fp: &str, name: &str, now: Instant) -> Option<(String, hmac::Key)> {
-        self.0.retain(|(_, _, end)| end.is_none_or(|e| now.duration_since(e) < RESUME_GRACE));
-        self.0.iter().find(|(_, k, _)| proves(k, tag, offer_fp, name)).map(|(t, k, _)| (t.clone(), k.clone()))
+    /// The valid token (its key and device) that `tag` proves, if any. It stays valid until `consume`d.
+    pub(crate) fn valid(&mut self, tag: &str, offer_fp: &str, name: &str, now: Instant) -> Option<Resumed> {
+        self.0.retain(|(_, _, end, _)| end.is_none_or(|e| now.duration_since(e) < RESUME_GRACE));
+        self.0
+            .iter()
+            .find(|(_, k, ..)| proves(k, tag, offer_fp, name))
+            .map(|(t, k, _, d)| (t.clone(), k.clone(), d.clone()))
     }
 
     /// A session started with `token` connected: use the token up. False if it is gone meanwhile

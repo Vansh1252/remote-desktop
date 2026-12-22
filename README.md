@@ -97,8 +97,8 @@ The CLI host doesn't ask for approval: anyone with the link controls the PC.
 - Passwords are proven with a PAKE (SPAKE2): a recorded login can't be used to guess the password
   offline; every guess is a live attempt, and the host locks out guessers (§1.2).
 - Saved passwords are sealed with Windows DPAPI, readable only by your Windows account.
-- Accounts: the server lists your devices but can't open them. A random account key, held only by
-  your signed-in PCs and stored on the server encrypted under your password, is what lets you in
+- Accounts: the server lists your devices but can't open them. Each PC has its own key, certified by
+  a key only your password makes; Remove (with the password) locks a lost PC out of the others
   (§5.3). There's no password reset, for the same reason.
 - The connection server still relays the SDP and sees who connects to which ID. Run your own.
 

@@ -168,6 +168,7 @@ impl Host {
             *o = opts;
             changed.then(|| o.server.clone())
         };
+        self.sh.drop_revoked();
         if let Some(server) = changed {
             self.restart_relay(server);
         }

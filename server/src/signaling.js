@@ -11,7 +11,8 @@ const MAX_DEVICE_NAME = 64;
 const ANSWER_STATUSES = new Set([200, 400, 401, 403, 413, 429, 500]); // PROTOCOL §5.1
 const MAX_WS_PAYLOAD = 128 * 1024;
 const MAX_HOST_BUFFER = 1024 * 1024; // unsent offers queued for one host (~16 max-size offers)
-const MAX_PARAM = 256; // token / name query params and the register key
+const MAX_PARAM = 256; // the name query param and the register key
+const MAX_TOKEN = 512; // the token query param: an account login's (`ac1.`, §5.3) is 324 characters
 const WS_PER_IP = 200; // open /host sockets per IP (generous: an office NAT can hide many hosts)
 // Wrong secrets (host answered 401) per device ID per minute, from all IPs together. The host's own
 // lockout is per viewer IP, which a botnet spreads thin; this caps guesses at an unattended password.
@@ -57,12 +58,18 @@ export function createSignaling({ cfg, db, server, clientIp }) {
     try {
       sdp = JSON.parse(raw);
     } catch {}
-    if (sdp?.type !== 'offer' || typeof sdp.sdp !== 'string' || token.length > MAX_PARAM || name.length > MAX_PARAM) {
+    if (sdp?.type !== 'offer' || typeof sdp.sdp !== 'string' || token.length > MAX_TOKEN || name.length > MAX_PARAM) {
       return reply(res, 400, 'bad request');
     }
     const host = ID_RE.test(rawId) && online.get(rawId);
     if (!host) return reply(res, 404, 'offline');
     if (failLimit.over(rawId)) return reply(res, 429, 'too many attempts');
+    // A revoked device key (§5.3) stops here too: the host refuses it anyway, but a host that just
+    // started may not have fetched the account's latest list yet. Hosts take only lowercase hex, so
+    // `HEX` (the key spelled another way) can't dodge this check.
+    if (token.startsWith('ac1.') && db.revokedFor(rawId).has(token.slice(4, 68).toLowerCase())) {
+      return reply(res, 401, 'revoked');
+    }
 
     const sid = randomBytes(16).toString('hex');
     const timer = setTimeout(() => settle(sid, 504, 'timeout'), cfg.offerTimeoutMs);

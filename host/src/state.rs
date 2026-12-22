@@ -74,6 +74,23 @@ impl Shared {
         *self.code.lock().unwrap() = (token, key);
     }
 
+    /// `live` came in by an account device key that is now revoked.
+    pub(crate) fn revoked(&self, live: &Live) -> bool {
+        let opts = self.opts.lock().unwrap();
+        let revoked = opts.account.as_ref().map_or(&[][..], |a| &a.revoked[..]);
+        live.device.as_ref().is_some_and(|d| revoked.contains(d))
+    }
+
+    /// After a new revoked list (§5.3): the locked-out PC's session ends and its resume tokens go.
+    pub(crate) fn drop_revoked(&self) {
+        let revoked = self.opts.lock().unwrap().account.as_ref().map(|a| a.revoked.clone()).unwrap_or_default();
+        self.resumes.lock().unwrap().revoke_devices(&revoked);
+        if let Some(l) = self.live().filter(|l| self.revoked(l)) {
+            l.stop.store(true, Ordering::Relaxed); // input off now, not once the connection closes
+            self.kick.notify_waiters();
+        }
+    }
+
     pub(crate) fn live(&self) -> Option<Arc<Live>> {
         self.session.lock().unwrap().clone()
     }
@@ -120,6 +137,8 @@ pub(crate) struct Live {
     pub(crate) resumed_with: Option<String>,
     /// Accepted with the session code: once connected, the code is replaced.
     pub(crate) by_code: bool,
+    /// The account device key that let this viewer in (directly or via a resume token), if any.
+    pub(crate) device: Option<String>,
 }
 
 impl Live {
@@ -143,6 +162,7 @@ impl Live {
             resume: format!("{:032x}", rand::random::<u128>()),
             resumed_with: None,
             by_code: false,
+            device: None,
         }
     }
 

@@ -32,6 +32,12 @@ export function openDb(path) {
   db.exec(`CREATE TABLE IF NOT EXISTS sessions (hash TEXT PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts(id),
     last_seen INTEGER NOT NULL)`);
   db.exec('CREATE INDEX IF NOT EXISTS sessions_account ON sessions(account)');
+  // Revocation, added later (PROTOCOL §5.3): the account's public key (it signs the revoked list), the list
+  // as signed (JSON {v, revoked, sig}), and each login's device public key (what a revocation names).
+  // `wrapped` (the old shared account key) is no longer written: new rows store ''.
+  for (const [table, col] of [['accounts', 'pub'], ['accounts', 'revoked'], ['sessions', 'device']]) {
+    if (!db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} TEXT`);
+  }
   // One column at a time: a crash between two ALTERs still migrates the rest on the next start.
   for (const [col, type] of [['account', 'INTEGER'], ['name', 'TEXT'], ['session', 'TEXT']]) { // session: the login that linked it
     if (!db.prepare('PRAGMA table_info(devices)').all().some((c) => c.name === col)) db.exec(`ALTER TABLE devices ADD COLUMN ${col} ${type}`);
@@ -43,9 +49,14 @@ export function openDb(path) {
   const seen = db.prepare('UPDATE devices SET last_seen = ? WHERE id = ? AND last_seen < ?');
   const stale = db.prepare('SELECT id FROM devices WHERE last_seen < ?');
   const del = db.prepare('DELETE FROM devices WHERE id = ?');
-  const acctInsert = db.prepare('INSERT INTO accounts (email, auth_hash, wrapped, created_at) VALUES (?, ?, ?, ?)');
-  const acctGet = db.prepare('SELECT id, auth_hash, wrapped FROM accounts WHERE email = ?');
-  const sessInsert = db.prepare('INSERT INTO sessions (hash, account, last_seen) VALUES (?, ?, ?)');
+  const acctInsert = db.prepare("INSERT INTO accounts (email, auth_hash, wrapped, pub, created_at) VALUES (?, ?, '', ?, ?)");
+  const acctGet = db.prepare('SELECT id, auth_hash, pub, revoked FROM accounts WHERE email = ?');
+  const acctById = db.prepare('SELECT pub, revoked FROM accounts WHERE id = ?');
+  const acctSetPub = db.prepare('UPDATE accounts SET pub = ? WHERE id = ? AND pub IS NULL');
+  const acctSetRevoked = db.prepare('UPDATE accounts SET revoked = ? WHERE id = ?');
+  const revokedOfDevice = db.prepare('SELECT a.revoked FROM devices d JOIN accounts a ON a.id = d.account WHERE d.id = ?');
+  const sessInsert = db.prepare('INSERT INTO sessions (hash, account, last_seen, device) VALUES (?, ?, ?, ?)');
+  const sessOfDevice = db.prepare('SELECT hash FROM sessions WHERE account = ? AND device = ?');
   const sessGet = db.prepare('SELECT account, last_seen FROM sessions WHERE hash = ?');
   const sessSeen = db.prepare('UPDATE sessions SET last_seen = ? WHERE hash = ?');
   const sessDel = db.prepare('DELETE FROM sessions WHERE hash = ?');
@@ -56,38 +67,76 @@ export function openDb(path) {
   const link = db.prepare(`UPDATE devices SET account = ?1, name = ?2, session = ?3 WHERE id = ?4
     AND (account IS NOT ?1 OR name IS NOT ?2 OR session IS NOT ?3)`);
   const unlinkSession = db.prepare('UPDATE devices SET account = NULL, name = NULL, session = NULL WHERE session = ?');
-  const owned = db.prepare('SELECT id, name FROM devices WHERE account = ? ORDER BY name, id');
+  const owned = db.prepare(`SELECT d.id, d.name, s.device FROM devices d LEFT JOIN sessions s ON s.hash = d.session
+    WHERE d.account = ? ORDER BY d.name, d.id`);
   const linkedBy = db.prepare('SELECT session FROM devices WHERE id = ? AND account = ?');
   /** Ends a login, and takes the PC it linked out of the account (it may not be sharing to re-register). */
   const endSession = (hash) => {
     unlinkSession.run(hash);
     sessDel.run(hash);
   };
-  /** New login session for `account`: the token goes to the app, only its hash is stored. */
-  const newSession = (account) => {
+  /** New login session for `account` from device key `device`: the token goes to the app, only its hash is stored. */
+  const newSession = (account, device) => {
     const token = randomBytes(32).toString('base64url');
-    sessInsert.run(sha256(token).toString('hex'), account, Date.now());
+    sessInsert.run(sha256(token).toString('hex'), account, Date.now(), device);
     sessTrim.run(account, SESSIONS_PER_ACCOUNT);
     return token;
   };
   return {
     close: () => db.close(),
-    /** New account; its first login token, or null if the email is taken. */
-    signup(email, auth, wrapped) {
+    /** New account with public key `pub`; its first login token (for device key `device`), or null if the email is taken. */
+    signup(email, auth, pub, device) {
       try {
-        const { lastInsertRowid } = acctInsert.run(email, sha256(auth).toString('hex'), wrapped, Date.now());
-        return newSession(Number(lastInsertRowid));
+        const { lastInsertRowid } = acctInsert.run(email, sha256(auth).toString('hex'), pub, Date.now());
+        return newSession(Number(lastInsertRowid), device);
       } catch (e) {
         if (e.errcode === SQLITE_CONSTRAINT_UNIQUE) return null;
         throw e;
       }
     },
-    /** `{ token, wrapped }` if `auth` is right for `email`, else null (unknown email and wrong auth alike). */
-    login(email, auth) {
+    /**
+     * `{ token, revoked }` if `auth` is right for `email`, else null (unknown email and wrong auth alike).
+     * `pub`: the account key the app derived. Kept for accounts from before it existed; the app checks
+     * `revoked` against its own, so a wrong one stored here can't fool it.
+     */
+    login(email, auth, pub, device) {
       const row = acctGet.get(email);
       // Hashed either way, so an unknown email takes as long as a wrong password.
       const ok = timingSafeEqual(sha256(auth), Buffer.from(row?.auth_hash ?? '00'.repeat(32), 'hex'));
-      return row && ok ? { token: newSession(row.id), wrapped: row.wrapped } : null;
+      if (!row || !ok) return null;
+      if (!row.pub) acctSetPub.run(pub, row.id);
+      return { token: newSession(row.id, device), revoked: row.revoked ? JSON.parse(row.revoked) : null };
+    },
+    /** The account's public key and signed revoked list (null = none yet). */
+    keys(account) {
+      const row = acctById.get(account);
+      return { pub: row?.pub ?? null, revoked: row?.revoked ? JSON.parse(row.revoked) : null };
+    },
+    /**
+     * Stores `list` ({v, revoked, sig}, signature already checked) if newer than the stored one, and
+     * ends every login of a now-revoked device key (which unlinks its PCs). False if not newer.
+     */
+    revoke(account, list) {
+      db.exec('BEGIN');
+      try {
+        const cur = acctById.get(account)?.revoked;
+        if (cur && list.v <= JSON.parse(cur).v) {
+          db.exec('ROLLBACK');
+          return false;
+        }
+        acctSetRevoked.run(JSON.stringify(list), account);
+        for (const device of list.revoked) for (const { hash } of sessOfDevice.all(account, device)) endSession(hash);
+        db.exec('COMMIT');
+        return true;
+      } catch (e) {
+        db.exec('ROLLBACK');
+        throw e;
+      }
+    },
+    /** The device keys revoked by the account device `id` belongs to (empty if none). */
+    revokedFor(id) {
+      const row = revokedOfDevice.get(id);
+      return new Set(row?.revoked ? JSON.parse(row.revoked).revoked : []);
     },
     /** `{ account, hash }` of a login token, or null. */
     session(token) {

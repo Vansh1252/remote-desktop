@@ -19,9 +19,10 @@ export function useSettings(engineName: string | undefined, refresh: () => void)
 
   // The engine checks host options even when not sharing (e.g. a too-short password) and rejects with the
   // message to show; only accepted values are saved, so the next Start sharing can't fail on them.
-  // Applied to the latest settings, not this render's: callers may have awaited (a login) since.
-  const updateSettings = async (patch: Partial<Settings>) => {
-    const cur = latest.current, applied = { ...patch };
+  // Applied to the latest settings, not this render's: callers may have awaited (a login) since. A function
+  // patch is built from those latest settings too.
+  const updateSettings = async (p: Partial<Settings> | ((cur: Settings) => Partial<Settings>)) => {
+    const cur = latest.current, patch = typeof p === 'function' ? p(cur) : p, applied = { ...patch };
     if ('server' in patch && patch.server !== cur.server) applied.account = null; // the login belongs to the old server
     const next = { ...cur, ...applied };
     if (HOST_KEYS.some(k => k in patch)) {

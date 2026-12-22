@@ -588,44 +588,62 @@ should go well past 30, with Decode around 1 ms and Dropped frames not climbing.
 - ponytail: the next step is the GPU encoder (Intel Quick Sync, NVIDIA NVENC, AMD AMF, all through
   Windows Media Foundation): a few ms per frame at any resolution, and no GPU→CPU copy.
 
-### 3.17 Accounts: the server lists devices, the account key lets you in
+### 3.17 Accounts: the server lists devices, certified device keys let you in, revoked ones don't
 
 **Decision.** Signing in to the same account on several PCs lists them to each other (Home, "Your
-devices") and connects in one click, with no code and no Accept prompt. The server stores which
-device IDs belong to which account. The secret that opens a PC is a random 32-byte **account key**
-that only the signed-in PCs hold; the server keeps it encrypted under the password (PROTOCOL §5.3).
+devices") and connects in one click, with no code and no Accept prompt. The server stores which device
+IDs belong to which account. What opens a PC is a **device key** of the viewer's own that the account
+certified; the account key that certifies comes from the password and never leaves the PC it's typed
+on. "Remove" (with the password) revokes a PC's device key, and every other PC refuses it from then on
+(PROTOCOL §5.3).
 
-**Why this split.**
+**Why this design.**
 - **A server that could let people in would be the weakest point.** Whoever runs it, or breaks into
-  it, would control every signed-in PC. Here the host checks the account key itself, with the same
-  proof as a session code (§1.1 of PROTOCOL), so the server can't connect or sit in the middle.
-- **A random key, not one derived from the password.** A proof made with a password-derived key could
-  be cracked offline from a recorded connection, the problem the PAKE solved for unattended passwords.
-  A random key gives nothing to guess against. The password only unwraps the key, and that needs the
-  server (rate-limited per IP and per email) or its stolen database (600 000 PBKDF2 rounds a guess).
-- **`auth` and `wrap` both come from one PBKDF2 run but are separate HMAC outputs**, so what the server
-  sees (`auth`) can't decrypt the key (`wrap`).
-- **Linking rides on `register`.** A sharing PC already holds its device key and its WebSocket;
+  it, would control every signed-in PC. Hosts check certificates themselves; the server can't make one.
+- **Revocation needs a secret the stolen PC doesn't have.** The first version gave every PC one shared
+  random key, so a stolen PC held exactly what the others held: no check could tell them apart. The
+  password is the one thing the thief lacks, so it signs both certificates and the revoked list.
+- **Not "replace the shared key".** Rotating a shared key after a theft means getting the new key to
+  every remaining PC. Unattended PCs have nobody to type the password, and handing the key out through
+  the server would trust the server or need per-PC keys anyway. Per-PC keys plus a signed list need no
+  key distribution at all.
+- **Signatures, not MACs.** Hosts and viewers only need to check certificates, so they keep the account's
+  public key: nothing a PC stores lets it certify anyone.
+- **The device ID is signed**, so the server can't send a login meant for one of your PCs to another.
+- **The list is versioned and signed as one message**, so the server (or a stolen PC's still-valid
+  login, before it's revoked) can't roll it back or trim it. The server checks the signature too, so a
+  garbage list can't replace a real one for PCs that log in later.
+- **The relay refuses revoked keys too.** A host that was off during a revocation starts with its old
+  list; until its app loads the new one, the server's check covers the internet path.
+- **Linking rides on `register`.** A sharing PC already holds its device ID key and its WebSocket;
   sending the login token there proves both at once, and a register with no token unlinks, so the
-  list can't drift from what each PC says. Logout also unlinks the device its login linked, for a PC
-  that isn't sharing and so can't re-register.
+  list can't drift from what each PC says.
+
+**Trade-off.** The account's public key (in every certificate) lets whoever has one guess the password
+offline, at 600 000 PBKDF2 rounds a guess: the same cost, and in practice the same parties (whoever runs
+or breaks into the server), as the `auth` hash the server already stores. Hence the 12-character minimum.
 
 **Where.**
-- Server: `openDb()` in `db.js` (`accounts`, `sessions`, `devices.account/name/session`), the
-  `/account/*` routes in `accounts.js`, `register()` linking in `signaling.js`. Tests: `signup, login, logout` and the other account tests in `server.test.js`.
-- Host: `HostOptions.account`; `handle_offer` tries the account key after the session code (`Auth::Account`:
-  no prompt, code not spent); `relay.rs` sends `account` and `name` in `register`; `update_options`
-  re-registers when either changes. `Account`'s `Debug` prints nothing. Test: `account_logins`.
-- App: `features/authentication/` (`account.ts`: derivation, wrapping, server calls;
-  `AccountSettings.tsx`; `useAccount.ts`: `signIn`, `signOut`, `openMine`, `loginEnded`),
-  `features/devices/MyDevices.tsx` (`useMyDevices`, `MyDevices`), `updateSettings()` in
-  `useSettings.ts` (changing the server logs out), `rtc.ts` `connect({ account })`. Tests: `account.test.ts` (vector, wrapping, against the real
-  server), `rtc.test.ts` (connect with the key).
+- Server: `openDb()` in `db.js` (`accounts.pub/revoked`, `sessions.device`, `revoke()`), `/account/*` in
+  `accounts.js` (`/account/revoke` checks the signature with `node:crypto`), `register()` linking and the
+  `ac1.` check in `signaling.js`. Tests: the account tests in `server.test.js`, ending with
+  `revoking a device key ends its logins…`.
+- Host: `auth.rs` (`account_offer_ok`, `account_answer`, `cert_matches`, `MAX_REVOKED`); `handle_offer`
+  in `signal.rs` (`ac1.` → `Auth::Account`: no prompt, code not spent; the answer is signed, `Proof::Account`);
+  `validate_options` in `types.rs`. `Account`'s `Debug` prints nothing. Test: `account_logins` (vectors from
+  Node's Ed25519).
+- App: `features/authentication/account.ts` (derivation, certificates, `revokedOk`, `revokeNext`, server
+  calls), `useAccount.ts` (`signIn`, `openMine`, `revokeMine`, storing newer lists), `MyDevices.tsx`
+  (the list, `LockOut`), `rtc.ts` (`memberProof`, `memberAnswerOk`). Tests: `account.test.ts` (vectors,
+  lists, against the real server), `rtc.test.ts` (a stand-in host speaking `ac1.`).
 
 **Rejected.**
 - The server vouching for "same account" in the offer: simplest, but the server becomes a master key.
-- Deriving the proof key from the account password: offline-crackable from one recorded connection.
-- Password reset: impossible without giving the server the key. Recovery is a new account.
+- One shared random account key (the first version): can't revoke a stolen PC.
+- OPAQUE for the password login: a vetted PAKE would stop the server from testing guesses against
+  `auth`, but the account public key in every certificate gives the same test anyway; not worth a new
+  dependency on both sides until that changes.
+- Password reset: impossible without giving the server the account key. Recovery is a new account.
 
 ## 4. How errors are handled
 
@@ -1762,16 +1780,15 @@ so the host can't be used to reflect traffic at internet addresses.
 a UI crash.
 
 **Accounts** (§3.17, PROTOCOL §5.3).
-- The account key, not the server, lets a viewer in: it's random, held only by signed-in PCs, and
-  stored on the server only AES-GCM-encrypted under a key derived from the password.
+- Only a device key the account certified, and didn't revoke, gets in; only the password signs either.
+  The server can't let anyone in; it can withhold a revocation or mislabel which key is which PC.
 - The server stores SHA-256 of `auth` and of login tokens, never the tokens themselves.
 - Login guesses: 10 a minute per IP, 100 wrong a minute per email from all IPs (so one IP can't lock the
-  owner out); sign-ups 10 an hour per
-  IP (/48). An account sees and removes only its own devices.
-- An account proof is bound to the device ID dialled, so the server can't redirect it to another of
+  owner out); sign-ups 10 an hour per IP (/48). An account sees and revokes only its own devices.
+- An account login is bound to the device ID dialled, so the server can't redirect it to another of
   the account's PCs.
-- Anyone with the account password can control every signed-in, sharing PC without a prompt. The app
-  says so at sign-up and asks for at least 12 characters.
+- Anyone with the account password can control every signed-in, sharing PC without a prompt, and can
+  certify new PCs. The app says so at sign-up and asks for at least 12 characters.
 
 **Identity on the server.**
 - Device IDs are proven by a 256-bit key that is stored only hashed on the server.
@@ -1814,10 +1831,10 @@ the first start. The address book never shows a saved password again: it can onl
 or forgotten. Test: `seal_round_trip`.
 
 **Accounts have no email check, reset or password change.** The email is just a name, so someone can
-take yours first. Changing the password would mean re-wrapping the key on one PC and logging in again
-everywhere; not built yet. A stolen PC still holds the account key until the account is replaced:
-removing it from "Your devices" logs it out on the server (it can't list itself again), but the key it
-already has keeps working. Real revocation needs per-device keys or replacing the key on every PC.
+take yours first. A changed password would change the account key, so every PC would log in again; not
+built yet. So if a thief also knows the password, revoking their PC isn't enough (they can log in again):
+make a new account. A dishonest server can delay or withhold a revocation; it can't undo one a PC has
+seen.
 
 **`identity.json` holds the device key in plain text** in the user's config directory. Anyone who
 can read it can register as that ID.

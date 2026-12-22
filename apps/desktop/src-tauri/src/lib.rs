@@ -78,13 +78,13 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
 }
 
-/// The UI keeps the unattended password and the account login sealed (`seal`); the engine needs
+/// The UI keeps the unattended password, the login token and the device key sealed (`seal`); the engine needs
 /// them in the clear.
 fn opened(mut opts: HostOptions) -> Result<HostOptions, String> {
     opts.password = opts.password.as_deref().map(host::unseal).transpose()?;
     if let Some(a) = &mut opts.account {
         a.token = host::unseal(&a.token)?;
-        a.key = host::unseal(&a.key)?;
+        a.device_seed = host::unseal(&a.device_seed)?;
     }
     Ok(opts)
 }

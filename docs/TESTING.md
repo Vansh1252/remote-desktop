@@ -82,13 +82,14 @@ WebSocket clients and viewers use `fetch`, so nothing is mocked.
 
 | Test | What it covers |
 |---|---|
-| signup, login, logout | A 43-character token; the email is taken in any case or spacing (409); login returns `wrapped` and a new token; a wrong password and an unknown email are the same 401; a logged-out token is 401 while the account's other logins keep working |
-| malformed account requests are 400s, unknown routes 404 | Bad email, uppercase or short `auth`, short or non-hex `wrapped`, a 300-character email, non-object JSON bodies; no or unknown token is 401 |
+| signup, login, logout | A 43-character token; the email is taken in any case or spacing (409); login returns a new token and the revoked list (null until one is signed); a wrong password and an unknown email are the same 401; a logged-out token is 401 while the account's other logins keep working |
+| malformed account requests are 400s, unknown routes 404 | Bad email, uppercase or short `auth`, missing or non-hex `pub`/`device`, a 300-character email, non-object JSON bodies; no or unknown token is 401 |
 | a host registered with a login token shows in that account, online or not | Name cleaned of control characters; another account doesn't see it or can't remove it; logout unlinks the device its login linked, even offline; the owner can remove it, which ends that PC's login so it can't register itself back |
 | registering without a token, or with a stale one, leaves the account | No `account` (older hosts) unlinks; a revoked token still registers but unlinks |
 | bad account fields in register are refused | Non-string or over-256-character `account`/`name` get `bad_request` |
 | password guessing is capped per account across IPs, and per IP | One IP's 10 wrong tries cap that IP but not the owner elsewhere; 100 wrong passwords from many IPs, then the right one is 429 too; 10 logins a minute per IP |
 | accounts and links survive a restart; logins of one account are capped | A file DB; only the 50 newest logins stay valid |
+| revoking a device key ends its logins; only the account key signs a revocation | Lists signed with the Node vectors: a list signed by a device key or for another version is 403, an unsorted or oversized one 400; the right one is 204, ends that device key's logins (its PC leaves the list) but not the others, is returned by the device list and at login; the same version again is 409; an `ac1.` offer from the revoked key is refused by the relay (401 `revoked`) |
 
 To run a single test: `node --test --test-name-pattern="504" test/server.test.js`.
 
@@ -103,12 +104,15 @@ node --experimental-strip-types src/features/remote-session/rtc.test.ts      # p
 node --experimental-strip-types src/features/authentication/account.test.ts  # prints "account.test: ok" (starts ../../server, ~5 s)
 ```
 
-**`account.test.ts`.** The PROTOCOL §5.3 vector (`auth`, checked against Python's hashlib); email case
-and spaces and Unicode normalization give the same keys; wrapping round-trips and fails for another
-password, another email or one changed byte. Then the real server from `server/src/app.js` (in-memory
-DB, needs `server`'s `pnpm install`): sign-up, the short-password and taken-email errors, a second
-PC's login unwraps the same key, wrong password and unknown email, a host registering with a token is
-listed online then offline, removal, logout (and the `signedOut` flag), an unreachable server.
+**`account.test.ts`.** The PROTOCOL §5.3 vectors (`auth` and the account public key, from Node's
+`crypto`); email case and spaces and Unicode normalization give the same keys; `revokedOk` accepts the
+signed vector list and rejects another signer, unsorted or duplicate keys, a changed version and over
+500 keys. Then the real server from `server/src/app.js` (in-memory DB, needs `server`'s `pnpm install`):
+sign-up, the short-password and taken-email errors, a second PC's login gets a certificate the first
+PC's account key verifies, wrong password and unknown email, a host registering with a token is listed
+online then offline with its device key, revoking it (and a stale version's 409), the list seen by the
+other PC and by a fresh login, the revoked PC's token 401, a list signed with another key refused,
+removing a PC from before device keys, logout (and the `signedOut` flag), an unreachable server.
 
 **`pnpm build`.** `tsc` type-checks the whole UI against the `lib/api.ts` contract types. A renamed
 field in `HostStatus` or `HostEvent` fails here.
@@ -136,7 +140,7 @@ framework.
 | `pakeStart` | The PROTOCOL §1.2 vector with x fixed (same bytes as `pake_vector` in signal.rs): X, and the key from the host's Y (compared by the MAC it makes); a Y that isn't a group element is refused |
 | `codeOf` | A session code is 16 hex digits with or without the UI's spaces or dashes, normalized to lowercase; 15 digits or a phrase is a password |
 | `serverUrl` (http rule) | Plain `http://` only to localhost, private, link-local, 100.64/10, ULA or one-word hosts; `http://connect.example.com` and public IPs are refused |
-| `connect()` with a fake `RTCPeerConnection` | The URL carries `token=v3.<64 hex>` (or `pw2.<sid>.<64 hex>`), never the code; a code typed in groups still works; a resume token is proven like a code; the account key, bound to the ID dialled, proves the offer with no code, a host with another key or another ID is `auth` and one answering anyway is `intercepted`, the device key matches the vector in `signal.rs`, and a resume token wins over the account key; an answer with no `mac`, a `mac` over other fingerprints, or one made with another secret fails as `intercepted`; against a stand-in host doing the §1.2 handshake: the right password gets through, a wrong one is `auth`, a man in the middle without it (answering anyway) is `intercepted`, a bad Y is `intercepted`, an older host's 400 is `auth`; `drain()` rejects when the session closes (Chromium's `pc.close()` fires no channel `close`, so a file transfer hung in "Sending"); a second mouse button pressed and released mid-drag reaches the host (it arrives as `pointermove`, and left used to stay held); in fullscreen, a key's keyup is sent even when focus moved into our own UI meanwhile |
+| `connect()` with a fake `RTCPeerConnection` | The URL carries `token=v3.<64 hex>` (or `pw2.<sid>.<64 hex>`), never the code; a code typed in groups still works; a resume token is proven like a code; an account member's `ac1.` token and the host's signed answer match the vectors in `signal.rs`; against a stand-in host checking them, the member gets in with no code, another account, a revoked device key or another ID is `auth`, a host answering with a key the account didn't certify, for another ID, or one the viewer revoked is `intercepted`, and a resume token wins over the account login; an answer with no `mac`, a `mac` over other fingerprints, or one made with another secret fails as `intercepted`; against a stand-in host doing the §1.2 handshake: the right password gets through, a wrong one is `auth`, a man in the middle without it (answering anyway) is `intercepted`, a bad Y is `intercepted`, an older host's 400 is `auth`; `drain()` rejects when the session closes (Chromium's `pc.close()` fires no channel `close`, so a file transfer hung in "Sending"); a second mouse button pressed and released mid-drag reaches the host (it arrives as `pointermove`, and left used to stay held); in fullscreen, a key's keyup is sent even when focus moved into our own UI meanwhile |
 
 Not covered here: `toNorm`, `baseUrl`, `parseLink` and `linkQuality` have no
 assertions yet. See §4.
@@ -179,11 +183,11 @@ test the decision and not just the arithmetic.
 | `signal.rs` | `proof_vector` | The PROTOCOL §1.1 vector, byte for byte the same as `rtc.test.ts`: fingerprint normalisation, proof and answer `mac`; a proof fails for another name, other fingerprints, another secret, the raw secret, a truncated or non-ASCII proof. Why: the two sides must derive identical bytes, and a relay must not be able to swap fingerprints or rename the viewer |
 | `signal.rs` | `pake_vector` | The PROTOCOL §1.2 vector with x and y fixed, byte for byte the same as `rtc.test.ts`: M and N from their labels, X, Y, the key; a wrong password gets another key; a bad or non-point X is refused |
 | `signal.rs` | `password_logins` | Whole two-step logins through `handle_offer`: the right password gets through, a wrong one or an unknown handshake is 401, a PBKDF2 (`v3.`) proof of the password is refused, a handshake works once, no password set still answers step 1 and then fails; handshakes expire after 60 s and at most 64 are kept |
-| `signal.rs` | `account_logins` | Device key vector; no proof works before the host has an ID; the account key's proof for this ID gets through with `require_approval` on and nothing to approve it (so it never asked); another key, a proof for another of our IDs, or the key used as a PBKDF2 secret, is 401; signed out, the key stops working; `validate_options` lowercases the key and rejects short, non-hex or non-ASCII keys and empty or spaced tokens; `Debug` hides the login |
+| `signal.rs` | `account_logins` | ring verifies the certificate and token made with Node's Ed25519; no account login works before the host has an ID; a certified device key's token for this ID gets through with `require_approval` on and nothing to approve it (so it never asked); another account's, a token for another of our IDs, a truncated one or a revoked key is 401, while another of our PCs still gets in; signed out, it stops working; the signed answer equals the vector; `validate_options` lowercases keys and rejects bad tokens, bad hex, a certificate for another device key and a revoked list over 500; `Debug` hides the login |
 | `signal.rs` | `new_code_retires_the_old_one` | After `new_code()` the old code gets 401 and the new one (16 hex digits) works |
 | `signal.rs` | `password_guessing_from_many_ips_pauses_passwords` | 20 wrong password logins from 20 IPs: then the right password gets 429 too (no oracle) while the session code still works; the host user is told once at 5 and once at 20 (`WrongSecrets`) |
 | `signal.rs` | `http_withstands_idle_slow_and_big_clients` | Raw sockets on 127.0.0.1: connection caps, 408 for idle and slow clients, 413 / 431 / 411, and GET /, OPTIONS, 401 and `100-continue` still work |
-| `signal.rs` | `resume_tokens` | Proved with the token's key: valid while live; an offer alone doesn't use it up; `consume` makes it single-use; a second `consume` fails; expired 60 s after its session ended; revoked; still valid within the grace; `clear` |
+| `signal.rs` | `resume_tokens` | Proved with the token's key: valid while live; an offer alone doesn't use it up; `consume` makes it single-use; a second `consume` fails; expired 60 s after its session ended; revoked; still valid within the grace; `clear`; `revoke_devices` drops only the revoked device key's tokens |
 | `signal.rs` | `port_fallback` | Port 18100 held → binds one of the next 9 |
 | `lib.rs` | `stop_frees_the_port` | Start and drop a `Host` twice on the same port; the port is free after each drop (the tiny_http loopback workaround) |
 | `lib.rs` | `clean_strips_controls_and_bidi` | Control, bidi and zero-width characters removed; non-Latin text kept; `max` counts kept characters; the device name is cleaned in `validate_options` |

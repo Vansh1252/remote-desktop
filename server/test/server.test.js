@@ -284,7 +284,7 @@ test('400 for a body that is not an SDP offer', async (t) => {
   const { base, wsUrl } = await start(t);
   const h = await registered(wsUrl);
   assert.equal((await postOffer(base, h.id, { body: 'not json' })).status, 400);
-  assert.equal((await postOffer(base, h.id, { token: 'x'.repeat(300) })).status, 400);
+  assert.equal((await postOffer(base, h.id, { token: 'x'.repeat(513) })).status, 400);
   h.close();
 });
 
@@ -570,7 +570,14 @@ test('wrong secrets for one ID are capped across all viewer IPs', async (t) => {
 // ---- accounts (PROTOCOL §5.3) ----
 
 const AUTH = 'a'.repeat(64);
-const WRAPPED = 'b'.repeat(120);
+// Ed25519 vectors (§5.3), from Node's crypto (host/src/signal.rs and rtc.test.ts pin the same): seeds 0a×32
+// (the account), 0d×32 (a PC), 0e×32 (another PC).
+const A_PUB = '43a72e714401762df66b68c26dfbdf2682aaec9f2474eca4613e424a0fbafd3c';
+const H_PUB = '91a28a0b74381593a4d9469579208926afc8ad82c8839b7644359b9eba9a4b3a';
+const V_PUB = '0beef5a9e679e6a3e134fe27837bff32c7cb5f5d44ea09bcb0e542bad6a4c0cc';
+/** The account key's signature on revoked list v1 = [V_PUB]. */
+const REVOKE_V1 = '2fe235ac2b0ee035e08a43415bc1b0ee2580518518d62715a9828386a25f44d72936fe38b28ea4a748631e167e07897f0972ac38eb7ec98a6fc34e31ee97870d';
+const KEYS = { pub: A_PUB, device: H_PUB };
 const call = (base, method, path, { token, body, xff } = {}) =>
   fetch(base + path, {
     method,
@@ -583,7 +590,7 @@ const call = (base, method, path, { token, body, xff } = {}) =>
   });
 
 async function signup(base, email = 'Me@Example.com', auth = AUTH) {
-  const r = await call(base, 'POST', '/account/signup', { body: { email, auth, wrapped: WRAPPED } });
+  const r = await call(base, 'POST', '/account/signup', { body: { email, auth, ...KEYS } });
   assert.equal(r.status, 200);
   return (await r.json()).token;
 }
@@ -591,7 +598,7 @@ async function signup(base, email = 'Me@Example.com', auth = AUTH) {
 async function listDevices(base, token) {
   const r = await call(base, 'GET', '/account/devices', { token });
   assert.equal(r.status, 200);
-  return (await r.json()).devices;
+  return (await r.json()).devices.map(({ id, name, online }) => ({ id, name, online }));
 }
 
 test('signup, login, logout', async (t) => {
@@ -599,16 +606,16 @@ test('signup, login, logout', async (t) => {
   const token = await signup(base);
   assert.match(token, /^[A-Za-z0-9_-]{43}$/);
   // Same email in another case and with spaces: taken.
-  let r = await call(base, 'POST', '/account/signup', { body: { email: ' me@EXAMPLE.com ', auth: AUTH, wrapped: WRAPPED } });
+  let r = await call(base, 'POST', '/account/signup', { body: { email: ' me@EXAMPLE.com ', auth: AUTH, ...KEYS } });
   assert.equal(r.status, 409);
 
-  r = await call(base, 'POST', '/account/login', { body: { email: 'ME@example.com', auth: AUTH } });
+  r = await call(base, 'POST', '/account/login', { body: { email: 'ME@example.com', auth: AUTH, ...KEYS } });
   assert.equal(r.status, 200);
   const login = await r.json();
-  assert.equal(login.wrapped, WRAPPED);
+  assert.equal(login.revoked, null, 'nothing revoked yet');
   assert.notEqual(login.token, token);
 
-  for (const body of [{ email: 'me@example.com', auth: 'c'.repeat(64) }, { email: 'nobody@example.com', auth: AUTH }]) {
+  for (const body of [{ email: 'me@example.com', auth: 'c'.repeat(64), ...KEYS }, { email: 'nobody@example.com', auth: AUTH, ...KEYS }]) {
     r = await call(base, 'POST', '/account/login', { body });
     assert.equal(r.status, 401, JSON.stringify(body));
   }
@@ -624,12 +631,13 @@ test('signup, login, logout', async (t) => {
 test('malformed account requests are 400s, unknown routes 404', async (t) => {
   const { base } = await start(t);
   const bad = [
-    { email: 'no-at-sign', auth: AUTH, wrapped: WRAPPED },
-    { email: 'a@b', auth: 'A'.repeat(64), wrapped: WRAPPED },
-    { email: 'a@b', auth: AUTH, wrapped: 'abc' },
-    { email: 'a@b', auth: AUTH, wrapped: 'zz'.repeat(60) },
-    { email: 'x'.repeat(300) + '@b', auth: AUTH, wrapped: WRAPPED },
-    { email: 5, auth: AUTH, wrapped: WRAPPED },
+    { email: 'no-at-sign', auth: AUTH, ...KEYS },
+    { email: 'a@b', auth: 'A'.repeat(64), ...KEYS },
+    { email: 'a@b', auth: AUTH, pub: 'abc', device: H_PUB },
+    { email: 'a@b', auth: AUTH, pub: A_PUB, device: 'zz'.repeat(32) },
+    { email: 'a@b', auth: AUTH, pub: A_PUB },
+    { email: 'x'.repeat(300) + '@b', auth: AUTH, ...KEYS },
+    { email: 5, auth: AUTH, ...KEYS },
   ];
   for (const body of bad) assert.equal((await call(base, 'POST', '/account/signup', { body })).status, 400, JSON.stringify(body));
   for (const raw of ['not json', '[]', 'null', '"s"']) {
@@ -646,7 +654,7 @@ test('a host registered with a login token shows in that account, online or not'
   const { base, wsUrl } = await start(t);
   const token = await signup(base);
   const other = await signup(base, 'other@example.com');
-  const office = (await (await call(base, 'POST', '/account/login', { body: { email: 'me@example.com', auth: AUTH } })).json()).token;
+  const office = (await (await call(base, 'POST', '/account/login', { body: { email: 'me@example.com', auth: AUTH, ...KEYS } })).json()).token;
 
   const ws = await host(wsUrl);
   ws.json({ t: 'register', v: 1, id: null, key: null, account: office, name: ' Office\u0007 PC ' });
@@ -667,7 +675,7 @@ test('a host registered with a login token shows in that account, online or not'
   const lap = await ws2.next();
   ws2.close();
   await ws2.closed;
-  const second = (await (await call(base, 'POST', '/account/login', { body: { email: 'me@example.com', auth: AUTH } })).json()).token;
+  const second = (await (await call(base, 'POST', '/account/login', { body: { email: 'me@example.com', auth: AUTH, ...KEYS } })).json()).token;
   const ws3 = await host(wsUrl);
   ws3.json({ t: 'register', v: 1, id: lap.id, key: lap.key, account: second, name: 'Laptop' });
   await ws3.next();
@@ -707,7 +715,7 @@ test('registering without a token, or with a stale one, leaves the account', asy
   await ws.closed;
 
   // Signed in again, then that login is revoked: the next register unlinks it.
-  const second = (await (await call(base, 'POST', '/account/login', { body: { email: 'me@example.com', auth: AUTH } })).json()).token;
+  const second = (await (await call(base, 'POST', '/account/login', { body: { email: 'me@example.com', auth: AUTH, ...KEYS } })).json()).token;
   ws = await host(wsUrl);
   ws.json({ t: 'register', v: 1, id, key, account: second, name: 'PC' });
   await ws.next();
@@ -735,7 +743,7 @@ test('bad account fields in register are refused', async (t) => {
 test('password guessing is capped per account across IPs, and per IP', async (t) => {
   const { base } = await start(t, { TRUST_PROXY: '1' });
   await signup(base);
-  const login = (auth, xff) => call(base, 'POST', '/account/login', { body: { email: 'me@example.com', auth }, xff });
+  const login = (auth, xff) => call(base, 'POST', '/account/login', { body: { email: 'me@example.com', auth, ...KEYS }, xff });
   // One IP's 10 tries a minute can't lock the owner out...
   for (let i = 0; i < 10; i++) assert.equal((await login('c'.repeat(64), '10.0.0.1')).status, 401);
   assert.equal((await login(AUTH, '10.0.0.1')).status, 429, 'that IP is capped');
@@ -746,10 +754,10 @@ test('password guessing is capped per account across IPs, and per IP', async (t)
 
   const other = await start(t, { TRUST_PROXY: '1' });
   for (let i = 0; i < 10; i++) {
-    const r = await call(other.base, 'POST', '/account/login', { body: { email: `u${i}@example.com`, auth: AUTH }, xff: '10.9.9.9' });
+    const r = await call(other.base, 'POST', '/account/login', { body: { email: `u${i}@example.com`, auth: AUTH, ...KEYS }, xff: '10.9.9.9' });
     assert.equal(r.status, 401);
   }
-  const r = await call(other.base, 'POST', '/account/login', { body: { email: 'u99@example.com', auth: AUTH }, xff: '10.9.9.9' });
+  const r = await call(other.base, 'POST', '/account/login', { body: { email: 'u99@example.com', auth: AUTH, ...KEYS }, xff: '10.9.9.9' });
   assert.equal(r.status, 429);
 });
 
@@ -765,7 +773,7 @@ test('accounts and links survive a restart; logins of one account are capped', a
     // 60 logins from different IPs (the per-IP limit is 10/min): only the newest 50 stay valid.
     const tokens = [];
     for (let i = 0; i < 60; i++) {
-      const r = await call(base, 'POST', '/account/login', { body: { email: 'me@example.com', auth: AUTH }, xff: `10.1.${i}.1` });
+      const r = await call(base, 'POST', '/account/login', { body: { email: 'me@example.com', auth: AUTH, ...KEYS }, xff: `10.1.${i}.1` });
       assert.equal(r.status, 200);
       tokens.push((await r.json()).token);
     }
@@ -777,10 +785,58 @@ test('accounts and links survive a restart; logins of one account are capped', a
     base = `http://127.0.0.1:${s.server.address().port}`;
     assert.equal((await call(base, 'GET', '/account/devices', { token: tokens.at(-1) })).status, 200);
     assert.equal((await call(base, 'GET', '/account/devices', { token: first })).status, 401, 'oldest login dropped');
-    const r = await call(base, 'POST', '/account/login', { body: { email: 'me@example.com', auth: AUTH }, xff: '10.2.0.1' });
+    const r = await call(base, 'POST', '/account/login', { body: { email: 'me@example.com', auth: AUTH, ...KEYS }, xff: '10.2.0.1' });
     assert.equal(r.status, 200);
     await s.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('revoking a device key ends its logins; only the account key signs a revocation', async (t) => {
+  const { base, wsUrl } = await start(t);
+  const token = await signup(base); // this PC: device H_PUB
+  const login = (device) => call(base, 'POST', '/account/login', { body: { email: 'me@example.com', auth: AUTH, pub: A_PUB, device } });
+  const stolen = (await (await login(V_PUB)).json()).token;
+
+  const reg = async (account, name) => {
+    const ws = await host(wsUrl);
+    ws.json({ t: 'register', v: 1, id: null, key: null, account, name });
+    return { ws, ...(await ws.next()) };
+  };
+  const home = await reg(token, 'Home');
+  const laptop = await reg(stolen, 'Laptop');
+  const r0 = await (await call(base, 'GET', '/account/devices', { token })).json();
+  assert.deepEqual(r0.devices.map((d) => [d.name, d.device]), [['Home', H_PUB], ['Laptop', V_PUB]], 'each PC with its device key');
+  assert.equal(r0.revoked, null);
+
+  const revoke = (body, tok = token) => call(base, 'POST', '/account/revoke', { token: tok, body });
+  const v1 = { v: 1, revoked: [V_PUB], sig: REVOKE_V1 };
+  for (const bad of [{ ...v1, v: 0 }, { ...v1, revoked: [H_PUB, V_PUB] }, { ...v1, revoked: [V_PUB, V_PUB] }, { ...v1, sig: 'ab' }, { ...v1, revoked: ['x'] }]) {
+    assert.equal((await revoke(bad)).status, 400, JSON.stringify(bad)); // unsorted, duplicate, malformed
+  }
+  assert.equal((await revoke({ ...v1, sig: '00'.repeat(64) })).status, 403, 'not signed by the account key');
+  assert.equal((await revoke({ ...v1, v: 2 })).status, 403, 'the signature covers the version');
+  assert.equal((await revoke(v1, 'nope')).status, 401);
+  assert.equal((await revoke(v1)).status, 204);
+  assert.equal((await revoke(v1)).status, 409, 'not newer');
+
+  // The stolen PC's login is over and its PC left the list; the list is published, also at login.
+  assert.equal((await call(base, 'GET', '/account/devices', { token: stolen })).status, 401);
+  const r1 = await (await call(base, 'GET', '/account/devices', { token })).json();
+  assert.deepEqual(r1.devices.map((d) => d.name), ['Home']);
+  assert.deepEqual(r1.revoked, v1);
+  assert.deepEqual((await (await login(H_PUB)).json()).revoked, v1);
+
+  // An account login with the revoked device key doesn't even reach the host.
+  const offer = (token) => fetch(`${base}/d/${home.id}/offer?token=${token}`, { method: 'POST', body: JSON.stringify({ type: 'offer', sdp: 'v=0' }) });
+  assert.equal((await offer(`ac1.${V_PUB}${'0'.repeat(256)}`)).status, 401);
+  assert.equal((await offer(`ac1.${V_PUB.toUpperCase()}${'0'.repeat(256)}`)).status, 401, 'in any spelling');
+  const got = home.ws.next();
+  const ok = offer(`ac1.${H_PUB}${'0'.repeat(256)}`); // 324 characters: over the old 256 cap
+  assert.equal((await got).t, 'offer', 'another device key is relayed');
+  home.ws.close();
+  assert.equal((await ok).status, 404);
+  laptop.ws.close();
+  await Promise.all([home.ws.closed, laptop.ws.closed]);
 });

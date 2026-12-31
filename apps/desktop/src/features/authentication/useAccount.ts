@@ -1,5 +1,5 @@
 import { useEffect, useEffectEvent } from 'react';
-import { seal, unseal } from '../../lib/api';
+import { inApp, seal, unseal } from '../../lib/api';
 import { usableAccount, type Settings } from '../../lib/settings';
 import { useStored, type Target, type ToastFn } from '../../lib/utils';
 import { useMyDevices } from '../devices/MyDevices';
@@ -26,7 +26,7 @@ export function useAccount({ settings, updateSettings, hosting, toast, fail, con
     const [token, deviceSeed] = await Promise.all([seal(l.token), seal(l.deviceSeed)]);
     await updateSettings({ account: { email, server, token, accountPub: l.accountPub, deviceSeed, cert: l.cert, revoked: l.revoked } });
     toast(changed ? { text: 'Password changed', detail: 'Log in with it on your other PCs: they were logged out.' }
-      : { text: `Signed in as ${email}`, detail: hosting ? undefined : 'Turn on sharing so your other PCs can reach this one.' });
+      : { text: `Signed in as ${email}`, detail: hosting || !inApp ? undefined : 'Turn on sharing so your other PCs can reach this one.' });
   };
   const signOut = () => updateSettings({ account: null }).then(() => toast({ text: 'Logged out' }));
   // The server ended this login (removed or password changed on another PC, or 50 newer logins): drop it, so the engine

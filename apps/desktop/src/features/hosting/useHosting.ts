@@ -34,6 +34,9 @@ export function useHosting({ toast, fail, setHistory }: {
         setChatOpen(false);
         toast({ text: 'Remote session ended' });
         break;
+      case 'stopped':
+        toast({ text: 'Sharing stopped' });
+        break;
       case 'chat':
         setChat(addMsg(false, e.text));
         if (!chatOpen) setUnread(n => n + 1);

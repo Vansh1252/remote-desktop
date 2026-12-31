@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { discover, errText, type Peer } from '../../lib/api';
+import { discover, errText, inApp, type Peer } from '../../lib/api';
 import { classify, fmtId, parseLink } from './rtc';
 import { fmtWhen, peerAddress, type Device, type Recent, type Target } from '../../lib/utils';
 import { Icon, SecretInput } from '../../components/ui';
@@ -21,8 +21,8 @@ export function ConnectForm({ connect, initial, idPrefix }: {
   return (
     <form className="connect-form" onSubmit={submit}>
       <div className="field">
-        <label htmlFor={`${idPrefix}-addr`}>ID or address</label>
-        <input id={`${idPrefix}-addr`} value={address} spellCheck={false} autoComplete="off" placeholder="123 456 789, 192.168.1.20 or a link"
+        <label htmlFor={`${idPrefix}-addr`}>{inApp ? 'ID or address' : 'ID'}</label>
+        <input id={`${idPrefix}-addr`} value={address} spellCheck={false} autoComplete="off" placeholder={inApp ? '123 456 789, 192.168.1.20 or a link' : '123 456 789'} inputMode={inApp ? undefined : 'numeric'}
           onChange={e => {
             const link = parseLink(e.target.value);
             if (link) { setAddress(link.address); setCode(link.code); } else setAddress(e.target.value);
@@ -53,6 +53,7 @@ export default function ConnectPage({ connect, prefill, recent, setRecent, book,
   const [scanErr, setScanErr] = useState('');
   const [scanRun, setScanRun] = useState(0); // bumped by Refresh
   useEffect(() => {
+    if (!inApp) return; // a browser can't look around the network
     let stale = false; // left the page (or rescanned): drop this result
     discover().then(p => { if (!stale) setPeers(p); }, e => { if (!stale) setScanErr(errText(e)); })
       .finally(() => { if (!stale) setScanning(false); });
@@ -65,14 +66,14 @@ export default function ConnectPage({ connect, prefill, recent, setRecent, book,
     <div className="page">
       <header className="page-head">
         <h1>Connect</h1>
-        <p className="muted">Enter the ID or address and the session code shown on the other PC, or paste its link.</p>
+        <p className="muted">{inApp ? 'Enter the ID or address and the session code shown on the other PC, or paste its link.' : 'Enter the ID and the session code shown on the other PC.'}</p>
       </header>
 
       <section className="card">
         <ConnectForm key={prefill?.n ?? 0} initial={prefill?.t} connect={connect} idPrefix="cp" />
       </section>
 
-      <section className="card" aria-labelledby="lan-title">
+      {inApp && <section className="card" aria-labelledby="lan-title">
         <div className="card-head">
           <h2 id="lan-title">On your network</h2>
           <span className="grow" />
@@ -105,7 +106,7 @@ export default function ConnectPage({ connect, prefill, recent, setRecent, book,
               </ul>
             )}
         </div>
-      </section>
+      </section>}
 
       {recent.length > 0 && (
         <section className="card" aria-labelledby="recent-title">

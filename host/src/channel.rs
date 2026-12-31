@@ -15,8 +15,8 @@ use crate::files::{self, Incoming, create_unique, file_done, received_dir, sanit
 use crate::input::Rect;
 use crate::state::{Live, Shared, clip_msg};
 use crate::{
-    CLIP_EVERY_TICKS, CURSOR_EVERY, HostEvent, MAX_CHAT, MAX_FILE, MAX_KEY_CODE, MAX_MSG, MONITOR_EVERY, OUT_QUEUE,
-    capture, clean, clipboard_seq, cursor_shape, input, set_clipboard_text,
+    CLIP_EVERY_TICKS, CURSOR_EVERY, HostEvent, MAX_CHAT, MAX_FILE, MAX_KEY_CODE, MAX_MSG, MAX_TEXT, MONITOR_EVERY,
+    OUT_QUEUE, capture, clean, clipboard_seq, clipboard_text, cursor_shape, input, set_clipboard_text,
 };
 
 pub(crate) async fn channel_task(dc: Arc<dyn DataChannel>, sh: Arc<Shared>, live: Arc<Live>, up: tmpsc::Sender<bool>) {
@@ -61,6 +61,7 @@ pub(crate) fn hello(sh: &Shared, live: &Live) -> Value {
         "quality": capture::QUALITIES[live.quality.load(Ordering::Relaxed)].0,
         "perms": sh.perms(),
         "resume": live.resume,
+        "text": true,
     })
 }
 
@@ -97,10 +98,12 @@ pub(crate) fn route(
     let v: Value = serde_json::from_slice(data).ok()?;
     let t = v["t"].as_str()?;
     match t {
-        "move" | "btn" | "wheel" | "key" | "release_all" => {
+        "move" | "btn" | "wheel" | "key" | "text" | "release_all" => {
             let msg = input::Msg::deserialize(&v).ok()?;
-            if matches!(&msg, input::Msg::Key { code, .. } if code.len() > MAX_KEY_CODE) {
-                return None;
+            match &msg {
+                input::Msg::Key { code, .. } if code.len() > MAX_KEY_CODE => return None,
+                input::Msg::Text { text } if text.len() > MAX_TEXT => return None,
+                _ => {}
             }
             let rect = *live.rect.lock().unwrap();
             // No rect yet = capture hasn't opened the monitor; a move would land at (0,0).
@@ -195,10 +198,8 @@ pub(crate) fn route(
 
 /// Per-session thread: host pointer position and shape (≤ 30/s, only on change) and host clipboard (every ~500 ms).
 pub(crate) fn poll_host(sh: &Shared, live: &Live) {
-    use enigo::Mouse;
-    let enigo = enigo::Enigo::new(&enigo::Settings::default()).ok();
-    let mut clip = arboard::Clipboard::new().ok();
-    *live.last_clip.lock().unwrap() = clip.as_mut().and_then(|c| c.get_text().ok()).unwrap_or_default();
+    let desktop = input::desktop().ok();
+    *live.last_clip.lock().unwrap() = clipboard_text().unwrap_or_default();
     let mut clip_seq = clipboard_seq();
     let mut last_cursor = None;
     for tick in 0u64.. {
@@ -206,7 +207,7 @@ pub(crate) fn poll_host(sh: &Shared, live: &Live) {
         if live.stop.load(Ordering::Relaxed) {
             break;
         }
-        if let Some(pos) = enigo.as_ref().and_then(|e| e.location().ok()) {
+        if let Some(pos) = desktop.as_ref().and_then(|d| d.location().ok()) {
             let key = (cursor_key(pos, *live.rect.lock().unwrap()), cursor_shape());
             // Cursor updates are the first to go when the viewer falls behind; the next change resends.
             if last_cursor != Some(key) && live.out.capacity() > OUT_QUEUE / 2 {
@@ -223,7 +224,7 @@ pub(crate) fn poll_host(sh: &Shared, live: &Live) {
             continue;
         }
         clip_seq = seq;
-        if let Some(text) = clip.as_mut().and_then(|c| c.get_text().ok()) {
+        if let Some(text) = clipboard_text() {
             let mut last = live.last_clip.lock().unwrap();
             if *last != text {
                 match clip_msg(&text) {
@@ -290,8 +291,9 @@ mod tests {
         let live = current_live(&sh);
         *live.rect.lock().unwrap() = Rect { x: 0, y: 0, w: 100, h: 100 };
         let mut f = None;
+        let long_text = json!({"t": "text", "text": "a".repeat(MAX_TEXT + 1)}).to_string();
         let long_key = json!({"t": "key", "code": "K".repeat(256 * 1024), "down": true}).to_string();
-        let junk: [&[u8]; 15] = [
+        let junk: [&[u8]; 17] = [
             b"",
             b"\xff\xfe",
             b"null",
@@ -306,7 +308,9 @@ mod tests {
             br#"{"t":"nope","x":{}}"#,
             br#"{"t":"move","x":"a"}"#,
             br#"{"t":"key","code":5,"down":true}"#,
+            br#"{"t":"text","text":5}"#,
             long_key.as_bytes(),
+            long_text.as_bytes(),
         ];
         for m in junk {
             assert!(route(&sh, &live, &mut f, true, m).is_none(), "{m:?}");
@@ -317,8 +321,11 @@ mod tests {
         // Input is forwarded (parsed) only while control is allowed.
         route(&sh, &live, &mut f, true, br#"{"t":"move","x":0.5,"y":0.5}"#);
         assert_eq!(rx.try_recv().unwrap().0, input::Msg::Move { x: 0.5, y: 0.5 });
+        route(&sh, &live, &mut f, true, r#"{"t":"text","text":"hé 👍"}"#.as_bytes());
+        assert_eq!(rx.try_recv().unwrap().0, input::Msg::Text { text: "hé 👍".into() });
         *sh.perms.lock().unwrap() = Perms { control: false, clipboard: false, files: false };
         route(&sh, &live, &mut f, true, br#"{"t":"move","x":0.5,"y":0.5}"#);
+        route(&sh, &live, &mut f, true, br#"{"t":"text","text":"hi"}"#);
         assert!(rx.try_recv().is_err());
         route(&sh, &live, &mut f, true, br#"{"t":"release_all"}"#);
         assert_eq!(rx.try_recv().unwrap().0, input::Msg::ReleaseAll);

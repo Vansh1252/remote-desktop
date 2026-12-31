@@ -1,12 +1,53 @@
-//! Windows-facing helpers outside capture and input: this PC's name, clipboard, pointer shape.
+//! What the engine asks the system besides capture and input: this PC's name, clipboard, pointer shape.
 
-/// This PC's name (COMPUTERNAME).
+use std::sync::{Mutex, PoisonError};
+
+use arboard::Clipboard;
+
+/// This PC's name.
 pub fn device_name() -> String {
-    std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or("This PC".into())
+    #[cfg(target_os = "linux")]
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|n| n.trim().to_owned());
+    #[cfg(not(target_os = "linux"))]
+    let name = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).ok();
+    name.filter(|n| !n.is_empty()).unwrap_or("This PC".into())
 }
+
+/// Runs `f` on the clipboard, which stays open: on Linux the program that copied hands the text out for as long
+/// as it can be pasted, so closing it would empty the clipboard.
+fn clipboard<T>(f: impl FnOnce(&mut Clipboard) -> Result<T, arboard::Error>) -> Result<T, arboard::Error> {
+    static OPEN: Mutex<Option<Clipboard>> = Mutex::new(None);
+    let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if open.is_none() {
+        *open = Some(Clipboard::new()?);
+    }
+    f(open.as_mut().expect("just opened"))
+}
+
+/// Types `text` by pasting: puts it on the clipboard, has `press` press Shift+Insert, and puts back what was there.
+/// Nobody else here sees the clipboard meanwhile, so the text isn't sent to the viewer as something copied.
+/// shortcut: only text is put back, an image that was copied is gone; keep the image too if people miss it.
+#[cfg(target_os = "linux")]
+pub(crate) fn paste<E: From<arboard::Error>>(text: &str, press: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+    use arboard::{LinuxClipboardKind::Primary, SetExtLinux};
+    /// For the desktop to pass a changed clipboard on, and for the app to fetch what it pastes.
+    const SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+    let mut pressed = Ok(());
+    clipboard(|c| {
+        let before = c.get_text().ok();
+        c.set_text(text)?;
+        c.set().clipboard(Primary).text(text)?; // what terminals paste with Shift+Insert
+        std::thread::sleep(SETTLE);
+        pressed = press();
+        std::thread::sleep(SETTLE);
+        if let Some(t) = before { c.set_text(t) } else { c.clear() }
+    })?;
+    pressed
+}
+
 /// Host clipboard text (None if empty of text).
 pub fn clipboard_text() -> Option<String> {
-    arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok()
+    clipboard(|c| c.get_text()).ok()
 }
 
 /// The clipboard's change counter, so pollers read the text only after it changed. None where the
@@ -60,10 +101,12 @@ pub fn cursor_shape() -> &'static str {
         }
         shapes.iter().find(|&&(h, _)| h != 0 && h == ci.hCursor as usize).map_or("default", |&(_, css)| css)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    return crate::linux::cursor_shape();
+    #[cfg(not(any(windows, target_os = "linux")))]
     "default"
 }
 
 pub fn set_clipboard_text(text: &str) -> Result<(), String> {
-    arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).map_err(|e| e.to_string())
+    clipboard(|c| c.set_text(text)).map_err(|e| e.to_string())
 }

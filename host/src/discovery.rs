@@ -1,6 +1,8 @@
 //! LAN discovery (PROTOCOL.md §2): a UDP probe broadcast, answered by every sharing host.
 
-use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs, UdpSocket};
+#[cfg(not(target_os = "linux"))]
+use std::net::ToSocketAddrs;
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -8,7 +10,9 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{DISCOVERY_PORT, MAX_NAME, Peer, Shared, clean, device_name};
+#[cfg(not(target_os = "linux"))]
+use crate::device_name;
+use crate::{DISCOVERY_PORT, MAX_NAME, Peer, Shared, clean};
 
 const PROBE: &[u8] = b"REMOTEDESK?";
 /// How often the responder checks whether the host stopped.
@@ -87,7 +91,34 @@ pub fn discover(timeout: Duration) -> Vec<Peer> {
     peers
 }
 
+/// Every IPv4 address of this PC (LAN, VPN, ...).
+#[cfg(target_os = "linux")]
+pub(crate) fn local_ipv4() -> Vec<Ipv4Addr> {
+    let mut ips = Vec::new();
+    let mut list = std::ptr::null_mut();
+    // SAFETY: `list` is valid to write to; it is only used if the call succeeded.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return ips;
+    }
+    let mut at = list;
+    // SAFETY: a list getifaddrs made, null-terminated and ours until freeifaddrs. An address is null or a
+    // sockaddr of the family it names, and an AF_INET one is a sockaddr_in (maybe not aligned as one).
+    unsafe {
+        while let Some(i) = at.as_ref() {
+            let up = i.ifa_flags & (libc::IFF_UP | libc::IFF_LOOPBACK) as u32 == libc::IFF_UP as u32;
+            if up && i.ifa_addr.as_ref().is_some_and(|a| i32::from(a.sa_family) == libc::AF_INET) {
+                let a = i.ifa_addr.cast::<libc::sockaddr_in>().read_unaligned();
+                ips.push(Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)));
+            }
+            at = i.ifa_next;
+        }
+        libc::freeifaddrs(list);
+    }
+    ips
+}
+
 /// Every IPv4 address of this PC (LAN, VPN, ...). Resolving our own hostname lists them without a crate.
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn local_ipv4() -> Vec<Ipv4Addr> {
     let mut ips: Vec<Ipv4Addr> = (device_name().as_str(), 0)
         .to_socket_addrs()

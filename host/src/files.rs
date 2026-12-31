@@ -55,11 +55,19 @@ pub(crate) fn file_done(id: u64, error: Option<&str>) -> Option<Value> {
     })
 }
 
+/// `name` in at most 240 bytes, its extension kept. Linux allows 255 bytes, not characters; the rest is for
+/// what `sanitize` and `create_unique` add.
+fn fit(name: &str) -> String {
+    let (stem, ext) = name.split_at(name.rfind('.').filter(|i| name.len() - i <= 20).unwrap_or(name.len()));
+    format!("{}{ext}", &stem[..stem.floor_char_boundary(240 - ext.len())])
+}
+
 /// A viewer-supplied file name made safe: last path component only, no characters Windows rejects,
 /// no reserved device names.
 pub(crate) fn sanitize(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
     let clean = clean(&base.replace(|c| r#"<>:"/\|?*"#.contains(c), ""), 200);
+    let clean = fit(&clean);
     let clean = clean.trim().trim_end_matches(['.', ' ']);
     if clean.is_empty() {
         return "file".into();
@@ -96,7 +104,17 @@ pub(crate) fn room_for(path: &Path, size: u64) -> bool {
         };
         ok == 0 || size <= free.saturating_sub(DISK_RESERVE)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(dir) = std::ffi::CString::new(path.parent().unwrap_or(path).as_os_str().as_bytes()) else { return true };
+        // SAFETY: all-zero is a valid statvfs.
+        let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir` is NUL-terminated and outlives the call; `s` is valid to write to.
+        let ok = unsafe { libc::statvfs(dir.as_ptr(), &mut s) } == 0;
+        !ok || size <= (s.f_bavail as u64).saturating_mul(s.f_frsize as u64).saturating_sub(DISK_RESERVE)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (path, size);
         true
@@ -188,6 +206,8 @@ mod tests {
     fn hostile_names_stay_plain_files_in_dir() {
         let dir = std::env::temp_dir().join(format!("rd-hostile-{}", rand::random::<u32>()));
         let long = "é".repeat(300);
+        let long_pdf = "日".repeat(195) + ".pdf";
+        assert!(sanitize(&long_pdf).ends_with("日.pdf"));
         let names = [
             "",
             ".",
@@ -223,6 +243,7 @@ mod tests {
             "\u{0}",
             "\u{202E}",
             &long,
+            &long_pdf,
             "日本語.txt",
             "😀😀😀.png",
         ];

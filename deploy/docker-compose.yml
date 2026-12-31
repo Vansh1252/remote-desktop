@@ -25,10 +25,13 @@ services:
     security_opt: [no-new-privileges:true]
 
   caddy:
-    image: caddy:2@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
+    # Caddy plus the web app (apps/desktop, for phones and other browsers).
+    build:
+      context: ..
+      dockerfile: deploy/web.Dockerfile
     restart: unless-stopped
     logging: *logging
-    # Gets a Let's Encrypt cert for DOMAIN and proxies HTTP + WebSocket (config: ./Caddyfile).
+    # Gets a Let's Encrypt cert for DOMAIN, serves the web app and proxies the rest to `server` (config: ./Caddyfile).
     environment:
       DOMAIN: ${DOMAIN:?set DOMAIN in .env}
     ports:

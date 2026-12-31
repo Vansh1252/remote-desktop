@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { shareLink, type HostStatus, type Online } from '../../lib/api';
+import { inApp, shareLink, type HostStatus, type Online } from '../../lib/api';
 import { fmtId } from '../remote-session/rtc';
 import { ConnectForm } from '../remote-session/Connect';
 import type { Settings } from '../../lib/settings';
@@ -41,14 +41,16 @@ export default function Home({ status, engineErr, settings, name, onToggle, conn
 
   return (
     <div className="page">
-      <section className={`hero${on ? ' is-on' : ''}`} aria-labelledby="dev-title">
+      {inApp && <section className={`hero${on ? ' is-on' : ''}`} aria-labelledby="dev-title">
         <div className="hero-top">
           <span className="beacon" aria-hidden="true"><Icon name="monitor" size={22} /></span>
           <div className="hero-title">
             <h1 id="dev-title">{name}</h1>
             <p className="muted">{on
               ? 'Sharing. Anyone with the session code can ask to connect.'
-              : 'Not sharing. Turn on sharing to let someone connect to this PC.'}</p>
+              : busy && /Linux/.test(navigator.userAgent)
+                ? 'If your desktop asks: choose the screen, turn on “Allow Remote Interaction”, then Share.'
+                : 'Not sharing. Turn on sharing to let someone connect to this PC.'}</p>
           </div>
           <label className="hero-switch">
             <span>{busy ? (on ? 'Stopping…' : 'Starting…') : on ? 'Sharing on' : 'Sharing off'}</span>
@@ -95,9 +97,16 @@ export default function Home({ status, engineErr, settings, name, onToggle, conn
           <button className="link" onClick={goSettings}>Change</button>
         </div>
         {engineErr && <p className="error" role="alert">The sharing service isn't responding: {engineErr}</p>}
-      </section>
+      </section>}
 
       {mine}
+      {!inApp && !mine && (
+        <section className="card" aria-labelledby="in-title">
+          <div className="card-head"><h2 id="in-title">Your PCs</h2></div>
+          <p className="muted">Log in with the account you use on your PCs to see them here and connect without a code.</p>
+          <div><button className="btn" onClick={goSettings}>Log in</button></div>
+        </section>
+      )}
 
       <section className="card" aria-labelledby="qc-title">
         <div className="card-head"><h2 id="qc-title">Connect to another PC</h2></div>

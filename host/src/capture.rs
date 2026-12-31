@@ -7,16 +7,16 @@ use openh264::encoder::{BitRate, Complexity, Encoder, EncoderConfig, FrameRate, 
 use openh264::formats::{RgbaSliceU8, YUVBuffer};
 use openh264_sys2::{ENCODER_OPTION_BITRATE, SBitrateInfo, SPATIAL_LAYER_ALL};
 use serde::Serialize;
-use xcap::{FrameBufferPool, Monitor};
 
 use crate::input::Rect;
+#[cfg(target_os = "linux")]
+use crate::linux::Screen;
+#[cfg(not(target_os = "linux"))]
+use desktop::Screen;
 
 /// Timed IDR on top of the ones the viewer asks for (`want_idr`): a decoder that lost a frame
 /// without asking still recovers within this.
 const KEYFRAME_EVERY: Duration = Duration::from_secs(2);
-/// RGBA frame buffers cycling between xcap and the encoder: the recorder's queue (1), the one being
-/// captured and the one being encoded.
-const FRAME_BUFFERS: usize = 3;
 /// How often to check `stop` and the switches while the screen is static.
 const FRAME_WAIT: Duration = Duration::from_millis(100);
 /// How often `stream` logs where each frame's time goes (docs/ARCHITECTURE.md §3.14 says how to read them).
@@ -108,21 +108,103 @@ pub struct MonitorInfo {
     pub primary: bool,
 }
 
-/// Every monitor, in `Monitor::all()` order (the index is what the viewer's `monitor` message uses).
+/// A picture of the captured monitor: `w` x `h` x 4 bytes. The fourth byte of a pixel means nothing.
+pub(crate) struct Frame {
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Every monitor; the index is what the viewer's `monitor` message uses.
 /// ponytail: index into an enumeration that can reorder on hot-plug; key by device name if that bites.
 pub fn monitors() -> Vec<MonitorInfo> {
-    Monitor::all()
-        .unwrap_or_default()
-        .iter()
-        .enumerate()
-        .map(|(i, m)| MonitorInfo {
-            i,
-            name: m.friendly_name().ok().filter(|n| !n.is_empty()).unwrap_or(format!("Display {}", i + 1)),
-            w: m.width().unwrap_or(0),
-            h: m.height().unwrap_or(0),
-            primary: m.is_primary().unwrap_or(false),
-        })
-        .collect()
+    #[cfg(target_os = "linux")]
+    return crate::linux::monitors();
+    #[cfg(not(target_os = "linux"))]
+    desktop::monitors()
+}
+
+/// Screen capture on Windows (Linux: linux.rs, with the same `Screen`).
+#[cfg(not(target_os = "linux"))]
+mod desktop {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+
+    use xcap::{FrameBufferPool, FrameReceiver, Monitor, VideoRecorder};
+
+    use super::{Frame, MonitorInfo};
+    use crate::input::Rect;
+
+    /// RGBA frame buffers cycling between xcap and the encoder: the recorder's queue (1), the one being
+    /// captured and the one being encoded.
+    const FRAME_BUFFERS: usize = 3;
+
+    pub(super) fn monitors() -> Vec<MonitorInfo> {
+        Monitor::all()
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .map(|(i, m)| MonitorInfo {
+                i,
+                name: m.friendly_name().ok().filter(|n| !n.is_empty()).unwrap_or(format!("Display {}", i + 1)),
+                w: m.width().unwrap_or(0),
+                h: m.height().unwrap_or(0),
+                primary: m.is_primary().unwrap_or(false),
+            })
+            .collect()
+    }
+
+    /// One monitor being captured.
+    pub(super) struct Screen {
+        recorder: VideoRecorder,
+        frames: FrameReceiver,
+        /// Frames are 8 MB (1080p) to 33 MB (4K): reuse their buffers instead of allocating per frame.
+        pool: FrameBufferPool,
+    }
+
+    impl Screen {
+        /// Starts capturing monitor `mi`, or the first one if there is none by that number, at up to `fps`.
+        pub(super) fn open(mi: usize, fps: u32) -> Result<(Screen, Rect, Frame), String> {
+            Self::start(mi, fps).map_err(|e| e.to_string())
+        }
+
+        fn start(mi: usize, fps: u32) -> Result<(Screen, Rect, Frame), Box<dyn std::error::Error>> {
+            let all = Monitor::all()?;
+            let m = all.get(mi).or(all.first()).ok_or("no monitor")?;
+            let rect = Rect { x: m.x()?, y: m.y()?, w: m.width()? as i32, h: m.height()? as i32 };
+            // DXGI desktop duplication: frames arrive only when the screen changes, capped at `fps`,
+            // channel holds 1 frame so a slow encoder always gets the newest one (no latency build-up).
+            // ponytail: still a GPU->CPU RGBA copy per frame; zero-copy needs a GPU encoder (NVENC/QSV/MF).
+            let pool = FrameBufferPool::new(FRAME_BUFFERS);
+            let opts = xcap::VideoRecorderOptions::default().fps(fps).buffer_pool(pool.clone());
+            let (recorder, frames) = m.video_recorder_with_options(opts)?;
+            recorder.start()?;
+            let screen = Screen { recorder, frames, pool };
+            // Seed with one screenshot: DXGI may deliver nothing while the screen is static.
+            let img = m.capture_image()?;
+            Ok((screen, rect, Frame { w: img.width(), h: img.height(), rgba: img.into_raw() }))
+        }
+
+        /// Waits up to `wait` for the picture to change; true if `frame` now holds a new one.
+        pub(super) fn next(&mut self, frame: &mut Frame, wait: Duration) -> Result<bool, String> {
+            match self.frames.recv_timeout(wait) {
+                Ok(f) if !f.raw.is_empty() => {
+                    self.pool.recycle(std::mem::replace(&mut frame.rgba, f.raw));
+                    (frame.w, frame.h) = (f.width, f.height);
+                    Ok(true)
+                }
+                Ok(_) => Ok(false), // HDR-only frame; SDR desktops never hit this
+                Err(RecvTimeoutError::Timeout) => Ok(false),
+                Err(e) => Err(format!("capture: {e}")),
+            }
+        }
+    }
+
+    impl Drop for Screen {
+        fn drop(&mut self) {
+            _ = self.recorder.stop();
+        }
+    }
 }
 
 pub fn primary_index() -> usize {
@@ -144,30 +226,13 @@ pub fn stream(
     net_bps: &AtomicU32,
     mut send: impl FnMut(Vec<u8>, Instant),
 ) -> Result<(), String> {
-    // Frames are 8 MB (1080p) to 33 MB (4K): reuse their buffers instead of allocating per frame.
-    let pool = FrameBufferPool::new(FRAME_BUFFERS);
     let mut cropped = Vec::new(); // odd-sized monitors: the even-sized part of the frame
     let (mut t, mut t_since) = (Timing::default(), Instant::now());
     while !stop.load(Ordering::Relaxed) {
         let (mi, qi) = (monitor.load(Ordering::Relaxed), quality.load(Ordering::Relaxed));
         let (_, bps, fps) = QUALITIES[qi.min(QUALITIES.len() - 1)];
-        let all = Monitor::all().map_err(|e| e.to_string())?;
-        let m = all.get(mi).or(all.first()).ok_or("no monitor")?;
-        let r =
-            (|| Ok::<_, xcap::XCapError>(Rect { x: m.x()?, y: m.y()?, w: m.width()? as i32, h: m.height()? as i32 }))();
-        *rect.lock().unwrap() = r.map_err(|e| e.to_string())?;
-
-        // DXGI desktop duplication: frames arrive only when the screen changes, capped at `fps`,
-        // channel holds 1 frame so a slow encoder always gets the newest one (no latency build-up).
-        // ponytail: still a GPU->CPU RGBA copy per frame; zero-copy needs a GPU encoder (NVENC/QSV/MF).
-        let (recorder, frames) = m
-            .video_recorder_with_options(xcap::VideoRecorderOptions::default().fps(fps).buffer_pool(pool.clone()))
-            .map_err(|e| e.to_string())?;
-        recorder.start().map_err(|e| e.to_string())?;
-
-        // Seed with one screenshot: DXGI may deliver nothing while the screen is static.
-        let img = m.capture_image().map_err(|e| e.to_string())?;
-        let (mut w, mut h, mut rgba) = (img.width(), img.height(), img.into_raw());
+        let (mut screen, r, mut frame) = Screen::open(mi, fps)?;
+        *rect.lock().unwrap() = r;
 
         // Encoders start at the preset's bitrate, their ceiling (openh264 caps later raises at
         // the initial one), and `rate` then follows the network.
@@ -176,22 +241,14 @@ pub fn stream(
         let mut yuv = YUVBuffer::new(0, 0); // sized with the encoder, on the first frame
         let mut dims = (0, 0);
         let mut last_idr = Instant::now();
-        let mut fresh = true; // `rgba` holds a frame not yet encoded
+        let mut fresh = true; // `frame` holds a picture not yet encoded
 
         while !stop.load(Ordering::Relaxed)
             && monitor.load(Ordering::Relaxed) == mi
             && quality.load(Ordering::Relaxed) == qi
         {
             if !fresh {
-                match frames.recv_timeout(FRAME_WAIT) {
-                    Ok(f) if !f.raw.is_empty() => {
-                        pool.recycle(std::mem::replace(&mut rgba, f.raw));
-                        (w, h, fresh) = (f.width, f.height, true);
-                    }
-                    Ok(_) => continue, // HDR-only frame; SDR desktops never hit this
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(e) => return Err(format!("capture: {e}")),
-                }
+                fresh = screen.next(&mut frame, FRAME_WAIT)?;
             }
             // swap first: a request must be used up even when the timer is due anyway.
             let keyframe_due = want_idr.swap(false, Ordering::Relaxed) || last_idr.elapsed() >= KEYFRAME_EVERY;
@@ -200,6 +257,7 @@ pub fn stream(
             }
             fresh = false;
 
+            let Frame { w, h, ref rgba } = frame;
             let (ew, eh) = (w & !1, h & !1); // H.264 needs even dimensions
             if (ew, eh) != dims {
                 // Fresh encoder rather than openh264's in-place reinit, which can't grow past the initial size.
@@ -249,7 +307,6 @@ pub fn stream(
                 (t, t_since) = (Timing::default(), Instant::now());
             }
         }
-        _ = recorder.stop();
     }
     Ok(())
 }

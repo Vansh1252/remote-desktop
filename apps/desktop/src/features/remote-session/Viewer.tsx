@@ -1,5 +1,5 @@
 import { useEffect, useEffectEvent, useRef, useState, type DragEvent } from 'react';
-import { APPROVAL_S, clipboardRead, clipboardWrite, errText, fitsMsg, openFolder, QUALITIES, saveScreenshot, type Perms, type Quality } from '../../lib/api';
+import { APPROVAL_S, clipboardRead, clipboardWrite, errText, fitsMsg, inApp, openFolder, QUALITIES, saveScreenshot, type Perms, type Quality } from '../../lib/api';
 import { fmtDuration, useNow, type ToastFn } from '../../lib/utils';
 import { ChatPanel, Icon } from '../../components/ui';
 import {
@@ -9,6 +9,8 @@ import {
 import { Menu, Option } from './Menu';
 import { useChat } from './Chat';
 import { FilesPanel, useFiles } from './Files';
+import { Keyboard } from './Keyboard';
+import { NO_ZOOM, zoomBy, type Point } from './touch';
 import './Viewer.css';
 
 type Kb = { lock?: () => Promise<void>; unlock?: () => void };
@@ -27,6 +29,15 @@ const COMBOS = [
   { label: 'Close window', hint: 'Alt+F4', keys: ['AltLeft', 'F4'] },
   { label: 'Screenshot on the other PC', hint: 'PrtSc', keys: ['PrintScreen'] },
 ];
+// A phone's keyboard has none of these.
+const TOUCH_KEYS = [
+  { label: 'Escape', hint: 'Esc', keys: ['Escape'] },
+  { label: 'Next field', hint: 'Tab', keys: ['Tab'] },
+  { label: 'Copy', hint: 'Ctrl+C', keys: ['ControlLeft', 'KeyC'] },
+  { label: 'Paste', hint: 'Ctrl+V', keys: ['ControlLeft', 'KeyV'] },
+  { label: 'Undo', hint: 'Ctrl+Z', keys: ['ControlLeft', 'KeyZ'] },
+];
+const touchScreen = matchMedia('(pointer: coarse)').matches;
 const PERM_NAME: Record<keyof Perms, string> = { control: 'remote control', clipboard: 'clipboard sync', files: 'file transfer' };
 const qualityLabel = (q: Quality) => QUALITIES.find(x => x.q === q)?.label ?? q;
 
@@ -73,8 +84,10 @@ export default function Viewer(props: {
   const [retry, setRetry] = useState(0); // attempt number of a scheduled auto-reconnect, 0 = none
   const [dropping, setDropping] = useState(false);
   const [flash, setFlash] = useState(0);
+  const [typing, setTyping] = useState(false); // the phone's keyboard is up
   const [unread, setUnread] = useState(0); // chat messages that arrived while the panel was closed
 
+  const keyboard = useRef<HTMLTextAreaElement>(null), zoom = useRef(NO_ZOOM);
   const cur = useRef<{ x: number; y: number; v: boolean } | null>(null), dragDepth = useRef(0);
   const resume = useRef<string | null>(null), lossStreak = useRef(0);
   // Clipboard echo guard: the last host text we wrote locally, and a counter that marks reads it raced with.
@@ -87,6 +100,15 @@ export default function Viewer(props: {
     const p = c?.v ? fromNorm(c.x, c.y, scr.clientWidth, scr.clientHeight, v.videoWidth, v.videoHeight) : null;
     el.style.visibility = p ? 'visible' : 'hidden';
     if (p) el.style.transform = `translate(${p.x}px, ${p.y}px)`;
+  };
+
+  // Two fingers zoom the picture (touch.ts). Set directly like the cursor: it follows the fingers, no render needed.
+  const pinch = (from: Point, to: Point, factor: number) => {
+    const el = screen.current, box = stage.current?.getBoundingClientRect();
+    if (!el || !box) return;
+    const at = (p: Point) => ({ x: p.x - box.left, y: p.y - box.top });
+    const z = zoom.current = zoomBy(zoom.current, at(from), at(to), factor, el.clientWidth, el.clientHeight);
+    el.style.transform = z.s > 1 ? `translate(${z.x}px, ${z.y}px) scale(${z.s})` : '';
   };
 
   // ---- derived permissions ----
@@ -167,6 +189,7 @@ export default function Viewer(props: {
       to: byId ? { kind: 'id', id: address, server } : { kind: 'lan', address },
       onState: (p, f) => onPhase(p, f, s),
       onStats: st => onStats(st, s),
+      onPinch: pinch,
     });
     const off = s.onMessage(m => onHostMsg(m, s));
     if (!document.activeElement || document.activeElement === document.body) stage.current!.focus(); // don't steal focus from chat on reconnect
@@ -203,7 +226,7 @@ export default function Viewer(props: {
   // Read only while this window has focus, so the host gets what you copied to paste there (the latest copy,
   // when you come back), not a live feed of everything you copy in other apps while the session sits open.
   useEffect(() => {
-    if (!clipOn || !session) return;
+    if (!clipOn || !session || !inApp) return; // a browser asks the user on every read: see pasteHere
     let stop = false, busy = false, since: number | null = null; // null: the first read is the baseline, never pushed
     const same = (a: string, b: string) => a.replace(/\r\n/g, '\n') === b.replace(/\r\n/g, '\n');
     const tick = async () => {
@@ -227,12 +250,26 @@ export default function Viewer(props: {
     return () => { stop = true; clearInterval(id); };
   }, [clipOn, session, toast]);
 
+  // In a browser: send what this device copied and paste it there. Only from a click, or the browser refuses.
+  const pasteHere = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text) return toast({ text: 'Nothing to paste', detail: 'Copy some text on this device first.' });
+      const m = { t: 'clip', text };
+      if (!fitsMsg(m)) return toast({ text: 'Not pasted', detail: 'The copied text is too large to send.', tone: 'error' });
+      lastClip.current = text;
+      session?.send(m);
+      session?.keys(['ControlLeft', 'KeyV']);
+    } catch { toast({ text: "Couldn't read this device's clipboard", detail: 'Allow it when the browser asks.', tone: 'error' }); }
+  };
+
   // ---- video geometry ----
   useEffect(() => {
     const v = video.current!;
     const onResize = () => { setVsize({ w: v.videoWidth, h: v.videoHeight }); placeCursor(); };
     v.addEventListener('resize', onResize);
-    const ro = new ResizeObserver(placeCursor);
+    // A turned phone: the same zoom, back within the new edges.
+    const ro = new ResizeObserver(() => { placeCursor(); pinch({ x: 0, y: 0 }, { x: 0, y: 0 }, 1); });
     ro.observe(screen.current!);
     return () => { v.removeEventListener('resize', onResize); ro.disconnect(); };
   }, []);
@@ -257,6 +294,11 @@ export default function Viewer(props: {
       stage.current?.focus();
       await kb?.lock?.();
     } catch (err) { console.warn('fullscreen/keyboard lock:', err); }
+  };
+
+  const toggleKeyboard = () => {
+    if (typing) keyboard.current?.blur();
+    else keyboard.current?.focus({ preventScroll: true }); // in the click itself: iOS only opens the keyboard then
   };
 
   // ---- menus: one open at a time; outside click / Escape closes ----
@@ -290,7 +332,7 @@ export default function Viewer(props: {
       const png = await new Promise<Blob | null>(res => c.toBlob(res, 'image/png'));
       if (!png) throw new Error('The frame could not be encoded.');
       const path = await saveScreenshot(new Uint8Array(await png.arrayBuffer()));
-      toast({ text: 'Screenshot saved', detail: path, action: { label: 'Open folder', run: () => { openFolder('screenshots').catch(e => toast({ text: errText(e), tone: 'error' })); } } });
+      toast({ text: 'Screenshot saved', detail: path, action: inApp ? { label: 'Open folder', run: () => { openFolder('screenshots').catch(e => toast({ text: errText(e), tone: 'error' })); } } : undefined });
     } catch (e) { toast({ text: "Couldn't save the screenshot", detail: errText(e), tone: 'error' }); }
   };
 
@@ -322,13 +364,13 @@ export default function Viewer(props: {
   const failText = (f: Failure | null): [string, string] => {
     switch (f?.kind) {
       case 'auth': return account
-        ? ['Not signed in to your account', `${label} isn't signed in to your account anymore, or this PC was locked out of it. Log in again, or connect with its session code.`]
+        ? ['Not signed in to your account', `${label} isn't signed in to your account anymore, or this device was locked out of it. Log in again, or connect with its session code.`]
         : ['Wrong code or password', `Check the session code or password for ${label}. A session code works once: ${label} shows a new one after each session. Both PCs need the same RemoteDesk version.`];
       case 'intercepted': return ['Connection not trusted', `The reply didn't prove it came from ${label}: something between the two PCs may be intercepting it, or ${label} runs an older RemoteDesk. Not connected.`];
       case 'declined': return [`${label} didn't accept`, `The request was declined, or nobody answered within ${APPROVAL_S} seconds.`];
-      case 'locked': return ['Too many wrong attempts', `${label} is blocking new attempts from this PC for a minute. Try again after that.`];
+      case 'locked': return ['Too many wrong attempts', `${label} is blocking new attempts from this device for a minute. Try again after that.`];
       case 'unreachable': return byId
-        ? ["Can't reach the connection server", `Check this PC's internet connection and the server set in Settings (${server}).`]
+        ? ["Can't reach the connection server", inApp ? `Check this PC's internet connection and the server set in Settings (${server}).` : "Check this device's internet connection."]
         : [`Can't reach ${label}`, `Make sure it's sharing and on the same network as this PC (${address}).`];
       case 'offline': return ["That device isn't online", `Make sure ${label} is sharing and connected to the internet, and check the ID.`];
       case 'timeout': return [`${label} didn't answer`, 'It is registered but sent no reply in time. Try again.'];
@@ -357,7 +399,7 @@ export default function Viewer(props: {
         <span className="rv-spinner" aria-hidden="true" />
         <p className="rv-cover-title">{phase === 'waiting' ? `Waiting for ${label} to accept…` : `Connecting to ${label}…`}</p>
         <p className="rv-cover-body">{phase === 'waiting'
-          ? `They see a request from ${myName || 'this PC'}. It expires after ${APPROVAL_S} seconds.`
+          ? `They see a request from ${myName || 'this device'}. It expires after ${APPROVAL_S} seconds.`
           : fmtId(address)}</p>
         <div className="rv-cover-actions"><button type="button" className="rv-btn" onClick={onExit}>Cancel</button></div>
       </div>
@@ -406,8 +448,12 @@ export default function Viewer(props: {
               ))
               : <p className="rv-note">{hello ? 'Only one display is available.' : live ? OLD : 'Not connected.'}</p>}
             <h3 className="rv-pop-head">Size</h3>
-            <Option on={scale === 'fit'} label="Fit to window" onPick={() => pick(() => setScale('fit'))} />
-            <Option on={scale === 'original'} label="Original size" hint="1:1 pixels, scroll to pan" onPick={() => pick(() => setScale('original'))} />
+            {touchScreen ? <p className="rv-note">Pinch to zoom. Tap to click, hold to right-click, drag with two fingers to scroll.</p> : (
+              <>
+                <Option on={scale === 'fit'} label="Fit to window" onPick={() => pick(() => setScale('fit'))} />
+                <Option on={scale === 'original'} label="Original size" hint="1:1 pixels, scroll to pan" onPick={() => pick(() => setScale('original'))} />
+              </>
+            )}
           </Menu>
 
           <Menu id="quality" open={open} setOpen={setOpen} icon="gauge" label="Quality" value={qLabel} title={`Quality: ${qLabel}`}>
@@ -426,8 +472,20 @@ export default function Viewer(props: {
             {!controlAllowed && <p className="rv-note">{label} has turned off remote control. You can still watch.</p>}
           </Menu>
 
+          {touchScreen && (
+            <button type="button" className={`rv-tool${typing ? ' is-open' : ''}`} aria-pressed={typing} disabled={!controlling || !live || !hello?.text}
+              onMouseDown={e => e.preventDefault()} onClick={toggleKeyboard} title={hello && !hello.text ? OLD : 'Type on the other PC'} aria-label="Keyboard">
+              <Icon name="type" /><span className="rv-tool-label">Type</span>
+            </button>
+          )}
+
           <Menu id="keys" open={open} setOpen={setOpen} icon="keyboard" label="Keys">
-            {COMBOS.map(c => (
+            {!inApp && (
+              <button type="button" className="rv-opt" disabled={!controlling || !!clipReason} onClick={() => { setOpen(null); void pasteHere(); }}>
+                <span className="rv-opt-text"><span>Paste from this device</span></span>
+              </button>
+            )}
+            {(touchScreen ? [...TOUCH_KEYS, ...COMBOS] : COMBOS).map(c => (
               <button key={c.hint} type="button" className="rv-opt" disabled={!controlling || !live} onClick={() => pick(() => session?.keys(c.keys))}>
                 <span className="rv-opt-text"><span>{c.label}</span></span>
                 <kbd>{c.hint}</kbd>
@@ -440,7 +498,8 @@ export default function Viewer(props: {
 
           <button type="button" className={`rv-tool${clipOn ? ' is-on' : ''}`} aria-pressed={clipSync && !clipReason}
             disabled={!!clipReason} onClick={() => setClipSync(v => !v)}
-            title={clipReason ?? (clipSync ? 'Clipboard sync is on. Copied text moves both ways.' : 'Clipboard sync is off')}>
+            title={clipReason ?? (!clipSync ? 'Clipboard sync is off' : inApp ? 'Clipboard sync is on. Copied text moves both ways.'
+              : 'Text copied on the other PC is copied here too. For the other way, see Keys.')}>
             <Icon name="clipboard" /><span className="rv-tool-label">Clipboard</span>
           </button>
 
@@ -486,9 +545,11 @@ export default function Viewer(props: {
               <Icon name="pin" />
             </button>
           )}
-          <button type="button" className="rv-tool rv-tool-icon" onClick={toggleFullscreen} title={fs ? 'Exit fullscreen' : 'Fullscreen'}>
-            <Icon name={fs ? 'shrink' : 'expand'} />
-          </button>
+          {document.fullscreenEnabled && ( // not on iPhones
+            <button type="button" className="rv-tool rv-tool-icon" onClick={toggleFullscreen} title={fs ? 'Exit fullscreen' : 'Fullscreen'}>
+              <Icon name={fs ? 'shrink' : 'expand'} />
+            </button>
+          )}
           <button type="button" className="rv-tool rv-tool-icon" onClick={reconnect} title="Reconnect">
             <Icon name="refresh" />
           </button>
@@ -501,7 +562,9 @@ export default function Viewer(props: {
 
       <div className="rv-body" {...drop}>
         <div className="rv-view">
-          <div className={`rv-stage${scale === 'original' ? ' is-original' : ''}`} ref={stage} tabIndex={0} aria-label={`Screen of ${label}`}>
+          {touchScreen && <Keyboard ref={keyboard} session={session} onOpen={setTyping} />}
+          <div className={`rv-stage${scale === 'original' ? ' is-original' : ''}`} ref={stage} tabIndex={0} aria-label={`Screen of ${label}`}
+            onPointerDown={e => { if (fs && e.pointerType === 'touch') setBarShown(false); }}>
             <div className={`rv-screen${controlling ? ' is-control' : ''}`} ref={screen}
               style={scale === 'original' && vsize.w ? { width: vsize.w / devicePixelRatio, height: vsize.h / devicePixelRatio } : undefined}>
               <video ref={video} autoPlay muted playsInline />

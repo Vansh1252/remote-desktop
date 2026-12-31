@@ -6,7 +6,7 @@ host anywhere by its 9-digit ID. `deploy/docker-compose.yml` runs three containe
 | Service | What it does |
 |---|---|
 | `server` | Node app: device IDs, offer/answer relay, TURN credentials. Not exposed directly. |
-| `caddy` | HTTPS on 443 with an automatic Let's Encrypt cert, reverse proxy to `server`. |
+| `caddy` | HTTPS on 443 with an automatic Let's Encrypt cert, the web app for phones and other browsers, reverse proxy to `server`. |
 | `coturn` | STUN/TURN relay for viewers and hosts that can't connect directly. |
 
 ## 1. DNS
@@ -103,6 +103,11 @@ If `/ice` returns only the STUN entry, `TURN_SECRET` isn't reaching the `server`
 In RemoteDesk's settings, set **Connection server** to `https://connect.example.com` (no trailing
 path). The host then shows its 9-digit ID, and a viewer anywhere can connect with that ID plus the
 session code or password.
+
+**Phones, tablets, Linux and Mac:** open `https://connect.example.com` in the browser. That's the web app
+(`deploy/web.Dockerfile` builds it from `apps/desktop`, so it always matches the version you deployed). It views and controls
+PCs by ID, or without a code once you log in to your account there. It runs whatever this server sends, so anyone who can
+change files on the VPS could steal what's typed into it: keep the VPS updated and its logins few.
 
 ## Operations
 

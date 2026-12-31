@@ -54,10 +54,17 @@ fn main() {
                 if passwords_paused { " (passwords paused)" } else { "" }
             )
         }
-        // Never: require_approval is off, and only an embedder emits Stopped.
-        HostEvent::Request { .. } | HostEvent::RequestClosed | HostEvent::Stopped => {}
+        HostEvent::Stopped => {
+            println!(">>> your desktop ended screen sharing (its Stop button, or the screen was locked)");
+            std::process::exit(0);
+        }
+        // Never: require_approval is off.
+        HostEvent::Request { .. } | HostEvent::RequestClosed => {}
     })
-    .unwrap_or_else(|e| panic!("{e}"));
+    .unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1)
+    });
     println!("Host ready. On the controller PC open the link for the network it shares with this PC:\n");
     for ip in &host.addresses {
         println!("  http://{ip}:{}/#token={}", host.port, host.token());

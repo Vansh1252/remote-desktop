@@ -8,7 +8,7 @@ automated test. [ARCHITECTURE.md](ARCHITECTURE.md) explains why the code behaves
 ## 1. Automated suites
 
 Run all of these before you commit. They take a few minutes in total. `pnpm lint` is the slow one.
-CI (`.github/workflows/ci.yml`, on a Windows runner because the engine is Windows-only) runs the
+CI (`.github/workflows/ci.yml`) runs the Rust checks on Linux too, under a virtual X screen. On Windows it runs the
 same list on every push to `main` and every pull request: the server tests; the app's lint, `tsc`,
 both test files and build; then the Rust checks in §1.3 (format, clippy with warnings as errors,
 tests). A red CI run means one of these failed locally too; run that one to see why.
@@ -108,6 +108,7 @@ pnpm install
 pnpm build                                         # tsc (type check) + vite build
 pnpm lint                                          # eslint --max-warnings 0 src
 node --experimental-strip-types src/features/remote-session/rtc.test.ts      # prints "rtc.test: ok"
+node --experimental-strip-types src/features/remote-session/touch.test.ts    # prints "touch.test: ok" (gestures, zoom, phone typing)
 node --experimental-strip-types src/features/authentication/account.test.ts  # prints "account.test: ok" (starts ../../server, ~5 s)
 ```
 
@@ -212,16 +213,19 @@ test the decision and not just the arithmetic.
 | `relay.rs` | `another_id_is_refused` | A server that answers with another ID than the saved one: not online, the saved identity stays |
 | `relay.rs` | `ice_mapping` | `urls` as a string or an array; TURN without credentials, non-ICE URLs and junk are dropped |
 | `relay.rs` | `relay_registers_and_answers` | Against a stand-in WebSocket server: `register` with null/null, `registered` saves the identity and goes `online`; a wrong-proof offer answers 401 and a bad-IP offer answers 400, each with its `sid` |
-| `vault.rs` | `seal_round_trip` | DPAPI: a sealed password doesn't contain it, seals differently each time, unseals back; plain text passes through; damaged or tampered blobs are refused |
+| `vault.rs` | `seal_round_trip` | DPAPI, or the key file on Linux: a sealed password doesn't contain it, seals differently each time, unseals back; plain text passes through; damaged or tampered blobs are refused |
 | `files.rs` | `filenames` | Path traversal, Windows-illegal characters, reserved names (also `COM¹`), dots and spaces, control and bidi characters; `create_unique` gives `a (1).txt`, `a (2).txt`, and `.env (1)`; `.lnk`/`.url`/`desktop.ini` get `.txt`; the Mark-of-the-Web stream; the 1 GiB free-space rule |
-| `files.rs` | `hostile_names_stay_plain_files_in_dir` | ~36 hostile names (`../x`, `C:\Windows\x.dll`, `\\?\C:\x`, `CON`, `a::$DATA`, RLO, 300×`é`…) each end up as a plain file directly in the target folder |
+| `files.rs` | `hostile_names_stay_plain_files_in_dir` | ~36 hostile names (`../x`, `C:\Windows\x.dll`, `\\?\C:\x`, `CON`, `a::$DATA`, RLO, 300×`é`…) each end up as a plain file directly in the target folder; a long name keeps its extension (Linux allows 255 bytes, not characters) |
 | `discovery.rs` | `discovery_reply` | Parses a reply; rejects the probe itself and an out-of-range port |
 | `discovery.rs` | `responder_answers_only_lan_probes_and_rate_limits` | Probes from internet addresses get nothing (no UDP reflection); at most 20 replies a second |
 | `capture.rs` | `first_frame_is_annexb_idr_with_baseline_sps` | First encoded frame is Annex-B, contains an IDR, and its SPS is constrained baseline |
 | `capture.rs` | `set_bitrate_shrinks_output_mid_stream` | Lowering a running encoder from 6 Mbps to 300 kbps shrinks scrolling-pattern frames over 3× |
 | `capture.rs` | `bwe_backs_off_on_loss` | Loss over 10 % backs off in proportion, 2–10 % holds, under 2 % climbs 8 %; never below `MIN_BPS` or above the preset |
-| `input.rs` | `mapping_and_math` | Scan-code and virtual-key mapping, unknown codes, `to_px` clamping and NaN, message parsing, fractional wheel notches to `WHEEL_DELTA` units (clamped, NaN → 0) |
+| `input.rs` | `mapping_and_math` | Scan-code and virtual-key mapping, unknown codes, `to_px` clamping and NaN, message parsing, fractional wheel notches to `WHEEL_DELTA` units (clamped, NaN → 0) and, for Linux, saved up into whole ones; the Linux keycode of every key |
+| `x11.rs` (Linux) | `xwayland_positions` | Xwayland's pointer position counts only where the pointer really is, at any scaling |
+| `portal.rs` (Linux) | `copies_padded_bgr_lines` | PipeWire pictures with padded lines and BGR colours become RGBA; one that doesn't fit its buffer is refused |
 | `input.rs` | `own_windows` | Our own window and a child inside it count as ours; the desktop doesn't |
+| `channel.rs` | `routing_survives_bad_input` | Also typed text: passed on only while control is allowed, refused over `MAX_TEXT` |
 
 Not covered by unit tests: `handle_offer` end to end (approval wait, 403 on a second pending
 request), `stream_session` (replacement, kick, token consume on connect), `poll_host` against a real
@@ -244,6 +248,15 @@ After changing either side, compare:
 ---
 
 ## 2. Manual test checklist
+
+On a Linux host, go through §2.1–2.5 once on Wayland and once on Xorg (the gear on the login screen). Extra on Wayland:
+
+| Steps | Expected |
+|---|---|
+| Turn on sharing the first time | The desktop's own window asks. Cancel: "You didn't allow screen sharing…". Share with "Allow Remote Interaction" off: an error says to turn it on, and the next start asks again. With it on: sharing starts, and later starts don't ask. |
+| Viewer types `é`, `€`, `日本` from a phone | They appear in the app on the host; the host's clipboard is what it was before |
+| Click the desktop's own Stop button, or lock the screen | The viewer is disconnected, RemoteDesk shows "Sharing stopped" and the switch is off |
+| A viewer let in by a session code clicks in RemoteDesk's own window | Nothing happens |
 
 ### Setup
 

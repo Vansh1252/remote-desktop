@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { inApp } from '../../lib/api';
 import { uid, useStored, type Device, type HistoryEntry, type Recent, type Target } from '../../lib/utils';
 import { baseUrl, classify, fmtId } from './rtc';
 
@@ -16,9 +17,16 @@ export function useConnect({ server, book, setHistory }: {
   const [target, setTarget] = useState<(Target & { histId: string }) | null>(null);
 
   const connect = (t: Target): string | null => {
+    // The web view Linux gives apps comes without WebRTC on nearly every distribution.
+    if (typeof RTCPeerConnection === 'undefined') {
+      return `On Linux this app shares this PC, but can't show others yet. To connect, open ${server || "your connection server's address"} in Firefox or Chrome.`;
+    }
     const { kind, address } = classify(t.address), code = t.code.trim();
     if (kind === 'id') {
       if (!server) return 'Connecting by ID needs a connection server. Set one in Settings, under Internet.';
+    } else if (!inApp) {
+      // The page came over https, so the browser won't let it talk to a PC on the network over plain http.
+      return address ? 'In the browser, connect with the 9-digit ID shown on the other PC.' : 'Enter the ID of the other PC.';
     } else try { baseUrl(address); } catch {
       return address ? `"${address}" isn't a valid ID or address.` : 'Enter the ID or address of the other PC.';
     }

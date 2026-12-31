@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Source of every icon: `pnpm tauri icon public/logo.svg` makes src-tauri/icons; public/icon*.png are this without the round corners, mark at scale(.98) -->
+  <defs><linearGradient id="g" x2="0" y2="1"><stop stop-color="#2a3a4f"/><stop offset="1" stop-color="#131a23"/></linearGradient>
+    <mask id="m"><rect width="512" height="512" fill="#fff"/><rect x="190" y="214" width="236" height="180" rx="40"/></mask></defs>
+  <rect width="512" height="512" rx="112" fill="url(#g)"/>
+  <g transform="translate(256 256) scale(1.18) translate(-254 -254)">
+    <rect x="104" y="136" width="208" height="152" rx="30" fill="none" stroke="#e8edf3" stroke-width="26" mask="url(#m)"/>
+    <rect x="206" y="230" width="204" height="148" rx="26" fill="#3cc4a8"/>
+    <path d="M270 264l33 83 13-35 35-13z" fill="#131a23" stroke="#131a23" stroke-width="12" stroke-linejoin="round"/>
+  </g>
+</svg>

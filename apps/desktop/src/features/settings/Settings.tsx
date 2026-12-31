@@ -1,5 +1,5 @@
 import { useState, type FormEvent, type ReactNode } from 'react';
-import { errText, openFolder, QUALITIES, type Quality } from '../../lib/api';
+import { errText, inApp, openFolder, QUALITIES, type Quality } from '../../lib/api';
 import { serverUrl } from '../remote-session/rtc';
 import type { Settings, Theme } from '../../lib/settings';
 import type { ToastFn } from '../../lib/utils';
@@ -77,17 +77,19 @@ export default function SettingsPage({ settings, update, toast, fail, account }:
 
       <section className="card set-group" aria-labelledby="sg-device">
         <h2 id="sg-device">This device</h2>
-        <Row id="s-name" title="Device name" desc="Shown to people who connect to this PC and on their network list.">
+        <Row id="s-name" title="Device name" desc={inApp ? 'Shown to people who connect to this PC and on their network list.' : 'Shown on the PCs you connect to.'}>
           <form onSubmit={saveName}>
             <input aria-labelledby="s-name" value={name} onChange={e => setName(e.target.value)} onBlur={() => saveName()} maxLength={64} />
           </form>
         </Row>
-        <Row id="s-auto" title="Start sharing when RemoteDesk opens">
-          <Switch label="Start sharing when RemoteDesk opens" checked={settings.autoStart} onChange={v => update({ autoStart: v })} />
-        </Row>
+        {inApp && (
+          <Row id="s-auto" title="Start sharing when RemoteDesk opens">
+            <Switch label="Start sharing when RemoteDesk opens" checked={settings.autoStart} onChange={v => update({ autoStart: v })} />
+          </Row>
+        )}
       </section>
 
-      <section className="card set-group" aria-labelledby="sg-security">
+      {inApp && <section className="card set-group" aria-labelledby="sg-security">
         <h2 id="sg-security">Security</h2>
         <Row id="s-approve" title="Ask before accepting connections"
           desc="Someone with the session code waits until you click Accept.">
@@ -108,9 +110,9 @@ export default function SettingsPage({ settings, update, toast, fail, account }:
           </form>
           {pwErr && <p className="error" role="alert">{pwErr}</p>}
         </Row>
-      </section>
+      </section>}
 
-      <section className="card set-group" aria-labelledby="sg-net">
+      {inApp && <section className="card set-group" aria-labelledby="sg-net">
         <h2 id="sg-net">Internet</h2>
         <Row id="s-server" title="Connection server"
           desc={<>Needed to connect over the internet by device ID, both ways, and for your account. Changing it logs you out.
@@ -123,7 +125,7 @@ export default function SettingsPage({ settings, update, toast, fail, account }:
           </form>
           {serverErr && <p className="error" role="alert">{serverErr}</p>}
         </Row>
-      </section>
+      </section>}
 
       <section className="card set-group" aria-labelledby="sg-view">
         <h2 id="sg-view">Viewing</h2>
@@ -138,7 +140,7 @@ export default function SettingsPage({ settings, update, toast, fail, account }:
         </Row>
       </section>
 
-      <section className="card set-group" aria-labelledby="sg-files">
+      {inApp && <section className="card set-group" aria-labelledby="sg-files">
         <h2 id="sg-files">Folders</h2>
         <Row id="s-recv" title="Received files" desc="Files sent to this PC during a session.">
           <button className="btn" onClick={() => openFolder('received').catch(fail)}><Icon name="folder" size={16} />Open folder</button>
@@ -146,7 +148,7 @@ export default function SettingsPage({ settings, update, toast, fail, account }:
         <Row id="s-shots" title="Screenshots" desc="Screenshots you take while viewing another PC.">
           <button className="btn" onClick={() => openFolder('screenshots').catch(fail)}><Icon name="folder" size={16} />Open folder</button>
         </Row>
-      </section>
+      </section>}
     </div>
   );
 }

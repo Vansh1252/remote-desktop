@@ -118,7 +118,7 @@ same code on the host.
 | `apps/desktop/src/` | React UI, both the host screens and the viewer | One app for both roles, like AnyDesk. |
 | `server/` | Node connection server | A separate deployable. It runs on a VPS, not on users' PCs. |
 | `deploy/` | docker-compose for server, coturn and Caddy | Infrastructure config kept apart from app code. |
-| `.github/workflows/ci.yml`, `rustfmt.toml` | CI on a Windows runner, and the Rust format settings | CI runs the "run before you commit" list in TESTING.md §1 on every push and PR. Windows because the engine is Windows-only. |
+| `.github/workflows/ci.yml`, `rustfmt.toml` | CI on Windows and Linux runners, and the Rust format settings | CI runs the "run before you commit" list in TESTING.md §1 on every push and PR; the Rust part on both, since much of the engine is written per system. |
 
 The root `Cargo.toml` builds OpenH264 with `opt-level = 3` even in debug builds, because the
 unoptimized C++ encoder is too slow to use.
@@ -648,6 +648,51 @@ or breaks into the server), as the `auth` hash the server already stores. Hence 
   `auth`, but the account public key in every certificate gives the same test anyway; not worth a new
   dependency on both sides until that changes.
 - Password reset: impossible without giving the server the account key. Recovery is a new account.
+
+### 3.18 One app, also in the browser
+
+**Decision.** Phones, tablets, Linux and Macs use the same React app as the Windows app, served by Caddy next to the
+connection server. `lib/api.ts` is the only place that knows: `inApp` is false in a browser, and `lib/web.ts` stands in for
+the Rust side (device name, downloads). Screens hide what a browser can't do: sharing, LAN discovery, folders.
+
+**Why.** One web page covers every system at once, with no app store and no separate code to maintain.
+
+- **Touch** (`touch.ts`): a small state machine turns fingers into the existing mouse messages, so hosts need nothing new. A
+  gesture keeps its meaning until all fingers are up. Pinching zooms only the picture on the phone.
+- **Typing** (`Keyboard.tsx`): phone keyboards send no key codes, they edit a text field. We send the difference after each
+  edit as `text` messages and backspaces, which also gets autocorrect right.
+- **Only by ID:** the page is https, and browsers block plain http requests to a PC on the network from there. Video still goes
+  directly between the two devices when it can.
+
+**The price.** The page comes from the server, so for the web app "the server can't read your password" holds only as long as
+nobody tampers with the server. The Caddyfile's Content-Security-Policy allows only its own scripts and no framing.
+
+**Rejected.** Native Android and iOS apps: two more builds, and an Apple developer account, for the same screens.
+
+### 3.19 Linux hosts: ask the desktop on Wayland, just do it on X11
+
+**Decision.** `linux.rs` picks one of two ways when `WAYLAND_DISPLAY` is set or not: `portal.rs` (the
+`org.freedesktop.portal.RemoteDesktop` portal, with the picture over PipeWire) or `x11.rs` (x11rb). Both give `capture.rs`
+the same `Screen` as Windows does; everything above it is the same code.
+
+**Why.** Wayland lets no program see the screen or type by itself, and current GNOME has nothing but Wayland. The portal is
+the one interface GNOME and KDE both offer for it.
+
+- **`Host::start` waits for the user's answer.** So "sharing is on" always means the screen can be seen, and a refusal is an
+  error in the place where the user just clicked. The portal's restore token is kept (sealed), so it asks once.
+- **Without permission to control, starting fails** and says why. GNOME's switch for it is off by default; a PC that can be
+  watched but ignores the mouse would look like a bug.
+- **When the desktop ends the sharing** (its Stop button, a locked screen), the host stops too and doesn't ask again by itself:
+  that button must mean stop.
+- **The pointer** comes as data beside the picture, so the viewer draws it as with Windows hosts. Its shape isn't known.
+- **Text the keyboard layout doesn't have is pasted** (Shift+Insert), because GNOME silently drops such characters. The clipboard
+  is held meanwhile, so nothing is sent to the viewer, and put back after.
+- **X11 pictures are taken only when the server reports damage**, at most `fps` times a second, and once a second anyway.
+- **RemoteDesk's own window is an X11 window even on Wayland** (`GDK_BACKEND=x11`). Wayland tells nobody whose window is under
+  the pointer; Xwayland does for its own, which is what keeps guests out of our window (§10).
+
+**Rejected.** xcap on Linux: on Wayland it asks at every start and has no input; on X11 it copies the screen in a loop, changed
+or not, into a queue without a limit. `uinput` for input: needs root or a udev rule.
 
 ## 4. How errors are handled
 
@@ -1222,7 +1267,7 @@ consumer or a platform-specific backend.
 
 The engine mixes plain threads with a tokio runtime on purpose:
 
-- **Blocking libraries.** `tiny_http`, `enigo`, `arboard`, `xcap` and OpenH264 are blocking APIs.
+- **Blocking libraries.** `tiny_http`, `enigo`, `arboard`, `xcap` (`x11rb`, PipeWire) and OpenH264 are blocking APIs.
   They run on plain threads.
 - **Async library.** webrtc-rs is async, so it runs on the runtime.
 - **The approval wait.** It blocks for up to 30 s, so `handle_offer` must never run on an async
@@ -1418,7 +1463,7 @@ permissions:
   `cursor` only when the `(position-on-streamed-monitor, monitor rect)` key or the shape changes, so
   switching monitors sends an update even if the pointer stands still. When the pointer is off the
   streamed monitor, it sends `v:false`.
-- **Shape.** `cursor_shape()` asks Windows for the current cursor handle (`GetCursorInfo`) and
+- **Shape.** On X11, `cursor_shape()` takes the cursor's name from XFixes; on Wayland it is always `default`. On Windows it asks for the current cursor handle (`GetCursorInfo`) and
   compares it with the standard system cursors (`LoadCursorW(NULL, IDC_*)`), which are shared handles.
   A match becomes its CSS twin (`IDC_IBEAM` → `text`, `IDC_HAND` → `pointer`...); an app's own cursor
   image becomes `default`. A hidden pointer also reads `default`: Windows hides it on a PC with no
@@ -1432,7 +1477,8 @@ permissions:
 ### `platform.rs`
 
 `device_name()`, `clipboard_text()`, `clipboard_seq()`, `cursor_shape()` and `set_clipboard_text()`:
-the Windows calls outside capture and input. They are public because the Tauri shell uses some of
+the system calls outside capture and input, per system. One `Clipboard` stays open for the whole run: on Linux the program
+that copied serves the text for as long as it can be pasted. They are public because the Tauri shell uses some of
 them too (`device_name`, the clipboard commands).
 
 ### `signal.rs`
@@ -1586,7 +1632,10 @@ only gets a new ID next time.
 
 ### `capture.rs`
 
-**`monitors()`, `primary_index()`.** The monitor list as `xcap` enumerates it. The index is what the
+**Per system.** `Screen::open` and `next` give pictures: with `xcap` on Windows (below), `x11.rs` or `portal.rs` on Linux
+(§3.19).
+
+**`monitors()`, `primary_index()`.** The monitor list as `xcap`, RandR or the portal gives it. The index is what the
 viewer sends; a hot-plug that reorders monitors is marked `ponytail:`.
 
 **`stream()`** has two loops:
@@ -1640,7 +1689,8 @@ encoder, which produces a new keyframe. On each pass it:
   and `SendInput` agree at 125 % or 150 % scaling.
 - **Multi-monitor moves.** These rely on enigo's absolute move. This is marked `ponytail:` (could be
   a pixel off on some layouts).
-- **Windows only.** Keyboard injection only works on Windows.
+- **Linux.** `x_keycode()` turns the same keys into Linux's numbers. `desktop()` gives what to send them to: enigo on X11, the
+  portal on Wayland. Fractions of a wheel notch are saved up until they make a whole one. Macs have no keyboard injection.
 
 ### `main.rs` (CLI)
 
@@ -1714,6 +1764,8 @@ where engine errors go.
 - **Drag and drop.** `dragDropEnabled: false`, so HTML5 drag-and-drop of files onto the video
   reaches the page.
 - **Capabilities.** `capabilities/default.json` grants only `core:default`.
+- **Linux.** `tauri.linux.conf.json` is merged in on Linux: the program is `remotedesk` there, not `desktop`, and the
+  packages depend on PipeWire.
 
 ---
 
@@ -1778,7 +1830,7 @@ doesn't face the internet. Why: idle or slow connections used to pin a thread ea
 - Permission toggles (control, clipboard, files) that apply immediately, checked on every message.
 - Disconnect, which revokes resume tokens.
 - A viewer let in by a session code can't click or type in RemoteDesk's own window or tray menu
-  (`Injector::on_own_window`, Windows), so it can't turn its permissions back on or set a password for later. The
+  (`Injector::on_own_window`), so it can't turn its permissions back on or set a password for later. The
   owner's logins (password, account) can, since they may need to change settings from afar. A hurdle, not a wall: see
   "Known limits".
 - Bounded resources: the outgoing queue (256 messages, cursor updates dropped first), the data channel
@@ -1840,6 +1892,12 @@ secret, it gains nothing usable from a viewer that connects to it with a session
 
 **One LAN attacker with 8+ IPs** can keep the host's 32 HTTP slots busy in 10 s bursts and block LAN
 connects. Internet connects are not affected.
+
+**On Linux a guest can reach the tray menu.** The panel draws it, not RemoteDesk, so clicks there aren't refused. It can stop
+sharing or show the window, not change permissions.
+
+**On Linux the key sits next to what it seals.** `vault.rs` encrypts with a random key in `~/.config/RemoteDesk/secret.key`,
+readable only by that account. The app's saved data alone is useless, but a backup of the whole home folder has both.
 
 **Saved passwords are sealed with DPAPI, not hidden from this user.** The unattended password and
 address-book passwords sit in the webview's localStorage only as `seal()` output (`host/src/vault.rs`:

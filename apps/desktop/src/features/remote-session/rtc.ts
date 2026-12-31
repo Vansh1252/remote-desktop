@@ -2,6 +2,7 @@
 // Wire protocol: docs/PROTOCOL.md §1 and §3; internet (by device ID) via the connection server, §5. v1 hosts (no `hello`) still get video + input.
 // '.ts' extension: rtc.test.ts runs this file directly in node.
 import { ed25519, ristretto255 } from '@noble/curves/ed25519.js';
+import { touchGestures, type Point } from './touch.ts';
 import { DEFAULT_PORT, MAX_CHAT, QUALITIES, type Perms, type Quality } from '../../lib/api.ts';
 
 const WAITING_AFTER_MS = 800; // an answer slower than this means the host user is being asked
@@ -16,6 +17,7 @@ const ICE_CONNECT_MS = 30000;
 const MAX_REPLY = 64 * 1024;
 const STATS_MS = 1000;
 const BUTTON_BIT = [1, 4, 2, 8, 16]; // MouseEvent.button -> its bit in MouseEvent.buttons
+const TEXT_CHARS = 1000; // per `text` message: at most 4 bytes each, under the host's MAX_TEXT
 const POOR_LOSS_PCT = 5; // above this the link is 'poor'
 const DOWNGRADE_TICKS = 3; // stats ticks of poor loss in a row before stepping quality down
 
@@ -32,7 +34,8 @@ export type Route = 'direct' | 'relayed' | '';
 export type Endpoint = { kind: 'lan'; address: string } | { kind: 'id'; id: string; server: string };
 export type Monitor = { i: number; name: string; w: number; h: number; primary: boolean };
 // resume: single-use token for reconnecting without a new approval (§1); absent on older hosts.
-export type Hello = { t: 'hello'; v: number; name: string; monitors: Monitor[]; monitor: number; quality: Quality; perms: Perms; resume?: string };
+export type Hello = { t: 'hello'; v: number; name: string; monitors: Monitor[]; monitor: number; quality: Quality; perms: Perms; resume?: string;
+  text?: boolean }; // it takes `text` messages (typing from a phone); absent on older hosts
 export type HostMsg =
   | Hello
   | { t: 'perms'; perms: Perms }
@@ -146,7 +149,7 @@ export function parseHostMsg(data: string): HostMsg | null {
   let ok = false;
   switch (m.t) {
     case 'hello': ok = Array.isArray(m.monitors) && m.monitors.every(isMonitor) && isNum(m.monitor) && isPerms(m.perms)
-      && (m.resume === undefined || isStr(m.resume)); break;
+      && (m.resume === undefined || isStr(m.resume)) && (m.text === undefined || isBool(m.text)); break;
     case 'perms': ok = isPerms(m.perms); break;
     case 'monitor': ok = isNum(m.i); break;
     case 'cursor': ok = isNum(m.x) && isNum(m.y) && isBool(m.v); break; // s: the Viewer only takes known names
@@ -316,6 +319,8 @@ type Opts = {
   name: string;
   onState: (p: Phase, f?: Failure) => void;
   onStats: (s: Stats) => void;
+  /** Two fingers zoom the picture (page coordinates): what was at `from` is now at `to`, `factor` times larger. */
+  onPinch?: (from: Point, to: Point, factor: number) => void;
 };
 
 export type Session = {
@@ -329,6 +334,8 @@ export type Session = {
   setInput(on: boolean): void;
   /** Press codes in order, release in reverse — e.g. ['AltLeft','Tab']. */
   keys(codes: string[]): void;
+  /** Types on the host whatever its keyboard layout: `back` backspaces, then `text` (a line break = Enter). */
+  type(back: number, text: string): void;
   close(): void;
 };
 
@@ -527,12 +534,19 @@ export function connect(o: Opts): Session {
 
   // ---- mouse ----
   const on = { signal };
-  const norm = (e: MouseEvent) => {
-    const r = video.getBoundingClientRect();
-    return toNorm(e.clientX - r.left, e.clientY - r.top, video.clientWidth, video.clientHeight, video.videoWidth, video.videoHeight);
+  const normAt = (x: number, y: number) => {
+    const r = video.getBoundingClientRect(); // its size on screen: zoomed in, that's not clientWidth
+    return toNorm(x - r.left, y - r.top, r.width, r.height, video.videoWidth, video.videoHeight);
   };
+  const norm = (e: MouseEvent) => normAt(e.clientX, e.clientY);
   const flushMove = () => { rafId = 0; if (pendingMove) { send(pendingMove); pendingMove = null; } };
+  const queueMove = (n: Point) => {
+    pendingMove = { t: 'move', x: n.x, y: n.y };
+    if (!rafId) rafId = requestAnimationFrame(flushMove);
+  };
+  const isTouch = (e: PointerEvent) => e.pointerType === 'touch';
   video.addEventListener('pointermove', e => {
+    if (isTouch(e)) return gestures.move(e.pointerId, { x: e.clientX, y: e.clientY });
     if (!input) return;
     const n = norm(e);
     // Another button pressed/released mid-drag ("chorded") comes as a pointermove, never pointerdown/up.
@@ -543,10 +557,10 @@ export function connect(o: Opts): Session {
       return;
     }
     if (!n || (!n.inside && !dragging)) return; // ignore black bars unless a drag is in progress (then clamp)
-    pendingMove = { t: 'move', x: n.x, y: n.y };
-    if (!rafId) rafId = requestAnimationFrame(flushMove);
+    queueMove(n);
   }, on);
   video.addEventListener('pointerdown', e => {
+    if (isTouch(e)) return gestures.down(e.pointerId, { x: e.clientX, y: e.clientY });
     stage.focus({ preventScroll: true });
     if (!input) return;
     const n = norm(e);
@@ -559,6 +573,7 @@ export function connect(o: Opts): Session {
     send({ t: 'btn', b: e.button, down: true });
   }, on);
   video.addEventListener('pointerup', e => {
+    if (isTouch(e)) return gestures.up(e.pointerId, e.timeStamp);
     if (!dragging) return;
     const n = norm(e);
     pendingMove = null;
@@ -571,14 +586,51 @@ export function connect(o: Opts): Session {
   // Sent in 120ths of a notch (Windows' WHEEL_DELTA; 100 px = 1 notch), so a touchpad's small steps scroll
   // smoothly instead of waiting for a whole notch. Older hosts drop the fractions and only see whole notches.
   let accX = 0, accY = 0;
+  const scrollBy = (dx: number, dy: number) => {
+    accX += dx * 1.2; accY += dy * 1.2;
+    const ux = Math.trunc(accX), uy = Math.trunc(accY);
+    if (ux || uy) { accX -= ux; accY -= uy; send({ t: 'wheel', dx: ux / 120, dy: uy / 120 }); }
+  };
   video.addEventListener('wheel', e => {
     if (!input) return; // view only: let the wheel scroll the 1:1 view locally
     e.preventDefault();
     const k = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1;
-    accX += e.deltaX * k * 1.2; accY += e.deltaY * k * 1.2;
-    const ux = Math.trunc(accX), uy = Math.trunc(accY);
-    if (ux || uy) { accX -= ux; accY -= uy; send({ t: 'wheel', dx: ux / 120, dy: uy / 120 }); }
+    scrollBy(e.deltaX * k, e.deltaY * k);
   }, { passive: false, signal });
+
+  // ---- touch ----
+  /** Puts the pointer at `p`; false if that isn't on the picture, or we're only watching. */
+  const pointAt = (p: Point) => {
+    const n = input ? normAt(p.x, p.y) : null;
+    if (!n?.inside) return false;
+    pendingMove = null;
+    return send({ t: 'move', x: n.x, y: n.y });
+  };
+  let scrolling = false;
+  const gestures = touchGestures({
+    click(p, b) {
+      if (!pointAt(p)) return;
+      send({ t: 'btn', b, down: true });
+      send({ t: 'btn', b, down: false });
+    },
+    dragStart(p) { if ((dragging = pointAt(p))) send({ t: 'btn', b: 0, down: true }); },
+    drag(p) { const n = dragging && normAt(p.x, p.y); if (n) queueMove(n); },
+    dragEnd(p) {
+      if (!dragging) return;
+      const n = normAt(p.x, p.y);
+      pendingMove = null;
+      if (n) send({ t: 'move', x: n.x, y: n.y });
+      send({ t: 'btn', b: 0, down: false });
+      dragging = false;
+    },
+    scrollStart(p) { scrolling = pointAt(p); },
+    scroll(dx, dy) { if (scrolling && input) scrollBy(-dx, -dy); },
+    pinch(from, to, factor) { o.onPinch?.(from, to, factor); },
+  });
+  video.addEventListener('pointercancel', e => { if (isTouch(e)) gestures.cancel(); }, on);
+  signal.addEventListener('abort', gestures.cancel);
+  // No mouse events after a touch: they'd move the focus, which closes the phone's keyboard on every tap.
+  video.addEventListener('touchstart', e => e.preventDefault(), { passive: false, signal });
 
   // ---- keyboard ----
   // Sent when the stage has focus, or in fullscreen unless the key is aimed at our own UI.
@@ -601,6 +653,10 @@ export function connect(o: Opts): Session {
   window.addEventListener('pagehide', releaseAll, on);
   window.addEventListener('beforeunload', releaseAll, on);
 
+  const keys = (codes: string[]) => {
+    codes.forEach(code => send({ t: 'key', code, down: true }));
+    [...codes].reverse().forEach(code => send({ t: 'key', code, down: false }));
+  };
   return {
     send,
     sendBinary: b => trySend(() => dc.send(b)),
@@ -621,9 +677,15 @@ export function connect(o: Opts): Session {
     }),
     onMessage: cb => { subs.add(cb); return () => { subs.delete(cb); }; },
     setInput(v) { if (input && !v) releaseAll(); input = v; },
-    keys(codes) {
-      codes.forEach(code => send({ t: 'key', code, down: true }));
-      [...codes].reverse().forEach(code => send({ t: 'key', code, down: false }));
+    keys,
+    type(back, text) {
+      if (!input) return;
+      for (let i = 0; i < back; i++) keys(['Backspace']);
+      text.split('\n').forEach((line, i) => {
+        if (i) keys(['Enter']);
+        const chars = [...line];
+        for (let at = 0; at < chars.length; at += TEXT_CHARS) send({ t: 'text', text: chars.slice(at, at + TEXT_CHARS).join('') });
+      });
     },
     close() {
       teardown();

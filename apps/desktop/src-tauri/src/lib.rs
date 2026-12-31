@@ -102,6 +102,9 @@ async fn start_hosting(app: AppHandle, opts: HostOptions) -> Result<HostStatus, 
         // so status polls and the window's close button never wait on it.
         let a = app.clone();
         let host = Host::start(host::DEFAULT_PORT, opts, *lock(&state.perms), move |ev| {
+            if matches!(ev, HostEvent::Stopped) {
+                return stop_and_tell(&a); // a Linux desktop took the screen back
+            }
             if matches!(ev, HostEvent::Request { .. }) {
                 show_main(&a);
             }
@@ -139,6 +142,16 @@ fn stop(state: &AppState) -> bool {
     let was = old.is_some();
     drop(old); // outside the lock
     was
+}
+
+/// Stops sharing for a reason the UI doesn't know of, in the background, and tells it.
+fn stop_and_tell(app: &AppHandle) {
+    let app = app.clone();
+    _ = tauri::async_runtime::spawn_blocking(move || {
+        if stop(&app.state::<AppState>()) {
+            _ = app.emit("host-event", HostEvent::Stopped);
+        }
+    });
 }
 
 #[tauri::command]
@@ -189,7 +202,7 @@ async fn discover() -> Vec<Peer> {
     tauri::async_runtime::spawn_blocking(|| host::discover(host::DISCOVER_TIMEOUT)).await.unwrap_or_default()
 }
 
-/// Passwords the UI saves (localStorage) go through these: DPAPI, see host::seal.
+/// Passwords the UI saves (localStorage) go through these: see host::seal.
 #[tauri::command]
 fn seal(text: String) -> Result<String, String> {
     host::seal(&text)
@@ -263,7 +276,9 @@ async fn open_folder(app: AppHandle, which: String) -> Result<(), String> {
     };
     blocking(move || {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        std::process::Command::new("explorer").arg(&dir).spawn().map_err(|e| e.to_string())?;
+        let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
+        // GDK_BACKEND: only meant for our own window (see `run`).
+        std::process::Command::new(program).arg(&dir).env_remove("GDK_BACKEND").spawn().map_err(|e| e.to_string())?;
         Ok(())
     })
     .await
@@ -271,6 +286,13 @@ async fn open_folder(app: AppHandle, which: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // An X11 window on Wayland desktops too: only of those can the engine tell that a guest is about to click
+    // our own window (host/src/x11.rs). `*`: without Xwayland, whatever there is.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("GDK_BACKEND").is_none() {
+        // SAFETY: nothing else runs yet.
+        unsafe { std::env::set_var("GDK_BACKEND", "x11,*") };
+    }
     tauri::Builder::default()
         // The release build has no console: engine logs go to a rotated file in the app's log dir
         // (%LOCALAPPDATA%\com.remotedesktop.app\logs). webrtc-rs is chatty below Warn.
@@ -301,13 +323,7 @@ pub fn run() {
                     let app = app.clone();
                     match ev.id().as_ref() {
                         "show" => show_main(&app),
-                        "stop" => {
-                            _ = tauri::async_runtime::spawn_blocking(move || {
-                                if stop(&app.state::<AppState>()) {
-                                    _ = app.emit("host-event", HostEvent::Stopped);
-                                }
-                            })
-                        }
+                        "stop" => stop_and_tell(&app),
                         "quit" => {
                             _ = tauri::async_runtime::spawn_blocking(move || {
                                 stop(&app.state::<AppState>()); // release held keys, stop capture first
@@ -332,12 +348,13 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|w, ev| {
-            // Closing while sharing hides to the tray instead of ending the session.
+            // Closing while sharing hides to the tray instead of ending the session. Many Linux desktops have
+            // no tray to come back from: there it minimizes.
             if let WindowEvent::CloseRequested { api, .. } = ev
                 && lock(&w.state::<AppState>().host).is_some()
             {
                 api.prevent_close();
-                _ = w.hide();
+                _ = if cfg!(target_os = "linux") { w.minimize() } else { w.hide() };
             }
         })
         .invoke_handler(tauri::generate_handler![

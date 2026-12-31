@@ -345,6 +345,24 @@ input[type="checkbox"] { accent-color: var(--live); width: 16px; height: 16px; m
   .set-control { align-items: flex-start; }
 }
 
+/* Phones: the navigation moves to the bottom, under the thumb. */
+@media (max-width: 600px) {
+  .shell { flex-direction: column-reverse; }
+  .side { width: auto; flex-direction: row; padding: 4px 8px calc(4px + env(safe-area-inset-bottom)); border-right: 0; border-top: 1px solid var(--line); }
+  .brand, .side > .grow, .side-device { display: none; }
+  .nav { flex: 1; flex-direction: row; justify-content: space-around; }
+  .nav-item { flex-direction: column; gap: 2px; padding: 6px 4px; font-size: 11px; }
+  .nav-item[aria-current="page"]::before { display: none; }
+  .main { padding: 18px 14px 24px; }
+  .account-form { grid-template-columns: 1fr; }
+  .segmented { flex-wrap: wrap; }
+  .set-row { gap: 10px; }
+  .set-control { width: 100%; }
+  .toasts { bottom: calc(72px + env(safe-area-inset-bottom)); left: 16px; }
+}
+/* iOS zooms the page in on a smaller field. */
+@media (pointer: coarse) { input:not([type="checkbox"]):not([type="radio"]), textarea { font-size: 16px; } }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
@@ -354,7 +372,7 @@ input[type="checkbox"] { accent-color: var(--live); width: 16px; height: 16px; m
 .account-in p { margin: 0; }
 .account-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; padding: 6px 0; }
 .account-form .hint, .account-form .error, .account-actions { grid-column: 1 / -1; margin: 0; }
-.account-actions { display: flex; gap: 8px; }
+.account-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 /* Your devices: the lock-out form opens on its own line under the PC's row. */
 .row:has(.lock-out) { flex-wrap: wrap; }
 .lock-out { flex-basis: 100%; display: grid; gap: 8px; padding: 4px 0 2px 16px; }

@@ -24,6 +24,8 @@ export default defineConfig(() => ({
           port: 1421,
         }
       : undefined,
+    // `pnpm dev` or `pnpm preview` in a plain browser: the connection server's paths, as deploy/Caddyfile has them.
+    proxy: Object.fromEntries(['/account/', '/d/', '/ice', '/health'].map(p => [p, 'http://localhost:8090'])),
     watch: {
       // 3. tell Vite to ignore watching `src-tauri`
       ignored: ["**/src-tauri/**"],

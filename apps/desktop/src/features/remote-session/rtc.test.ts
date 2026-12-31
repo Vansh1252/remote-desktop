@@ -126,7 +126,7 @@ Object.assign(globalThis, {
   fetch: (_u: string, o?: { signal?: AbortSignal }) => new Promise((_, rej) => o?.signal?.addEventListener('abort', () => rej(new Error('aborted')))),
 });
 const video = Object.assign(new EventTarget(), {
-  getBoundingClientRect: () => ({ left: 0, top: 0 }), clientWidth: 100, clientHeight: 100, videoWidth: 100, videoHeight: 100,
+  getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }), videoWidth: 100, videoHeight: 100,
   setPointerCapture() {}, srcObject: null,
 });
 const stage = Object.assign(new EventTarget(), { focus() {} });
@@ -156,6 +156,31 @@ const settle = <T,>(p: Promise<T>) => Promise.race([p.then(() => 'resolved', () 
   eq(sent.filter(m => m.t === 'btn'), [
     { t: 'btn', b: 0, down: true }, { t: 'btn', b: 2, down: true }, { t: 'btn', b: 0, down: false }, { t: 'btn', b: 2, down: false },
   ]);
+  s.close();
+}
+
+// A finger: tap = move + click there, and no input at all in view only. Typed text: backspaces, text in pieces, Enter.
+{
+  const s = open();
+  const touch = (type: string, x: number, pointerId = 1) =>
+    video.dispatchEvent(Object.assign(new Event(type), { clientX: x, clientY: 50, button: 0, buttons: 1, pointerId, pointerType: 'touch' }));
+  const tap = () => { sent.length = 0; touch('pointerdown', 25); touch('pointerup', 25); return [...sent]; };
+  eq(tap(), [{ t: 'move', x: 0.25, y: 0.5 }, { t: 'btn', b: 0, down: true }, { t: 'btn', b: 0, down: false }]);
+  sent.length = 0;
+  touch('pointerdown', 20); touch('pointerdown', 40, 2);
+  for (const x of [32, 44]) { touch('pointermove', x); touch('pointermove', x + 20, 2); }
+  touch('pointerup', 44); touch('pointerup', 64, 2);
+  eq(sent[0], { t: 'move', x: 0.3, y: 0.5 });
+  const scrolled = sent.slice(1).reduce((n, m) => n + (m.t === 'wheel' ? m.dx as number : NaN), 0);
+  if (Math.abs(scrolled + 0.24) > 0.02) throw new Error('two fingers right by 24 px: scrolled ' + scrolled);
+  sent.length = 0;
+  s.type(1, 'a'.repeat(1500) + '\n');
+  eq(sent.map(m => (m.t === 'text' ? (m.text as string).length : `${m.code} ${m.down}`)),
+    ['Backspace true', 'Backspace false', 1000, 500, 'Enter true', 'Enter false']);
+  s.setInput(false);
+  eq(tap(), []);
+  s.type(1, 'x');
+  eq(sent, []);
   s.close();
 }
 

@@ -5,13 +5,19 @@ mod discovery;
 mod feedback;
 mod files;
 mod input;
+#[cfg(target_os = "linux")]
+mod linux;
 mod platform;
+#[cfg(target_os = "linux")]
+mod portal;
 mod relay;
 mod session;
 mod signal;
 mod state;
 mod types;
 mod vault;
+#[cfg(target_os = "linux")]
+mod x11;
 
 use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,6 +70,8 @@ const DC_SEND_LIMIT: usize = 4 << 20;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// `KeyboardEvent.code` values are ≤ 20 characters; anything longer is junk (and log spam).
 const MAX_KEY_CODE: usize = 32;
+/// Typed text per message, bytes: the viewer sends at most 1000 characters at a time.
+const MAX_TEXT: usize = 4096;
 /// Monitor switches restart capture: at most one per this long.
 const MONITOR_EVERY: Duration = Duration::from_millis(250);
 
@@ -100,7 +108,8 @@ pub struct Host {
 impl Host {
     /// Listens on `port`, or the next free one of the ten from it (see `Host::port`). `perms` apply
     /// from the first viewer on. `on_event` is called from engine threads; keep it quick and don't
-    /// call back into `Host` from it.
+    /// call back into `Host` from it. On a Wayland desktop this waits until the user answered its question about
+    /// sharing the screen (the first time; see portal.rs).
     pub fn start(
         port: u16,
         opts: HostOptions,
@@ -112,6 +121,9 @@ impl Host {
         let _ = enigo::set_dpi_awareness(); // pixel-exact absolute moves at 125%/150% scaling
         let (listener, port) = signal::bind_http(port)?;
         let token = new_token();
+        let rt = tokio::runtime::Runtime::new().map_err(|e| format!("tokio runtime: {e}"))?;
+        #[cfg(target_os = "linux")]
+        let portal = linux::wayland().then(|| portal::Portal::open(rt.handle())).transpose()?;
 
         let (input_tx, input_rx) = mpsc::channel::<(input::Msg, Rect, bool)>();
         std::thread::spawn(move || {
@@ -130,7 +142,14 @@ impl Host {
         let relay_server = opts.server.clone();
         let sh = Arc::new(Shared::new(token, port, opts, perms, Box::new(on_event), input_tx));
         let stop = Arc::new(AtomicBool::new(false));
-        let rt = tokio::runtime::Runtime::new().map_err(|e| format!("tokio runtime: {e}"))?;
+        #[cfg(target_os = "linux")]
+        if let Some(p) = portal {
+            let s = sh.clone();
+            p.on_closed(move || {
+                s.kick_all();
+                s.emit(HostEvent::Stopped);
+            });
+        }
         let (s, h, st) = (sh.clone(), rt.handle().clone(), stop.clone());
         let mut threads = vec![std::thread::spawn(move || signal::serve(listener, s, h, st))];
         match UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)) {
@@ -277,6 +296,10 @@ impl Drop for Host {
         }
         if let Some(r) = self.relay.lock().unwrap().take() {
             r.abort();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(p) = portal::current() {
+            p.close();
         }
         // Dropped sessions run their guards (stop capture, release keys). Shut down on a plain thread:
         // tokio panics if a runtime is dropped inside async code, and we can't know our caller.

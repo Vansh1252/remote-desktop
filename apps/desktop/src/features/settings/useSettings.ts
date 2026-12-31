@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { seal, unseal, updateHostOptions } from '../../lib/api';
+import { inApp, seal, unseal, updateHostOptions } from '../../lib/api';
 import { DEFAULT_SETTINGS, hostOpts, type Settings } from '../../lib/settings';
 import { useStored } from '../../lib/utils';
 import { logOut } from '../authentication/account';
@@ -13,7 +13,8 @@ const HOST_KEYS: (keyof Settings)[] = ['deviceName', 'password', 'requireApprova
  */
 export function useSettings(engineName: string | undefined, refresh: () => void) {
   const [storedSettings, setSettings] = useStored<Settings>('remotedesk.settings', DEFAULT_SETTINGS);
-  const settings = { ...DEFAULT_SETTINGS, ...storedSettings };
+  // In a browser the connection server is the one that served this page.
+  const settings: Settings = { ...DEFAULT_SETTINGS, ...storedSettings, ...(!inApp && { server: location.origin }) };
   const latest = useRef(settings); // for async flows: a login takes seconds, and Settings may change meanwhile
   useEffect(() => { latest.current = settings; });
 

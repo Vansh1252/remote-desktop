@@ -26,10 +26,23 @@ serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 webrtc = "0.21.3"
-xcap = "0.10.0"
 
 # GetClipboardSequenceNumber: skip reading the clipboard while it hasn't changed. GetCursorInfo: the
 # pointer's shape for the viewer. SendInput: partial-notch wheel. WindowFromPoint & co.: is that our own window? GetDiskFreeSpaceExW: received files
 # must leave the disk room. CryptProtectData: saved passwords at rest. Same version as already in the tree.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+xcap = "0.10.0"
+
+# Linux talks to the desktop itself: xcap's Wayland capture asks the user every time and can't be paired with input,
+# and its X11 one takes a picture as fast as it can whether anything changed or not.
+# ashpd: the portal that asks the user. pipewire: the picture on Wayland. x11rb: on X11 (enigo's own dependency).
+# libc: network addresses, free disk space. arboard's feature: the clipboard of Wayland desktops that let it.
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
+ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "remote_desktop", "screencast"] }
+libc = "0.2"
+pipewire = "0.10"
+x11rb = { version = "0.13", features = ["damage", "randr", "xfixes"] }

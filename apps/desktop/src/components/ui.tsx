@@ -32,6 +32,7 @@ const PATHS = {
   gauge: 'M4 16a8 8 0 1 1 16 0M12 16l4-5',
   keyboard: 'M3 6h18v12H3zM7 10h.01M11 10h.01M15 10h.01M7 14h10',
   upload: 'M12 16V4M7 9l5-5 5 5M4 20h16',
+  type: 'M5 7V5h14v2M12 5v14M9 19h6',
   camera: `M4 8h3l2-3h6l2 3h3v11H4z${circle(12, 13.5, 3.5)}`,
   activity: 'M3 12h4l3 7 4-14 3 7h4',
   expand: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5',
@@ -56,6 +57,7 @@ export function Logo() {
     <svg className="logo" width="26" height="26" viewBox="0 0 26 26" aria-hidden="true">
       <rect x="1" y="5" width="15" height="11" rx="2.5" fill="none" stroke="currentColor" strokeWidth="1.8" />
       <rect x="10" y="10" width="15" height="11" rx="2.5" fill="var(--live)" />
+      <path d="M15.2 12.4l2.5 6.2 1-2.6 2.6-1z" fill="var(--bg)" />
     </svg>
   );
 }

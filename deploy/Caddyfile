@@ -12,6 +12,24 @@
 	# the URL, and Caddy's access log would store it. If you enable it, delete the query string
 	# with the log `filter` encoder first.
 	header Strict-Transport-Security "max-age=31536000"
-	# Sets X-Forwarded-For to the real client (incoming XFF is not trusted), which TRUST_PROXY reads.
-	reverse_proxy server:8090
+	@api path /account/* /d/* /host /ice /health
+	handle @api {
+		# Sets X-Forwarded-For to the real client (incoming XFF is not trusted), which TRUST_PROXY reads.
+		reverse_proxy server:8090
+	}
+	# Everything else: the web app. It holds logins, so nothing but its own files may run in it, and no site may frame it.
+	handle {
+		root * /srv
+		encode gzip
+		header {
+			Content-Security-Policy "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+			X-Content-Type-Options nosniff
+			Referrer-Policy no-referrer
+		}
+		# The page names its scripts by hash: they never change, it does.
+		@page not path /assets/*
+		header @page Cache-Control no-cache
+		header /assets/* Cache-Control "max-age=31536000, immutable"
+		file_server
+	}
 }

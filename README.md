@@ -1,14 +1,22 @@
 # RemoteDesk
 
-An AnyDesk-style remote desktop for Windows. A host PC streams its screen over WebRTC (H.264) and
+An AnyDesk-style remote desktop for Windows and Linux. A host PC streams its screen over WebRTC (H.264) and
 takes mouse and keyboard input back.
 
 - **On the same network**, connect by address or pick the PC from the list. No server is needed.
 - **Over the internet**, connect by a 9-digit device ID through a connection server you run
   yourself. A TURN relay is used only when the two PCs can't reach each other directly.
 
-The viewer is the RemoteDesk desktop app. On a LAN, a plain Chrome or Edge tab also works as a
-basic viewer.
+The PC being controlled runs Windows or Linux ([which Linux desktops](#linux)). To view and control it, use:
+
+| From | With |
+|---|---|
+| Windows | The RemoteDesk desktop app |
+| Android, iPhone, iPad, Linux, Mac, ChromeOS | The web app: open your connection server's address (`https://connect.example.com`) in the browser |
+| Any PC on the same network, without a server | The link the host shows, in Chrome or Edge (video and input only) |
+
+An Android phone can itself be viewed and controlled from a browser on the same Wi-Fi with [Phone Share](apps/phone/README.md),
+a separate small app. iPhones and iPads can't be controlled: Apple doesn't allow any app to do that.
 
 ## Features
 
@@ -43,7 +51,36 @@ basic viewer.
 - **Auto-reconnect:** after a network drop, without asking the host to approve again (resume
   token).
 
+**On a phone or tablet** (the web app)
+- Tap to click, tap twice to double-click, hold to right-click, drag with one finger to drag, with two to scroll, pinch to zoom.
+- **Type** opens the phone's keyboard; **Keys** has Esc, Tab, Ctrl+C and the like, and "Paste from this device".
+- "Add to Home Screen" in the browser's menu makes it open like an app, without the browser's bars.
+
+## Linux
+
+A Linux PC can be viewed and controlled like a Windows one:
+
+| Desktop | Works |
+|---|---|
+| GNOME and KDE Plasma on Wayland (the default on Ubuntu, Fedora, Debian and most others) | Yes. GNOME asks once what to share: pick the screen, turn on **Allow Remote Interaction**, then Share. It remembers the answer. KDE Plasma 5 only shows a notice. |
+| Any desktop on X11 ("Xorg" on the login screen), such as Xfce, Cinnamon or MATE | Yes, without asking |
+| Sway, Hyprland and other Wayland desktops without the RemoteDesktop portal | No |
+
+- GNOME ends the sharing when the screen locks or someone clicks its orange Stop button. Turn sharing on again in RemoteDesk
+  afterwards; for unattended access, switch off automatic screen lock.
+- The Linux app shares this PC but can't show other PCs, because the web view Linux gives apps has no WebRTC. To connect *from*
+  Linux, use the web app in Firefox or Chrome.
+- Tested on Ubuntu 24.04: GNOME on Wayland and Xorg, KDE Plasma 5.27 on Wayland.
+
 ## Quick start
+
+**Build requirements (Linux):** Rust, Node.js 24+, pnpm, and on Ubuntu or Debian:
+
+```sh
+sudo apt install build-essential clang nasm pkg-config libpipewire-0.3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+```
+
+`pnpm tauri build --bundles deb` then makes a `.deb` (`rpm` for Fedora, `appimage` for the rest).
 
 **Build requirements (Windows):**
 - Rust (`winget install Rustlang.Rustup`).
@@ -88,7 +125,7 @@ The CLI host doesn't ask for approval: anyone with the link controls the PC.
 **What it can't do**
 - No audio. Files go only from the viewer to the host.
 - One viewer at a time: a new viewer replaces the current one.
-- The host is Windows-only, and so is keyboard injection.
+- A Mac can't be controlled yet. On Linux it depends on the desktop: see [Linux](#linux).
 - UAC prompts and Ctrl+Alt+Del can't be seen or controlled, because the host runs as the
   logged-in user, not as a service.
 
@@ -102,13 +139,21 @@ The CLI host doesn't ask for approval: anyone with the link controls the PC.
   neither the LAN nor the connection server can read it or sit in the middle (docs/PROTOCOL.md §1.1).
 - Passwords are proven with a PAKE (SPAKE2): a recorded login can't be used to guess the password
   offline; every guess is a live attempt, and the host locks out guessers (§1.2).
-- Saved passwords are sealed with Windows DPAPI, readable only by your Windows account.
+- Saved passwords are sealed: with Windows DPAPI, readable only by your Windows account; on Linux with a key in a file only
+  your account can read (`~/.config/RemoteDesk/secret.key`), so a backup that includes your home folder can open them.
 - Accounts: the server lists your devices but can't open them. Each PC has its own key, certified by
   a key only your password makes; Remove (with the password) locks a lost PC out of the others
   (§5.3). There's no password reset, for the same reason; you can change it if you know it.
 - The connection server still relays the SDP and sees who connects to which ID. Run your own.
 
-**Browser viewer**
+**Web app**
+- It views and controls PCs; it can't share the device it runs on, and it connects by ID, not by network address.
+- It comes from your connection server, so whoever controls that server could change it to read what you type into it,
+  passwords included. The desktop app doesn't have that weakness.
+- Your login and saved passwords are kept in the browser's storage, which only the device's own lock protects. Don't use it on
+  a shared computer. Safari forgets them after 7 days without a visit, unless it's on the Home Screen.
+
+**Browser viewer (the host's link)**
 - LAN only, with video and input only.
 - Win, Alt+Tab and Esc are captured only in fullscreen, and only on HTTPS or localhost.
 
@@ -131,5 +176,5 @@ host/                    Rust engine (library + CLI) and the plain-browser viewe
 server/                  Node connection server (device IDs, offer relay, TURN credentials)
 deploy/                  docker-compose: server + coturn + Caddy
 docs/                    the documents above
-.github/workflows/       CI: the checks in docs/TESTING.md §1, on a Windows runner
+.github/workflows/       CI: the checks in docs/TESTING.md §1, on Windows and Linux runners
 ```

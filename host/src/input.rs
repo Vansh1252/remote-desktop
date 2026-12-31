@@ -1,20 +1,38 @@
 //! Remote input: the viewer's input messages (parsed once, in `route`) -> enigo.
 use std::collections::HashSet;
 
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+#[cfg(not(target_os = "linux"))]
+use enigo::Key;
+use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
 use serde::Deserialize;
 
 #[derive(Deserialize, Debug, PartialEq)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub(crate) enum Msg {
-    Move { x: f64, y: f64 },
-    Btn { b: u8, down: bool },
-    Wheel { dx: f64, dy: f64 },
-    Key { code: String, down: bool },
+    Move {
+        x: f64,
+        y: f64,
+    },
+    Btn {
+        b: u8,
+        down: bool,
+    },
+    Wheel {
+        dx: f64,
+        dy: f64,
+    },
+    Key {
+        code: String,
+        down: bool,
+    },
+    /// Typed text (a phone's keyboard has no key codes), whatever the keyboard layout here.
+    Text {
+        text: String,
+    },
     ReleaseAll,
 }
 
-/// How one physical key gets injected on Windows.
+/// How one physical key gets injected on Windows. Linux numbers its keys differently: `x_keycode`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum PhysKey {
     /// Set-1 scan code via `raw()`: layout independent, i.e. true physical key.
@@ -139,6 +157,45 @@ fn phys_key(code: &str) -> Option<PhysKey> {
     })
 }
 
+/// The X11 keycode of a key: Linux's own number (linux/input-event-codes.h) + 8. Linux took its numbers for the
+/// main block from the scan codes; only the extended and numpad keys have others.
+#[cfg(any(test, target_os = "linux"))]
+fn x_keycode(k: PhysKey) -> u16 {
+    8 + match k {
+        Scan(s) => s,
+        Vk(v) => match v {
+            0x0D => 96, // NumpadEnter
+            0x21 => 104,
+            0x22 => 109,
+            0x23 => 107,
+            0x24 => 102,
+            0x25 => 105,
+            0x26 => 103,
+            0x27 => 106,
+            0x28 => 108,
+            0x2C => 99,
+            0x2D => 110,
+            0x2E => 111,
+            0x5B => 125,
+            0x5C => 126,
+            0x5D => 127,
+            0x60 => 82, // Numpad0; then the three rows of three
+            0x61..=0x63 => 79 + (v - 0x61) as u16,
+            0x64..=0x66 => 75 + (v - 0x64) as u16,
+            0x67..=0x69 => 71 + (v - 0x67) as u16,
+            0x6A => 55,
+            0x6B => 78,
+            0x6D => 74,
+            0x6E => 83,
+            0x6F => 98,
+            0x90 => 69,
+            0xA3 => 97,
+            0xA5 => 100,
+            _ => 0, // KEY_RESERVED: nothing. Every key of `phys_key` is above (see the test).
+        },
+    }
+}
+
 /// Normalized [0,1] -> pixel in [0, size-1]. NaN -> 0.
 fn to_px(norm: f64, size: i32) -> i32 {
     (norm.clamp(0.0, 1.0) * f64::from(size - 1)).round() as i32
@@ -166,15 +223,15 @@ fn wheel_units(notches: f64) -> i32 {
 
 /// Scrolls `units` 120ths of a notch; positive = down / right, like the browser's deltas.
 /// Windows takes partial notches (that's how precision touchpads scroll smoothly) but enigo only sends
-/// whole ones, so on Windows this is our own SendInput.
-fn scroll(enigo: &mut Enigo, units: i32, axis: Axis) -> enigo::InputResult<()> {
+/// whole ones, so on Windows this is our own SendInput. Elsewhere `rest` saves them up until they make one.
+fn scroll(enigo: &mut dyn Desktop, rest: &mut i32, units: i32, axis: Axis) -> enigo::InputResult<()> {
     if units == 0 {
         return Ok(());
     }
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-        let _ = enigo;
+        let _ = (enigo, rest);
         // Windows' vertical wheel is positive = up.
         let (dw_flags, data) = match axis {
             Axis::Vertical => (MOUSEEVENTF_WHEEL, -units),
@@ -188,9 +245,21 @@ fn scroll(enigo: &mut Enigo, units: i32, axis: Axis) -> enigo::InputResult<()> {
     }
     #[cfg(not(windows))]
     {
-        let n = (f64::from(units) / 120.0).round() as i32;
+        let n = whole_notches(rest, units);
         if n == 0 { Ok(()) } else { enigo.scroll(n, axis) }
     }
+}
+
+/// The whole notches in `rest` + `units`; what is left stays in `rest`. Turning back starts from nothing.
+#[cfg(any(test, not(windows)))]
+fn whole_notches(rest: &mut i32, units: i32) -> i32 {
+    if rest.signum() == -units.signum() {
+        *rest = 0;
+    }
+    *rest += units;
+    let n = *rest / 120;
+    *rest %= 120;
+    n
 }
 
 /// `hwnd` is one of our own windows, or inside one (the webview's content belongs to another process).
@@ -203,18 +272,31 @@ fn own_window(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     pid == std::process::id()
 }
 
+/// What moves this PC's mouse and keyboard: enigo, or the portal on Wayland.
+pub(crate) trait Desktop: Mouse + Keyboard {}
+impl<T: Mouse + Keyboard> Desktop for T {}
+
+pub(crate) fn desktop() -> Result<Box<dyn Desktop>, String> {
+    #[cfg(target_os = "linux")]
+    if crate::linux::wayland() {
+        return Ok(Box::new(crate::portal::current().ok_or("the screen isn't shared")?));
+    }
+    Ok(Box::new(Enigo::new(&Settings::default()).map_err(|e| e.to_string())?))
+}
+
 pub struct Injector {
-    enigo: Enigo,
+    enigo: Box<dyn Desktop>,
     /// Where the last move went. The real pointer may get there a moment later.
     at: (i32, i32),
     keys: HashSet<PhysKey>,
     buttons: HashSet<Button>,
+    /// 120ths of a notch not scrolled yet, down and right (`scroll`).
+    wheel: [i32; 2],
 }
 
 impl Injector {
     pub fn new() -> Result<Self, String> {
-        let enigo = Enigo::new(&Settings::default()).map_err(|e| e.to_string())?;
-        Ok(Self { enigo, at: (0, 0), keys: HashSet::new(), buttons: HashSet::new() })
+        Ok(Self { enigo: desktop()?, at: (0, 0), keys: HashSet::new(), buttons: HashSet::new(), wheel: [0; 2] })
     }
 
     /// `msg` presses a button or key on RemoteDesk itself: its window, or its tray menu. Releases always pass.
@@ -235,11 +317,20 @@ impl Injector {
                     [sent, real].into_iter().any(|p| own_window(unsafe { WindowFromPoint(p) }))
                 }
                 // SAFETY: no arguments; null when no window has the focus.
-                Msg::Key { down: true, .. } => own_window(unsafe { GetForegroundWindow() }),
+                Msg::Key { down: true, .. } | Msg::Text { .. } => own_window(unsafe { GetForegroundWindow() }),
                 _ => false,
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        match msg {
+            Msg::Btn { down: true, .. } if crate::linux::wayland() => {
+                crate::x11::own_under_pointer_at(&[self.at, self.enigo.location().unwrap_or(self.at)])
+            }
+            Msg::Btn { down: true, .. } => crate::x11::own_under_pointer(),
+            Msg::Key { down: true, .. } | Msg::Text { .. } => crate::x11::own_focused(),
+            _ => false,
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = (msg, self.at);
             false
@@ -270,11 +361,14 @@ impl Injector {
                 };
                 self.enigo.button(btn, dir(down))
             }
-            Msg::Wheel { dx, dy } => scroll(&mut self.enigo, wheel_units(dy), Axis::Vertical)
-                .and_then(|()| scroll(&mut self.enigo, wheel_units(dx), Axis::Horizontal)),
+            Msg::Wheel { dx, dy } => {
+                let (enigo, [down, right]) = (&mut *self.enigo, &mut self.wheel);
+                scroll(enigo, down, wheel_units(dy), Axis::Vertical)
+                    .and_then(|()| scroll(enigo, right, wheel_units(dx), Axis::Horizontal))
+            }
             Msg::Key { ref code, down } => {
-                if cfg!(not(windows)) {
-                    return log::warn!("input: keyboard injection is Windows-only (scan codes)");
+                if cfg!(not(any(windows, target_os = "linux"))) {
+                    return log::warn!("input: no keyboard injection on this system yet");
                 }
                 let Some(k) = phys_key(code) else {
                     return log::warn!("input: unmapped key code {code:?}");
@@ -286,10 +380,14 @@ impl Injector {
                 };
                 self.key(k, dir(down))
             }
+            // Enter, Tab and Backspace come as keys: no control characters here.
+            Msg::Text { ref text } => self.enigo.text(&text.replace(char::is_control, "")),
             Msg::ReleaseAll => return self.release_all(),
         };
         if let Err(e) = res {
-            log::warn!("input: injection failed for {msg:?}: {e}");
+            // Not what was typed: it may be a password.
+            let what = if let Msg::Text { .. } = msg { "text".into() } else { format!("{msg:?}") };
+            log::warn!("input: injection failed for {what}: {e}");
         }
     }
 
@@ -307,6 +405,9 @@ impl Injector {
     }
 
     fn key(&mut self, k: PhysKey, d: Direction) -> enigo::InputResult<()> {
+        #[cfg(target_os = "linux")]
+        return self.enigo.raw(x_keycode(k), d);
+        #[cfg(not(target_os = "linux"))]
         match k {
             Scan(s) => self.enigo.raw(s, d),
             Vk(v) => self.enigo.key(Key::Other(v), d),
@@ -323,6 +424,8 @@ impl Drop for Injector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const KEY_TABLE: &str = include_str!("input.rs");
 
     /// A hidden window of ours and a child inside it are ours; the desktop's isn't.
     #[cfg(windows)]
@@ -351,6 +454,14 @@ mod tests {
         assert_eq!(phys_key("ArrowLeft"), Some(Vk(0x25)));
         assert_eq!(phys_key("Numpad4"), Some(Vk(0x64)));
         assert_eq!(phys_key("Bogus"), None);
+        // The same keys on Linux, as `xev` prints them.
+        let x = |code| x_keycode(phys_key(code).unwrap());
+        assert_eq!(["Escape", "KeyA", "F10", "F12", "IntlBackslash"].map(x), [9, 38, 76, 96, 94]);
+        assert_eq!(["ArrowUp", "ArrowLeft", "ArrowRight", "ArrowDown"].map(x), [111, 113, 114, 116]);
+        assert_eq!(["Numpad7", "Numpad5", "Numpad3", "Numpad0", "NumpadEnter"].map(x), [79, 84, 89, 90, 104]);
+        for vk in (0..=0xFF).filter(|v| KEY_TABLE.contains(&format!("=> Vk({v:#04X})"))) {
+            assert_ne!(x_keycode(Vk(vk)), 8, "{vk:#x} has no Linux key");
+        }
         assert_eq!(to_px(0.0, 1920), 0);
         assert_eq!(to_px(1.0, 1920), 1919);
         assert_eq!(to_px(0.5, 1921), 960);
@@ -366,5 +477,9 @@ mod tests {
         assert_eq!(wheel_units(-1.0), -120);
         assert_eq!(wheel_units(1e12), 6000);
         assert_eq!(wheel_units(f64::NAN), 0);
+        // Four quarter notches make one; turning back drops what was saved up.
+        let mut rest = 0;
+        assert_eq!([30, 30, 30, 30, 30, -120, 250].map(|u| whole_notches(&mut rest, u)), [0, 0, 0, 1, 0, -1, 2]);
+        assert_eq!(rest, 10);
     }
 }

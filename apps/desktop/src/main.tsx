@@ -30,6 +30,14 @@ window.addEventListener('dragover', e => {
 });
 window.addEventListener('drop', e => e.preventDefault());
 
+// iOS draws its keyboard over the page; shrink the page to what's left, so the remote screen stays visible above it.
+const vv = window.visualViewport;
+vv?.addEventListener('resize', () => {
+  if (vv.scale !== 1) return; // the user zoomed the page itself
+  document.getElementById("root")!.style.height = vv.height < innerHeight ? `${vv.height}px` : '';
+  scrollTo(0, 0);
+});
+
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <Boundary><App /></Boundary>

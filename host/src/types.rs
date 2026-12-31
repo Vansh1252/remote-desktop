@@ -122,7 +122,8 @@ pub enum HostEvent {
     },
     /// The pending request ended: answered, timed out, or the host stopped.
     RequestClosed,
-    /// Sharing stopped outside the UI. Only the embedder emits this; the engine never does.
+    /// Sharing stopped outside the UI: by the embedder, or by a Linux desktop (its Stop button, or the screen was
+    /// locked). In the second case the embedder should drop the `Host`.
     Stopped,
     Connected {
         name: String,

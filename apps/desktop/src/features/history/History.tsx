@@ -1,3 +1,4 @@
+import { inApp } from '../../lib/api';
 import { fmtId } from '../remote-session/rtc';
 import { fmtDuration, fmtWhen, type HistoryEntry } from '../../lib/utils';
 import { ConfirmButton, Icon } from '../../components/ui';
@@ -9,7 +10,7 @@ export default function History({ history, clear, ongoing, openDevice }: {
     <div className="page">
       <header className="page-head">
         <h1>History</h1>
-        <p className="muted">Sessions you started, and sessions where someone connected to this PC.</p>
+        <p className="muted">{inApp ? 'Sessions you started, and sessions where someone connected to this PC.' : 'Sessions you started.'}</p>
         {history.length > 0 && <div className="page-actions"><ConfirmButton label="Clear history" confirm="Click again to clear" onConfirm={clear} /></div>}
       </header>
       <section className="card">

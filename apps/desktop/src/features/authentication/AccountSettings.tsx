@@ -1,7 +1,7 @@
 // Accounts (docs/PROTOCOL.md §5.3): sign in here and on your other PCs; they list each other and connect without a code.
 import { useState, type FormEvent } from 'react';
 import { changePassword, deleteAccount, logIn, MIN_ACCOUNT_PASSWORD, normEmail, signUp, type Login } from './account';
-import { errText } from '../../lib/api';
+import { errText, inApp } from '../../lib/api';
 import type { Account } from '../../lib/settings';
 import { SecretInput } from '../../components/ui';
 
@@ -111,7 +111,7 @@ function SignedIn({ account, name, signIn, signOut }: { account: Account; name: 
   return (
     <div className="account-in">
       <p><strong className="ok">Signed in as {account.email}.</strong> Your PCs signed in to this account connect to each other without a code.
-        This PC appears on them while sharing is on.</p>
+        {inApp ? 'This PC appears on them while sharing is on.' : ''}</p>
       {form === null ? (
         <div className="account-actions">
           <button className="btn" onClick={() => signOut().catch(e => setError(errText(e)))}>Log out</button>

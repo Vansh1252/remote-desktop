@@ -47,7 +47,7 @@ fn save_identity(path: &Path, server: &str, ident: Option<(&str, &str)>) -> std:
         std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     match ident {
         Some((id, key)) => {
-            let key = crate::seal(key).unwrap_or_else(|_| key.to_owned()); // sealing is Windows-only
+            let key = crate::seal(key).unwrap_or_else(|_| key.to_owned()); // losing the ID is worse than a readable key
             all.insert(server.to_owned(), json!({"id": id, "key": key}))
         }
         None => all.remove(server),
@@ -221,9 +221,7 @@ mod tests {
         save_identity(&p, "http://a", Some(("123456789", "k1"))).unwrap();
         save_identity(&p, "https://b", Some(("987654321", "k2"))).unwrap();
         assert_eq!(load_identity(&p, "http://a"), Some(("123456789".into(), "k1".into())));
-        if cfg!(windows) {
-            assert!(!std::fs::read_to_string(&p).unwrap().contains("k1"), "the key is sealed");
-        }
+        assert!(!std::fs::read_to_string(&p).unwrap().contains("k1"), "the key is sealed");
         save_identity(&p, "http://a", None).unwrap();
         assert_eq!(load_identity(&p, "http://a"), None);
         assert_eq!(load_identity(&p, "https://b"), Some(("987654321".into(), "k2".into())));

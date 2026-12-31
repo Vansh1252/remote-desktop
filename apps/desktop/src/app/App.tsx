@@ -14,7 +14,7 @@ import { useConnect } from '../features/remote-session/useConnect';
 import Viewer from '../features/remote-session/Viewer';
 import SettingsPage from '../features/settings/Settings';
 import { useSettings } from '../features/settings/useSettings';
-import { deviceName, disconnectViewer, errText, isSealed, respondRequest, seal, setPermissions, startHosting, stopHosting, unseal } from '../lib/api';
+import { deviceName, disconnectViewer, errText, inApp, isSealed, respondRequest, seal, setPermissions, startHosting, stopHosting, unseal } from '../lib/api';
 import { hostOpts } from '../lib/settings';
 import { uid, useStored, type Device, type HistoryEntry, type Target, type Toast } from '../lib/utils';
 
@@ -129,7 +129,7 @@ export default function App() {
               <span className={`state-dot is-${sideState}`} aria-hidden="true" />
               <span className="side-device-text">
                 <strong>{name}</strong>
-                <span>{session ? 'Being controlled' : status?.hosting ? 'Sharing' : engineErr ? 'Sharing unavailable' : 'Not sharing'}</span>
+                <span>{!inApp ? 'Viewing only' : session ? 'Being controlled' : status?.hosting ? 'Sharing' : engineErr ? 'Sharing unavailable' : 'Not sharing'}</span>
               </span>
             </button>
           </nav>

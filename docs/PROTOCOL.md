@@ -151,6 +151,7 @@ the raw text size: JSON escaping can grow text a lot.
 | `{"t":"btn","b":0\|1\|2,"down":bool}` | DOM button numbers (0 left, 1 middle, 2 right). |
 | `{"t":"wheel","dx":num,"dy":num}` | Notches, fractions allowed (the viewer sends 120ths, Windows' `WHEEL_DELTA`), clamped ±50. Positive = down / right. Hosts before 0.1.x truncated to whole notches. |
 | `{"t":"key","code":"KeyA","down":bool}` | DOM `KeyboardEvent.code`. |
+| `{"t":"text","text":"..."}` | Typed text, whatever the host's keyboard layout; for phones, whose keyboards have no key codes. Max 4096 bytes; control characters are dropped (Enter, Tab and Backspace go as `key`). Only for hosts whose `hello` has `text: true`. |
 | `{"t":"release_all"}` | |
 | `{"t":"clip","text":"..."}` | Set host clipboard. Not sent if the serialized message exceeds `MAX_MSG` (the user is told). Ignored if `perms.clipboard` is off. |
 | `{"t":"chat","text":"..."}` | Max 4096 bytes of UTF-8 text. |
@@ -160,13 +161,13 @@ the raw text size: JSON escaping can grow text a lot.
 | `{"t":"file_end","id":n}` | Host answers with `file_done`. |
 | `{"t":"file_cancel","id":n}` | Host deletes the partial file. |
 
-Input messages (`move`, `btn`, `wheel`, `key`) are ignored while `perms.control` is off.
+Input messages (`move`, `btn`, `wheel`, `key`, `text`) are ignored while `perms.control` is off.
 Files are ignored (and answered `file_done ok:false`) while `perms.files` is off.
 
 ### Host → viewer
 | Message | Notes |
 |---|---|
-| `{"t":"hello","v":2,"name":"HOST-PC","monitors":[{"i":0,"name":"Display 1","w":1920,"h":1080,"primary":true}],"monitor":0,"quality":"balanced","perms":{"control":true,"clipboard":true,"files":true},"resume":"<32 hex>"}` | Sent when the channel opens. `resume`: see §1; the viewer keeps it for reconnects. |
+| `{"t":"hello","v":2,"name":"HOST-PC","monitors":[{"i":0,"name":"Display 1","w":1920,"h":1080,"primary":true}],"monitor":0,"quality":"balanced","perms":{"control":true,"clipboard":true,"files":true},"resume":"<32 hex>","text":true}` | Sent when the channel opens. `resume`: see §1; the viewer keeps it for reconnects. |
 | `{"t":"perms","perms":{...}}` | Host user changed what the viewer may do. |
 | `{"t":"monitor","i":n}` | Streaming monitor `n` now: the answer to every `monitor` request, valid or not (switches at most every 250 ms). |
 | `{"t":"cursor","x":0..1,"y":0..1,"v":bool,"s":str}` | Host pointer, normalized to the streamed monitor, ≤ 30/s, only when it moved or changed shape. `v:false` = pointer is on another monitor. `s` = shape as a CSS cursor name (`default`, `text`, `pointer`, `wait`, `progress`, `crosshair`, `not-allowed`, `help`, `move`, `ew-resize`, `ns-resize`, `nwse-resize`, `nesw-resize`); older hosts omit it. |
@@ -194,7 +195,7 @@ de-duplicated (`a (1).txt`). A file that sends more bytes than its declared `siz
 | `send_chat` | `text: string` | `()` (host user → viewer) |
 | `discover` | | `Peer[]` (~1.2 s) |
 | `device_name` | | `string` |
-| `seal` | `text: string` | `string`: `"dpapi:" + hex`, the text sealed with Windows DPAPI for this Windows account. The UI saves passwords (unattended, address book) only in this form. |
+| `seal` | `text: string` | `string`: `"dpapi:" + hex`, the text sealed with Windows DPAPI for this Windows account; on Linux `"sealed:" + hex`, encrypted with this account's key file. The UI saves passwords (unattended, address book) only in this form. |
 | `unseal` | `text: string` | `string`: what `seal` sealed; text without the prefix comes back unchanged (one just typed, or saved in plain text by an older version). Error if another account or PC sealed it. |
 | `clipboard_read` | `since: number \| null` | `{ seq: number, text: string \| null }`. `text` is null when the clipboard's change counter still equals `since` (cheap to poll) or it holds no text. |
 | `clipboard_write` | `text: string` | `()` |
@@ -231,7 +232,7 @@ Event `host-event` (emitted by the shell, payload tagged by `kind`):
 ```
 { kind: "request", id, name, ip, via, expires_ms }  someone is waiting for approval (shell also shows + focuses the window)
 { kind: "request_closed" }          the pending request ended (answered, timed out, or the viewer gave up)
-{ kind: "stopped" }                 sharing stopped outside the UI (tray menu)
+{ kind: "stopped" }                 sharing stopped outside the UI (tray menu, or the Linux desktop's own Stop button)
 { kind: "connected", name, ip, via }
 { kind: "disconnected" }
 { kind: "chat", text }              viewer → host user

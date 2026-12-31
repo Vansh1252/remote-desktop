@@ -1,6 +1,10 @@
 // Typed wrappers for the Tauri commands/events. Contract: docs/PROTOCOL.md §4. Don't change without updating both sides.
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { download, webDeviceName, webStatus } from './web.ts';
+
+/** The desktop app; false = a plain browser (web.ts), which can only view and control other PCs. */
+export const inApp = '__TAURI_INTERNALS__' in globalThis;
 
 export type Perms = { control: boolean; clipboard: boolean; files: boolean };
 // server: connection server base URL (§5); null = internet off.
@@ -39,25 +43,29 @@ export type HostEvent =
 export type Clip = { seq: number; text: string | null };
 
 export const startHosting = (opts: HostOptions) => invoke<HostStatus>('start_hosting', { opts });
-export const updateHostOptions = (opts: HostOptions) => invoke<void>('update_host_options', { opts });
+export const updateHostOptions = async (opts: HostOptions) => { if (inApp) await invoke<void>('update_host_options', { opts }); };
 export const stopHosting = () => invoke<void>('stop_hosting');
-export const hostStatus = () => invoke<HostStatus>('host_status');
+export const hostStatus = async () => (inApp ? invoke<HostStatus>('host_status') : webStatus());
 export const disconnectViewer = () => invoke<void>('disconnect_viewer');
 export const respondRequest = (id: number, accept: boolean) => invoke<void>('respond_request', { id, accept });
 export const setPermissions = (perms: Perms) => invoke<void>('set_permissions', { perms });
 export const sendChat = (text: string) => invoke<void>('send_chat', { text });
 export const discover = () => invoke<Peer[]>('discover');
-export const deviceName = () => invoke<string>('device_name');
-// Saved passwords at rest: DPAPI-sealed ("dpapi:…"), readable only by this Windows account. unseal passes plain text through.
-export const seal = (text: string) => invoke<string>('seal', { text });
-export const unseal = (text: string) => invoke<string>('unseal', { text });
-export const isSealed = (s: string) => s.startsWith('dpapi:');
+export const deviceName = async () => (inApp ? invoke<string>('device_name') : webDeviceName());
+// Saved passwords at rest: sealed by the engine (host/src/vault.rs), readable only by this account on this PC. unseal passes
+// plain text through.
+// shortcut: a browser has nothing like it, so there they stay as they are in its storage, protected by the device's lock and
+// disk encryption only; ask for the password on each visit if browsers on shared computers become a use.
+export const seal = async (text: string) => (inApp ? invoke<string>('seal', { text }) : text);
+export const unseal = async (text: string) => (inApp ? invoke<string>('unseal', { text }) : text);
+export const isSealed = (s: string) => /^(dpapi|sealed):/.test(s);
 export const clipboardRead = (since: number | null) => invoke<Clip>('clipboard_read', { since });
-export const clipboardWrite = (text: string) => invoke<void>('clipboard_write', { text });
+export const clipboardWrite = async (text: string) => (inApp ? invoke<void>('clipboard_write', { text }) : navigator.clipboard.writeText(text));
 // Raw bytes as the invoke body: no base64, no JSON.
-export const saveScreenshot = (png: Uint8Array) => invoke<string>('save_screenshot', png);
+export const saveScreenshot = async (png: Uint8Array) => (inApp ? invoke<string>('save_screenshot', png) : download(png));
 export const openFolder = (which: 'received' | 'screenshots') => invoke<void>('open_folder', { which });
-export const onHostEvent = (f: (e: HostEvent) => void): Promise<UnlistenFn> => listen<HostEvent>('host-event', e => f(e.payload));
+export const onHostEvent = async (f: (e: HostEvent) => void): Promise<UnlistenFn> =>
+  (inApp ? listen<HostEvent>('host-event', e => f(e.payload)) : () => {});
 
 // The code goes after the #: browsers never send that part, so the plain-HTTP page load doesn't carry it.
 export const shareLink = (s: HostStatus, addr: string) =>

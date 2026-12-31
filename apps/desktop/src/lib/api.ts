@@ -59,8 +59,9 @@ export const saveScreenshot = (png: Uint8Array) => invoke<string>('save_screensh
 export const openFolder = (which: 'received' | 'screenshots') => invoke<void>('open_folder', { which });
 export const onHostEvent = (f: (e: HostEvent) => void): Promise<UnlistenFn> => listen<HostEvent>('host-event', e => f(e.payload));
 
+// The code goes after the #: browsers never send that part, so the plain-HTTP page load doesn't carry it.
 export const shareLink = (s: HostStatus, addr: string) =>
-  `http://${addr.includes(':') ? `[${addr}]` : addr}:${s.port}/?token=${s.token}`;
+  `http://${addr.includes(':') ? `[${addr}]` : addr}:${s.port}/#token=${s.token}`;
 export const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 // ---- Limits and presets from docs/PROTOCOL.md. host/ has the same numbers: change both together. ----

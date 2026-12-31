@@ -1,4 +1,4 @@
-// /account/* routes (PROTOCOL §5.3): signup, login, logout, the account's device list, revocation.
+// /account/* routes (PROTOCOL §5.3): signup, login, logout, password change, deletion, the account's device list, revocation.
 import { createPublicKey, verify } from 'node:crypto';
 import { HttpError, readBody, reply } from './http.js';
 import { ipKey, limiter } from './limits.js';
@@ -11,6 +11,9 @@ const HEX32_RE = /^[0-9a-f]{64}$/; // auth, and Ed25519 public keys
 const SIG_RE = /^[0-9a-f]{128}$/;
 const MAX_EMAIL = 254;
 const MAX_REVOKED = 500; // the engine's auth::MAX_REVOKED
+const MAX_DEVICE_NAME = 64;
+// shortcut: the list shows only the newest 100 keys, so the app's reply cap holds; locking some out shows older ones.
+const MAX_KEYS = 100;
 // Wrong passwords per account per minute, from all IPs together. Well above the per-IP login limit (10),
 // so one attacker can't lock the owner out, yet guessing from many IPs stays slow.
 const LOGIN_FAILS_PER_EMAIL = 100;
@@ -27,6 +30,9 @@ const listOk = (l) => Number.isSafeInteger(l?.v) && l.v > 0 && Array.isArray(l.r
 
 /** Account emails compare case-insensitively; the app salts with the same normalized form. */
 export const normEmail = (s) => s.trim().toLowerCase();
+
+/** A PC's name as the device list shows it. */
+export const deviceLabel = (s) => (typeof s === 'string' ? s.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, MAX_DEVICE_NAME) : '');
 
 const json = (res, status, v) => reply(res, status, JSON.stringify(v), 'application/json');
 /** The request's JSON object body, or a 400. */
@@ -58,6 +64,17 @@ export function createAccounts({ db, online, clientIp }) {
     return sess;
   };
 
+  /** Runs `check` (a db call that tests the password) within the guess limits. Falsy: the error reply is sent. */
+  const withPassword = (res, ip, e, check) => {
+    if (!loginLimit.allow(ip) || loginFails.over(e)) return void reply(res, 429, 'too many attempts');
+    const ok = check();
+    if (!ok) {
+      loginFails.allow(e);
+      reply(res, 401, 'wrong email or password');
+    }
+    return ok;
+  };
+
   // PROTOCOL §5.3. Every route is rate-limited per IP first; login also per email, so a botnet can't
   // spread its guesses at one password across many addresses.
   async function account(req, res, path) {
@@ -69,20 +86,30 @@ export function createAccounts({ db, online, clientIp }) {
       const e = email(b.email);
       if (!EMAIL_RE.test(e) || ![b.auth, b.pub, b.device].every((x) => HEX32_RE.test(x))) return reply(res, 400, 'bad request');
       if (!signupLimit.allow(ipKey(clientIp(req), 3))) return reply(res, 429, 'too many attempts');
-      const token = db.signup(e, b.auth, b.pub, b.device);
+      const token = db.signup(e, b.auth, b.pub, b.device, deviceLabel(b.name));
       return token ? json(res, 200, { token }) : reply(res, 409, 'account exists');
     }
     if (req.method === 'POST' && path === '/account/login') {
       const b = await readJson(req);
       const e = email(b.email);
       if (!EMAIL_RE.test(e) || ![b.auth, b.pub, b.device].every((x) => HEX32_RE.test(x))) return reply(res, 400, 'bad request');
-      if (!loginLimit.allow(ip) || loginFails.over(e)) return reply(res, 429, 'too many attempts');
-      const ok = db.login(e, b.auth, b.pub, b.device);
-      if (!ok) {
-        loginFails.allow(e);
-        return reply(res, 401, 'wrong email or password');
-      }
-      return json(res, 200, ok);
+      const ok = withPassword(res, ip, e, () => db.login(e, b.auth, b.pub, b.device, deviceLabel(b.name)));
+      return ok && json(res, 200, ok);
+    }
+    // These two take the password again, not a login token: a stolen PC's login must not be enough.
+    if (req.method === 'POST' && path === '/account/password') {
+      const b = await readJson(req);
+      const e = email(b.email);
+      if (!EMAIL_RE.test(e) || ![b.auth, b.new_auth, b.pub, b.device].every((x) => HEX32_RE.test(x))) return reply(res, 400, 'bad request');
+      const next = { auth: b.new_auth, pub: b.pub, device: b.device, name: deviceLabel(b.name) };
+      const ok = withPassword(res, ip, e, () => db.changePassword(e, b.auth, next));
+      return ok && (ok.same ? reply(res, 409, 'same password') : json(res, 200, ok));
+    }
+    if (req.method === 'POST' && path === '/account/delete') {
+      const b = await readJson(req);
+      const e = email(b.email);
+      if (!EMAIL_RE.test(e) || !HEX32_RE.test(b.auth)) return reply(res, 400, 'bad request');
+      return withPassword(res, ip, e, () => db.deleteAccount(e, b.auth)) && reply(res, 204, '');
     }
     if (req.method === 'POST' && path === '/account/logout') {
       const m = /^Bearer (.{1,256})$/.exec(req.headers.authorization ?? '');
@@ -90,10 +117,14 @@ export function createAccounts({ db, online, clientIp }) {
       return reply(res, 204, '');
     }
     if (req.method === 'GET' && path === '/account/devices') {
-      const { account } = signedIn(req);
+      const { account, device: own } = signedIn(req);
       const devices = db.devices(account).map(({ id, name, device }) =>
         ({ id, name: name ?? '', online: online.has(id), device: device ?? null }));
-      return json(res, 200, { devices, revoked: db.keys(account).revoked });
+      const { revoked } = db.keys(account);
+      // The other PCs that hold a key but aren't in `devices` (never shared, or logged out): they can be locked out too.
+      const shown = new Set([own, ...devices.map((d) => d.device), ...(revoked?.revoked ?? [])]);
+      const keys = db.deviceKeys(account).filter((k) => !shown.has(k.device)).slice(0, MAX_KEYS);
+      return json(res, 200, { devices, keys, revoked });
     }
     if (req.method === 'POST' && path === '/account/revoke') {
       const { account } = signedIn(req);
@@ -107,8 +138,9 @@ export function createAccounts({ db, online, clientIp }) {
       return db.revoke(account, kept) ? reply(res, 204, '') : reply(res, 409, 'not newer');
     }
     if (req.method === 'DELETE' && dev) {
-      const { account } = signedIn(req);
-      return db.unlink(account, dev[1]) ? reply(res, 204, '') : reply(res, 404, 'not found');
+      const { account, device: own } = signedIn(req);
+      const r = db.unlink(account, dev[1], own);
+      return r === 'ok' ? reply(res, 204, '') : r === 'none' ? reply(res, 404, 'not found') : reply(res, 409, 'revoke it instead');
     }
     reply(res, 404, 'not found');
   }

@@ -127,10 +127,11 @@ function fingerprints(sdp) {
 
 const $ = id => document.getElementById(id);
 const video = $('v'), stage = $('stage'), wrap = $('wrap'), statusEl = $('status'), statsEl = $('stats');
-// The session code leaves the address bar (and so browser history and bookmarks) right away; this tab
-// keeps it for Reconnect and reloads.
-const token = new URLSearchParams(location.search).get('token') || sessionStorage.getItem('token') || '';
+// The session code comes after the #, which browsers never send: this page arrives over plain HTTP. It leaves
+// the address bar (and so browser history and bookmarks) right away; this tab keeps it for Reconnect and reloads.
+const token = new URLSearchParams(location.hash.slice(1)).get('token') || sessionStorage.getItem('token') || '';
 if (token) { sessionStorage.setItem('token', token); history.replaceState(null, '', location.pathname); }
+addEventListener('hashchange', () => location.reload()); // a new link opened in this tab doesn't load the page again
 let pc = null, dc = null, statsTimer = 0, lastBytes = 0, lastTs = 0, keyFn = null;
 const key = () => (keyFn ??= authKey(token)); // ~0.3 s, once per page
 
@@ -140,7 +141,7 @@ function send(m) { if (dc && dc.readyState === 'open') dc.send(JSON.stringify(m)
 async function connect() {
   if (pc) { send({ t: 'release_all' }); pc.close(); }
   clearInterval(statsTimer); lastBytes = 0; lastTs = 0; statsEl.textContent = '';
-  if (!token) return setStatus('missing ?token= in URL', 'failed');
+  if (!token) return setStatus('missing #token= in URL', 'failed');
   setStatus('connecting');
   const p = pc = new RTCPeerConnection();
   p.addTransceiver('video', { direction: 'recvonly' });

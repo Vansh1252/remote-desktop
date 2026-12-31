@@ -13,8 +13,10 @@ use serde_json::json;
 use webrtc::peer_connection::RTCIceServer;
 
 use crate::auth::{
-    GLOBAL_FAILS, account_answer, account_offer_ok, answer_mac, fingerprints, hex, pake_respond, proves, random_scalar,
+    Credential, GLOBAL_FAILS, account_answer, account_offer_ok, answer_mac, fingerprints, hex, pake_respond, proves,
+    random_scalar,
 };
+use crate::discovery::lan_source;
 use crate::{ApprovalRequest, HostEvent, MAX_NAME, Pending, Shared, Via, answer, clean, now_ms};
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -109,8 +111,10 @@ pub(crate) fn serve(listener: TcpListener, sh: Arc<Shared>, rt: tokio::runtime::
             std::thread::sleep(Duration::from_millis(10)); // e.g. out of sockets: don't spin
             continue;
         };
-        let Some(slot) = stream.peer_addr().ok().and_then(|a| conns.take(a.ip())) else {
-            continue; // over the cap: dropping the stream closes it
+        // This network only, like discovery: on a PC with a public address the port must not face the internet.
+        let peer = stream.peer_addr().ok().map(|a| a.ip()).filter(|ip| lan_source(*ip));
+        let Some(slot) = peer.and_then(|ip| conns.take(ip)) else {
+            continue; // not from here, or over the cap: dropping the stream closes it
         };
         let (sh, rt) = (sh.clone(), rt.clone());
         // Own thread per connection: an offer can wait 30 s for the host user's approval.
@@ -251,7 +255,7 @@ pub(crate) fn handle_offer(
         }
         let password = sh.opts.lock().unwrap().password.clone();
         let (y, key) = pake_respond(password.as_deref(), x, random_scalar()).ok_or((400, "bad pake".to_owned()))?;
-        let sid = sh.pakes.lock().unwrap().add(key, now);
+        let sid = sh.pakes.lock().unwrap().add(ip, key, now);
         return Ok(json!({"type": "pake", "pake": hex(&y), "sid": sid}).to_string());
     }
 
@@ -266,7 +270,7 @@ pub(crate) fn handle_offer(
         .ok_or((400, "offer without a DTLS fingerprint".to_owned()))?;
 
     let me = sh.online.lock().unwrap().id.clone(); // our ID on the server: account logins name it
-    let (ask, resumed, by_code, key, device) = {
+    let (ask, resumed, code, key, cred) = {
         let mut lim = sh.limiter.lock().unwrap();
         let now = Instant::now();
         if lim.blocked(ip, now) {
@@ -275,40 +279,44 @@ pub(crate) fn handle_offer(
         let opts = sh.opts.lock().unwrap();
         let auth = if let Some((sid, tag)) = proof.strip_prefix("pw2.").and_then(|r| r.split_once('.')) {
             let k = sh.pakes.lock().unwrap().take(sid, now).filter(|_| opts.password.is_some());
-            k.filter(|k| proves(k, tag, &offer_fp, raw_name)).map(|k| (Auth::Password, Proof::Mac(k), None, None))
+            let cred = opts.password.clone().map(Credential::Password);
+            k.filter(|k| proves(k, tag, &offer_fp, raw_name)).map(|k| (Auth::Password, Proof::Mac(k), None, cred))
         } else if let Some(tag) = proof.strip_prefix("v3.") {
-            let code_key = sh.code.lock().unwrap().1.clone();
+            let (code, code_key) = sh.code.lock().unwrap().clone();
             if proves(&code_key, tag, &offer_fp, raw_name) {
-                Some((Auth::Code, Proof::Mac(code_key), None, None))
+                Some((Auth::Code, Proof::Mac(code_key), Some(code), None))
             } else {
                 sh.resumes
                     .lock()
                     .unwrap()
                     .valid(tag, &offer_fp, raw_name, now)
-                    .map(|(t, k, d)| (Auth::Resume, Proof::Mac(k), Some(t), d))
+                    .map(|(t, k, c)| (Auth::Resume, Proof::Mac(k), Some(t), c))
             }
         } else if let Some(cred) = proof.strip_prefix("ac1.") {
             // One of our account's PCs (§5.3). Only over the server: with no ID there is nothing to bind it to.
-            let ok = opts
+            let member = opts
                 .account
                 .as_ref()
                 .zip(me.as_deref())
-                .is_some_and(|(a, me)| account_offer_ok(a, cred, &offer_fp, raw_name, me));
-            // The device key (checked lowercase) tags the session, so revoking it ends the session (§5.3).
-            ok.then(|| (Auth::Account, Proof::Account, None, Some(cred[..64].to_owned())))
+                .filter(|(a, me)| account_offer_ok(a, cred, &offer_fp, raw_name, me));
+            // The device key was checked to be lowercase, as the revoked list is (§5.3).
+            member.map(|(a, _)| {
+                let by = Credential::Account { account: a.account_pub.clone(), device: cred[..64].to_owned() };
+                (Auth::Account, Proof::Account, None, Some(by))
+            })
         } else {
             None
         };
         match auth {
-            Some((Auth::Resume, k, t, d)) => (false, t, false, k, d),
-            Some((Auth::Code, k, ..)) => (opts.require_approval, None, true, k, None),
+            Some((Auth::Resume, k, t, c)) => (false, t, None, k, c),
+            Some((Auth::Code, k, code, _)) => (opts.require_approval, None, code, k, None),
             // Our own account: never asks, even with require_approval, and doesn't spend the code.
-            Some((Auth::Account, k, _, d)) => (false, None, false, k, d),
+            Some((Auth::Account, k, _, c)) => (false, None, None, k, c),
             // Guessing from many addresses: right and wrong passwords alike get 429 (no oracle, no
             // count) until the window ends. Random codes and resume tokens don't need this, so they
             // keep working: the flood can only pause unattended password access.
             _ if lim.flooded(now) => return Err((429, "too many attempts".into())),
-            Some((Auth::Password, k, ..)) => (false, None, false, k, None),
+            Some((Auth::Password, k, _, c)) => (false, None, None, k, c),
             None => {
                 let n = lim.fail(ip, now);
                 drop((opts, lim));
@@ -326,7 +334,7 @@ pub(crate) fn handle_offer(
     if ask && !approve(sh, viewer.clone()) {
         return Err((403, "declined".into()));
     }
-    let local = rt.block_on(answer(sh.clone(), body, viewer, resumed, by_code, device, ice)).map_err(|e| {
+    let local = rt.block_on(answer(sh.clone(), body, viewer, resumed, code, cred, ice)).map_err(|e| {
         log::warn!("offer failed: {e}");
         (500, e.to_string())
     })?;
@@ -527,12 +535,26 @@ mod tests {
         r.clear();
         assert!(!ok(&mut r, "x"), "cleared by Disconnect");
 
-        r.add("pc1", Some("aa".into()));
-        r.add("pc2", Some("bb".into()));
+        let (aa, bb) = ("aa".repeat(32), "bb".repeat(32));
+        let mut opts = shared(None).opts.lock().unwrap().clone();
+        opts.account = Some(host_account(&[&aa]));
+        let by = |o: &HostOptions, device: &str| {
+            let account = o.account.as_ref().unwrap().account_pub.clone();
+            Some(Credential::Account { account, device: device.into() })
+        };
+        r.add("pc1", by(&opts, &aa));
+        r.add("pc2", by(&opts, &bb));
         r.add("code", None);
-        r.revoke_devices(&["aa".into()]);
+        r.drop_invalid(&opts);
         assert!(!ok(&mut r, "pc1"), "its device key was revoked");
         assert!(ok(&mut r, "pc2") && ok(&mut r, "code"), "other sessions' tokens stay");
+        opts.account.as_mut().unwrap().account_pub = "cc".repeat(32);
+        r.drop_invalid(&opts);
+        assert!(!ok(&mut r, "pc2"), "the password changed: a new account key");
+        r.add("pc3", by(&opts, &bb));
+        opts.account = None;
+        r.drop_invalid(&opts);
+        assert!(!ok(&mut r, "pc3") && ok(&mut r, "code"), "signed out; a session code's token stays");
     }
 
     #[test]
@@ -777,13 +799,20 @@ mod tests {
         // Handshakes expire and are capped.
         let t0 = Instant::now();
         let mut p = Pakes::default();
-        let first = p.add([1; 32], t0);
-        let late = p.add([2; 32], t0);
+        let ip = |n: u32| IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + n));
+        let first = p.add(ip(0), [1; 32], t0);
+        let late = p.add(ip(0), [2; 32], t0);
         assert!(p.take(&late, t0 + PAKE_TTL).is_none(), "expired");
         let mut p = Pakes::default();
-        let first2 = p.add([1; 32], t0);
+        let first2 = p.add(ip(0), [1; 32], t0);
         for _ in 0..MAX_PAKES {
-            p.add([3; 32], t0);
+            p.add(ip(1), [3; 32], t0);
+        }
+        assert_eq!(p.0.len(), 1 + MAX_PAKES_PER_IP, "one client only pushes out its own");
+        assert!(p.take(&first2, t0).is_some());
+        let first2 = p.add(ip(0), [1; 32], t0);
+        for n in 0..MAX_PAKES as u32 {
+            p.add(ip(100 + n), [3; 32], t0);
         }
         assert!(p.take(&first2, t0).is_none(), "the oldest gave way");
         assert_eq!(p.0.len(), MAX_PAKES);

@@ -11,7 +11,7 @@ use curve25519_dalek::traits::Identity;
 use ring::signature::{self, Ed25519KeyPair, KeyPair};
 use ring::{digest, hmac, pbkdf2};
 
-use crate::Account;
+use crate::{Account, HostOptions};
 
 pub(crate) const MAX_FAILS: u32 = 5;
 /// Wrong secrets from all IPs together per LOCKOUT window before password logins pause (`Limiter`).
@@ -22,6 +22,8 @@ pub(crate) const RESUME_GRACE: Duration = Duration::from_secs(60);
 /// Password handshakes waiting for their second request (`Pakes`), and how long each may wait.
 pub(crate) const MAX_PAKES: usize = 64;
 pub(crate) const PAKE_TTL: Duration = Duration::from_secs(60);
+/// Of those, how many per IP (`limit_key`), so one client can't push everyone else's out.
+pub(crate) const MAX_PAKES_PER_IP: usize = 4;
 
 // ---- Proof of the secret (PROTOCOL.md §1.1) ----
 // The viewer never sends the code/password: whoever relays the SDP (the LAN, the connection server)
@@ -107,6 +109,29 @@ fn member_ok(acct: &Account, cred: &str, msg: &str) -> bool {
         && ed25519_ok(device, msg.as_bytes(), sig)
 }
 
+/// What let a viewer in, kept with its session and resume token: once it no longer holds, both end.
+/// None for a session code, which is spent by then. No Debug: it would print the password.
+#[derive(Clone)]
+pub(crate) enum Credential {
+    /// An account login: the account's and the viewer's device public keys, hex.
+    Account { account: String, device: String },
+    /// The unattended password, as it was then.
+    Password(String),
+}
+
+impl Credential {
+    /// Still signed in to that same account (a password change makes a new account key) and the device key isn't
+    /// revoked; or the unattended password is still that one.
+    pub(crate) fn holds(&self, opts: &HostOptions) -> bool {
+        match self {
+            Credential::Account { account, device } => {
+                opts.account.as_ref().is_some_and(|a| a.account_pub == *account && !a.revoked.contains(device))
+            }
+            Credential::Password(p) => opts.password.as_ref() == Some(p),
+        }
+    }
+}
+
 /// This PC's device key pair, from its seed.
 fn device_pair(acct: &Account) -> Option<Ed25519KeyPair> {
     Ed25519KeyPair::from_seed_unchecked(&unhex(&acct.device_seed)?).ok()
@@ -184,25 +209,30 @@ pub(crate) fn pake_respond(password: Option<&str>, x_hex: &str, y: Scalar) -> Op
     Some((yb, pake_key(&xb, &yb, y * (x - w * spake_m()), &w)))
 }
 
-/// Handshakes between their two requests: (sid, key, started). Single-use; PAKE_TTL each; at most
-/// MAX_PAKES, the oldest dropped first (a flood can only make a password login retry).
+/// Handshakes between their two requests: (sid, key, started, whose). Single-use; PAKE_TTL each; at most
+/// MAX_PAKES_PER_IP and MAX_PAKES, the oldest dropped first (a flood can only make a password login retry).
 #[derive(Default)]
-pub(crate) struct Pakes(pub(crate) Vec<(String, [u8; 32], Instant)>);
+pub(crate) struct Pakes(pub(crate) Vec<(String, [u8; 32], Instant, IpAddr)>);
 
 impl Pakes {
-    pub(crate) fn add(&mut self, key: [u8; 32], now: Instant) -> String {
-        self.0.retain(|(_, _, t)| now.duration_since(*t) < PAKE_TTL);
+    pub(crate) fn add(&mut self, ip: IpAddr, key: [u8; 32], now: Instant) -> String {
+        let ip = limit_key(ip);
+        self.0.retain(|(_, _, t, _)| now.duration_since(*t) < PAKE_TTL);
+        if self.0.iter().filter(|p| p.3 == ip).count() >= MAX_PAKES_PER_IP {
+            let own = self.0.iter().position(|p| p.3 == ip).expect("just counted");
+            self.0.remove(own);
+        }
         if self.0.len() >= MAX_PAKES {
             self.0.remove(0);
         }
         let sid = format!("{:016x}", rand::random::<u64>());
-        self.0.push((sid.clone(), key, now));
+        self.0.push((sid.clone(), key, now, ip));
         sid
     }
 
     pub(crate) fn take(&mut self, sid: &str, now: Instant) -> Option<hmac::Key> {
-        self.0.retain(|(_, _, t)| now.duration_since(*t) < PAKE_TTL);
-        let i = self.0.iter().position(|(s, _, _)| s == sid)?;
+        self.0.retain(|(_, _, t, _)| now.duration_since(*t) < PAKE_TTL);
+        let i = self.0.iter().position(|(s, ..)| s == sid)?;
         Some(hmac::Key::new(hmac::HMAC_SHA256, &self.0.remove(i).1))
     }
 
@@ -255,19 +285,19 @@ impl Limiter {
 }
 
 /// Resume tokens (`hello.resume`): one per session, each `(token, its key, when its session ended,
-/// the account device key that first let it in)`. Valid while the session is live and for
+/// the credential that first let it in)`. Valid while the session is live and for
 /// RESUME_GRACE after it ends. Single-use, but used up only when a session started with it connects,
 /// so an attempt whose ICE fails doesn't burn it.
-/// A valid resume token: `(token, its key, its device key)`.
-pub(crate) type Resumed = (String, hmac::Key, Option<String>);
+/// A valid resume token: `(token, its key, its credential)`.
+pub(crate) type Resumed = (String, hmac::Key, Option<Credential>);
 
 #[derive(Default)]
-pub(crate) struct Resumes(Vec<(String, hmac::Key, Option<Instant>, Option<String>)>);
+pub(crate) struct Resumes(Vec<(String, hmac::Key, Option<Instant>, Option<Credential>)>);
 
 impl Resumes {
-    /// The session holding `token` is live. `device`: its account device key, if it came in by one.
-    pub(crate) fn add(&mut self, token: &str, device: Option<String>) {
-        self.0.push((token.to_owned(), auth_key(token), None, device));
+    /// The session holding `token` is live. `cred`: what first let it in, unless a session code.
+    pub(crate) fn add(&mut self, token: &str, cred: Option<Credential>) {
+        self.0.push((token.to_owned(), auth_key(token), None, cred));
     }
 
     /// The session holding `token` ended on its own (not kicked): start its grace period.
@@ -283,16 +313,16 @@ impl Resumes {
         self.0.retain(|(t, ..)| t != token);
     }
 
-    /// Drops the tokens of device keys the account revoked: a locked-out PC can't resume either.
-    pub(crate) fn revoke_devices(&mut self, revoked: &[String]) {
-        self.0.retain(|(.., d)| d.as_ref().is_none_or(|d| !revoked.contains(d)));
+    /// Drops the tokens whose credential no longer holds: a locked-out PC can't resume either.
+    pub(crate) fn drop_invalid(&mut self, opts: &HostOptions) {
+        self.0.retain(|(.., c)| c.as_ref().is_none_or(|c| c.holds(opts)));
     }
 
     pub(crate) fn clear(&mut self) {
         self.0.clear();
     }
 
-    /// The valid token (its key and device) that `tag` proves, if any. It stays valid until `consume`d.
+    /// The valid token (its key and credential) that `tag` proves, if any. It stays valid until `consume`d.
     pub(crate) fn valid(&mut self, tag: &str, offer_fp: &str, name: &str, now: Instant) -> Option<Resumed> {
         self.0.retain(|(_, _, end, _)| end.is_none_or(|e| now.duration_since(e) < RESUME_GRACE));
         self.0

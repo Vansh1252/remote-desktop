@@ -198,9 +198,9 @@ signaling. See [§10](#10-security-model).
 
 ### 3.5 coturn REST credentials (`use-auth-secret`)
 
-**Decision.** `iceServers()` in `server/src/turn.js` builds a TURN username `<unix expiry>:rd` and a
-credential `base64(HMAC-SHA1(TURN_SECRET, username))`, valid for 24 h (`TURN_TTL_S`). coturn is
-started with `--use-auth-secret --static-auth-secret=${TURN_SECRET}` and recomputes the same HMAC.
+**Decision.** `iceServers()` in `server/src/turn.js` builds a TURN username
+`<unix expiry>:<hash of the client's IP>` and a credential `base64(HMAC-SHA1(TURN_SECRET, username))`, valid for 24 h (`TURN_TTL_S`). coturn is
+started with `--use-auth-secret` and the same secret (in its config file, not on its command line) and recomputes the same HMAC.
 
 **Why.** The two services share no state, only the secret. There is no user database in coturn, no
 provisioning call and nothing to clean up. A leaked credential expires by itself.
@@ -214,8 +214,10 @@ provisioning call and nothing to clean up. A leaked credential expires by itself
   The server refuses to start instead of handing out credentials anyone could forge.
 - If `TURN_URLS` or `TURN_SECRET` is missing, `/ice` returns STUN only. That is enough on a LAN and
   for most home networks.
-- Because `/ice` gives credentials to anyone, coturn limits what one credential can do:
-  `--user-quota=12`, `--max-bps=2000000`, `--no-tcp-relay`, and `--denied-peer-ip` for every
+- coturn drops the expiry and counts `--user-quota` by the rest of the username. With one fixed name
+  there, all clients would share a single quota; the hash (keyed, IPv6 by /48) gives each its own.
+- Because `/ice` gives credentials to anyone, coturn limits what one client can do:
+  `--user-quota=48` (high enough for an office or a mobile carrier behind one IP), `--max-bps=2000000`, `--no-tcp-relay`, and `--denied-peer-ip` for every
   private range (`deploy/docker-compose.yml`).
 
 ### 3.6 SQLite, primary-key queries only, no writes on reconnect
@@ -394,8 +396,8 @@ again, and they may not be at the PC. With it, the reconnect is silent. The rule
 - **Single-use.** The token is consumed only when a session started with it actually connects. An
   attempt whose ICE fails doesn't burn it, so a retry can still use it.
 - **Short-lived.** 60 s after the session ends.
-- **Revoked** when the host user clicks Disconnect, when a newer viewer replaces that session, and
-  when sharing stops.
+- **Revoked** when the host user clicks Disconnect, when a newer viewer replaces that session,
+  when sharing stops, and when the password or account login that first let the viewer in is changed or gone.
 - **Locked out like any secret.** A wrong or expired token counts toward the lockout.
 
 **Viewer side** (`Viewer.tsx`):
@@ -613,6 +615,8 @@ on. "Remove" (with the password) revokes a PC's device key, and every other PC r
 - **The list is versioned and signed as one message**, so the server (or a stolen PC's still-valid
   login, before it's revoked) can't roll it back or trim it. The server checks the signature too, so a
   garbage list can't replace a real one for PCs that log in later.
+- **Every device key that logged in stays listed until it's revoked**, also after logging out and for PCs that
+  never share. Certificates don't expire, so a key the owner can't see is one they can't lock out.
 - **The relay refuses revoked keys too.** A host that was off during a revocation starts with its old
   list; until its app loads the new one, the server's check covers the internet path.
 - **Linking rides on `register`.** A sharing PC already holds its device ID key and its WebSocket;
@@ -624,7 +628,7 @@ offline, at 600 000 PBKDF2 rounds a guess: the same cost, and in practice the sa
 or breaks into the server), as the `auth` hash the server already stores. Hence the 12-character minimum.
 
 **Where.**
-- Server: `openDb()` in `db.js` (`accounts.pub/revoked`, `sessions.device`, `revoke()`), `/account/*` in
+- Server: `openDb()` in `db.js` (`accounts.pub/revoked`, `sessions.device`, `device_keys`, `revoke()`), `/account/*` in
   `accounts.js` (`/account/revoke` checks the signature with `node:crypto`), `register()` linking and the
   `ac1.` check in `signaling.js`. Tests: the account tests in `server.test.js`, ending with
   `revoking a device key ends its logins…`.
@@ -907,7 +911,7 @@ safe here, and only here.
 | `network_mode: host` | Publishing 16 000 relay ports through Docker's proxy is slow. |
 | `user: "0:0"` | Root only to read Caddy's 0600 certificate. coturn drops to `nobody` after start-up (`--proc-user`). |
 | `--min-port=49152 --max-port=65535` | Every ICE agent allocates a relay per TURN URL while gathering, so a small range runs out fast. |
-| `--no-tcp-relay`, `--max-bps`, `--user-quota=12`, `--no-multicast-peers`, `--denied-peer-ip=...` | Anyone can get a credential from `/ice`, so each credential must be harmless (§3.5). |
+| `--no-tcp-relay`, `--max-bps`, `--user-quota=48`, `--no-multicast-peers`, `--denied-peer-ip=...` | Anyone can get a credential from `/ice`, so each client must be harmless (§3.5). |
 | TLS on 5349 with Caddy's certificate | Gets through networks that allow only TLS. coturn reads the certificate only at start-up, hence the weekly restart cron job in DEPLOY.md. |
 
 ### Logging
@@ -1189,7 +1193,7 @@ restarts its state.
 | `features/hosting/Home.tsx` | Sharing switch, Your ID (online state), session code, addresses with copy-link | The online chip mirrors `HostStatus.online`. |
 | `features/remote-session/Connect.tsx` | `ConnectForm` (pasting a share link fills both fields), LAN discovery list, recents | Discovery results from a page you already left are dropped (`stale` flag). |
 | `features/address-book/Book.tsx`, `features/history/History.tsx` | Address book (optional saved secret for one-click connect) and session history | History is capped at 200 entries, recents at 8. |
-| `features/devices/MyDevices.tsx` | `useMyDevices` (polls the device list every 15 s), `MyDevices` (Home) | A list fetched for an earlier login is never shown for a new one. Own PCs connect only while online; offline ones can be removed. |
+| `features/devices/MyDevices.tsx` | `useMyDevices` (polls the device list every 15 s), `MyDevices` (Home) | A list fetched for an earlier login is never shown for a new one. Own PCs connect only while online; offline ones can be removed. PCs that only logged in, or logged out, are listed below with Remove. |
 | `features/authentication/` | `AccountSettings` (Settings), `useAccount` (`signIn`, `signOut`, `openMine`, `removeMine`, `loginEnded`), `account.ts` | Sign-up asks for the password twice: there's no reset. |
 | `features/settings/Settings.tsx` | Device, security, internet server, viewing, folders | `serverUrl()` normalizes the URL before it is sent to the engine. Errors show under the field. |
 | `components/ui.tsx` | Icons, `Copy`, `Switch`, `SecretInput`, `ConfirmButton`, `Toasts`, `ChatPanel` | `ChatPanel` enforces `MAX_CHAT` in UTF-8 bytes. Error toasts and toasts with a button stay 10 s, others 6 s. At most 4 toasts are shown. |
@@ -1256,11 +1260,12 @@ viewer named `invoice\u{202E}fdp.exe` would display as `invoiceexe.pdf`.
 
 **`Host`** (the public API):
 
-- `update_options` restarts the relay only when `server` changed.
+- `update_options` restarts the relay only when `server` changed, and ends a session whose password or account login
+  no longer holds (`Shared::drop_invalid`). A session let in by a code stays.
 - `set_permissions` releases held input when control is turned off, and tells the viewer.
 - `respond` answers the pending request.
 - `disconnect_viewer` clears **all** resume tokens and kicks the live session and any session still
-  connecting.
+  connecting, those whose offer is only being answered included (`Shared::epoch`).
 
 **`Drop for Host`** shuts everything down in order:
 
@@ -1348,8 +1353,9 @@ a 500 with the error text, logged as `offer failed`.
 1. **Wait for connection.** It waits until ICE reports `Connected`, or until a kick. If it gets
    `Failed`, `Closed` or a kick first, it closes and returns. The current viewer is untouched:
    "a newcomer whose ICE fails leaves the current session alone".
-2. **Use up the resume token** it was accepted with, if any (`Resumes::consume`). If the token is
-   already gone (another session used it first, or the host user revoked it), it closes.
+2. **Check again** (`Shared::admit`), since the offer was accepted seconds ago. It closes if its resume token is gone
+   (otherwise it's used up now), its password or account login no longer holds, its session code was replaced, or
+   someone else connected or was disconnected meanwhile. So a code that was just used can't let in a second viewer.
 3. **Take over.** `kick.notify_waiters()` replaces the current session. Then it arms its own
    `kicked` future *before any `.await`*, sets itself as `Shared::session`, registers its new resume
    token, creates the `Guard`, and emits `Connected`. The order matters: a Disconnect click must
@@ -1485,14 +1491,18 @@ or approved, since it proves nothing.
 `GLOBAL_FAILS`, `LOCKOUT`, `RESUME_GRACE`, `MAX_PAKES`, `PAKE_TTL`). `handle_offer` in `signal.rs`
 makes the decision with them.
 
-**`Pakes`.** Password handshakes between step 1 and step 2: at most `MAX_PAKES` (64), each for
+**`Pakes`.** Password handshakes between step 1 and step 2: at most `MAX_PAKES` (64), 4 of them per IP (so one
+client can only push out its own), each for
 `PAKE_TTL` (60 s); `take` is single-use, and a password change clears them all.
 
 **`Limiter`.** Per-IP `(count, window start)`. The 5th failure restarts the clock as a 60 s
 lockout. Entries older than 60 s are pruned on each new failure, so the map can't grow without
 bound.
 
-**`Resumes`.** A list of `(token, when its session ended)`:
+**`Credential`.** What let a viewer in, if not a session code: the account and device key, or the password. Its session
+and resume tokens end when it no longer `holds`.
+
+**`Resumes`.** A list of `(token, when its session ended, its credential)`:
 
 | Method | When | Effect |
 |---|---|---|
@@ -1500,6 +1510,7 @@ bound.
 | `ended` | A session drops by itself | Starts the token's 60 s grace. |
 | `revoke` | A session is kicked | Removes the token. |
 | `clear` | Disconnect clicked | Removes all tokens. |
+| `drop_invalid` | The options changed | Removes the tokens whose credential no longer holds. |
 | `valid` | Checking an offer | Prunes expired tokens, then checks. |
 | `consume` | A session started with the token connects | Removes it. Returns false if it was already gone, which makes the token single-use even when two attempts race. |
 
@@ -1527,7 +1538,8 @@ relay aborted by a server change could overwrite its successor's status.
 3. **Loop.** Serve answers from offer handlers and incoming messages. 75 s of silence (`IDLE`) means
    the link is dead without a FIN, because the server pings every 30 s.
 4. **Handle messages:**
-   - `registered` → save the identity.
+   - `registered` → save the identity. If we sent an ID and got another one, refuse and disconnect: account logins
+     are signed for our ID, so a server that could swap it could send us logins meant for another PC.
    - `error` → `replaced` ends the relay; `bad_key` forgets the saved identity so the next attempt
      gets a fresh ID.
    - `offer` → runs `relayed_offer` on a blocking thread, then sends `answer` with the same `sid`
@@ -1539,7 +1551,7 @@ with 400. An offer it can't place must not share a lockout bucket with other vie
 `handle_offer` with `Via::Internet` and the offer's ICE servers.
 
 **Identity file.** `{id, key}` per server URL in `<config dir>/RemoteDesk/identity.json`. Other
-servers' entries are kept. The file is written to a `.tmp` file and then renamed, so a crash
+servers' entries are kept, and the key is sealed (`vault.rs`). The file is written to a `.tmp` file and then renamed, so a crash
 mid-write can't lose the ID people use to reach this PC. If saving fails, the host stays online and
 only gets a new ID next time.
 
@@ -1750,12 +1762,14 @@ where engine errors go.
 - Lockouts: 5 wrong secrets per IP (per IPv6 /64) per 60 s; after 20 wrong secrets from all IPs in
   60 s, password logins pause for the rest of the minute (codes and resume tokens keep working, so a
   flood can only pause unattended access); the host user gets a toast at 5 and at 20. On the internet
-  path the server adds 20 offers/min per IP and 10 wrong secrets/min per device ID.
+  path the server adds 20 offers/min per IP and 10 wrong passwords/min per device ID (codes, resume tokens and account
+  logins aren't capped per ID, or junk offers could keep a PC unreachable).
 
 **The HTTP endpoint.** A small HTTP/1.1 server of our own (`signal.rs`), not tiny_http, which has no
 socket timeouts: at most 32 connections (4 per IP), 10 s for a whole request, 8 KB of headers, a 64 KB
 body refused from the Content-Length header before it is read, and every response closes the
-connection. Why: idle or slow connections used to pin a thread each, forever. Test:
+connection. Like discovery it answers only this network (`lan_source`), so on a PC with a public address the port
+doesn't face the internet. Why: idle or slow connections used to pin a thread each, forever. Test:
 `http_withstands_idle_slow_and_big_clients`.
 
 **What the viewer can do.**
@@ -1763,6 +1777,10 @@ connection. Why: idle or slow connections used to pin a thread each, forever. Te
   replaced, disconnecting or not-yet-connected viewer is ignored.
 - Permission toggles (control, clipboard, files) that apply immediately, checked on every message.
 - Disconnect, which revokes resume tokens.
+- A viewer let in by a session code can't click or type in RemoteDesk's own window or tray menu
+  (`Injector::on_own_window`, Windows), so it can't turn its permissions back on or set a password for later. The
+  owner's logins (password, account) can, since they may need to change settings from afar. A hurdle, not a wall: see
+  "Known limits".
 - Bounded resources: the outgoing queue (256 messages, cursor updates dropped first), the data channel
   send buffer (4 MiB), monitor switches (one per 250 ms), key codes (32 bytes). An answered offer that
   hasn't connected after 60 s is closed.
@@ -1781,7 +1799,8 @@ a UI crash.
 
 **Accounts** (§3.17, PROTOCOL §5.3).
 - Only a device key the account certified, and didn't revoke, gets in; only the password signs either.
-  The server can't let anyone in; it can withhold a revocation or mislabel which key is which PC.
+  The server can't let anyone in; it can withhold a revocation or mislabel which key is which PC. The viewer refuses
+  an answer from another device key than the listed one, and says so when an ID's key changed since last time.
 - The server stores SHA-256 of `auth` and of login tokens, never the tokens themselves.
 - Login guesses: 10 a minute per IP, 100 wrong a minute per email from all IPs (so one IP can't lock the
   owner out); sign-ups 10 an hour per IP (/48). An account sees and revokes only its own devices.
@@ -1830,14 +1849,23 @@ user can still call `unseal`, as with any per-user secret store. Older plain-tex
 the first start. The address book never shows a saved password again: it can only be kept, replaced
 or forgotten. Test: `seal_round_trip`.
 
-**Accounts have no email check, reset or password change.** The email is just a name, so someone can
-take yours first. A changed password would change the account key, so every PC would log in again; not
-built yet. So if a thief also knows the password, revoking their PC isn't enough (they can log in again):
-make a new account. A dishonest server can delay or withhold a revocation; it can't undo one a PC has
+**Accounts have no email check or password reset.** The email is just a name, so someone can
+take yours first. Changing the password changes the account key, so every other PC has to log in again. If a thief
+also knows the password, revoking their PC isn't enough (they can log in again): change the password, before
+they do. A dishonest server can delay or withhold a revocation; it can't undo one a PC has
 seen.
 
-**`identity.json` holds the device key in plain text** in the user's config directory. Anyone who
-can read it can register as that ID.
+**`identity.json` is sealed like the saved passwords.** A copy of the file is useless on another PC or account; malware
+running as the same user can still unseal it and register as that ID. A file from an older version stays in plain text
+until the host next goes online.
+
+**Whoever controls the mouse and keyboard controls the PC.** The permission toggles and the ban on touching RemoteDesk's
+own window stop a guest from clicking, not one who starts a program that does it for them. Only accept people you trust.
+
+**Sign-up shows whether an email is taken** (409, 10 tries an hour per IP). Hiding that takes a confirmation mail, and
+there is no mail service. Fine for a private server; a public one should add mail first.
+
+**Installers aren't signed and there is no updater**: see "Releasing" in the README.
 
 **CORS is `*`** on the host and the server. This is deliberate: the proof is the only access
 control, and neither uses cookies.
@@ -1846,7 +1874,7 @@ control, and neither uses cookies.
 (Ctrl+Alt+Del) can't be seen or controlled.
 
 **TURN credentials are public.** Anyone can get a 24 h credential from `/ice` (30/min per IP).
-coturn's per-credential and total quotas and denied private ranges are what make that safe (§3.5).
+coturn's per-client and total quotas and denied private ranges are what make that safe (§3.5).
 
 ---
 

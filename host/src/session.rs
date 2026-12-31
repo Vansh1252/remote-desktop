@@ -24,6 +24,7 @@ use webrtc::peer_connection::{
 };
 use webrtc::rtp_transceiver::RtpSender;
 
+use crate::auth::Credential;
 use crate::channel::{channel_task, poll_host};
 use crate::feedback::ViewerFeedback;
 use crate::state::{Guard, Live, Shared};
@@ -87,15 +88,15 @@ impl PeerConnectionEventHandler for Handler {
 /// Answers one viewer offer and starts streaming once connected. Returns the answer JSON.
 /// ponytail: one viewer at a time, a newly connected one replaces the previous one; multi-viewer needs a session map.
 /// `ice` is empty on the LAN, else the STUN/TURN servers the connection server handed out.
-/// `resumed` is the resume token the offer was accepted with, if any; `by_code`, whether it was the session code;
-/// `device`, the account device key behind it, if any (so revoking that key ends the session).
+/// `resumed` is the resume token the offer was accepted with, if any; `code`, the session code, if it was that;
+/// `cred`, the credential behind it otherwise (when that stops holding, the session ends).
 pub(crate) async fn answer(
     sh: Arc<Shared>,
     offer: &str,
     viewer: ApprovalRequest,
     resumed: Option<String>,
-    by_code: bool,
-    device: Option<String>,
+    code: Option<String>,
+    cred: Option<Credential>,
     ice: Vec<RTCIceServer>,
 ) -> Res<RTCSessionDescription> {
     let offer: RTCSessionDescription = serde_json::from_str(offer)?;
@@ -114,7 +115,9 @@ pub(crate) async fn answer(
     let registry = register_default_interceptors(Registry::new(), &mut media)?
         .with(Slot::from(FEEDBACK_SLOT), ViewerFeedback::default());
 
-    let live = Arc::new(Live { resumed_with: resumed, by_code, device, ..Live::new(viewer, capture::primary_index()) });
+    let epoch = sh.epoch.load(Ordering::SeqCst);
+    let live =
+        Arc::new(Live { resumed_with: resumed, code, cred, epoch, ..Live::new(viewer, capture::primary_index()) });
     let (gathered, mut gathered_rx) = tmpsc::channel(1);
     let (up, up_rx) = tmpsc::channel(4);
     let handler = Handler { gathered, up, sh: sh.clone(), live: live.clone() };
@@ -189,9 +192,8 @@ pub(crate) async fn stream_session(
         _ = sh.kick.notified() => { _ = pc.close().await; return; }
         _ = tokio::time::sleep(CONNECT_TIMEOUT) => { _ = pc.close().await; return; }
     }
-    // Single-use: a second session racing in with the same token (or one revoked meanwhile) stays out.
-    // So does one whose device key was revoked while it connected.
-    if live.resumed_with.as_ref().is_some_and(|t| !sh.resumes.lock().unwrap().consume(t)) || sh.revoked(&live) {
+    // The select above only hears kicks from the moment it runs; `admit` also knows of those while the offer was answered.
+    if !sh.admit(&live) {
         _ = pc.close().await;
         return;
     }
@@ -202,11 +204,15 @@ pub(crate) async fn stream_session(
     let kicked = sh.kick.notified();
     tokio::pin!(kicked);
     kicked.as_mut().enable();
+    if sh.epoch.load(Ordering::SeqCst) != live.epoch + 1 {
+        _ = pc.close().await; // kicked between `admit` and `enable`
+        return;
+    }
     *sh.session.lock().unwrap() = Some(live.clone());
-    sh.resumes.lock().unwrap().add(&live.resume, live.device.clone());
+    sh.resumes.lock().unwrap().add(&live.resume, live.cred.clone());
     // A session code lets one viewer in, then it's spent: a code seen over someone's shoulder, or
     // left in a chat, is no good later. (Before Connected, which makes the UI show the new one.)
-    if live.by_code {
+    if live.code.is_some() {
         sh.new_code();
     }
     let guard = Guard(sh.clone(), live.clone());

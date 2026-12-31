@@ -1,6 +1,6 @@
 //! State shared by the HTTP/relay threads and every session (`Shared`), and one viewer's session (`Live`).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
@@ -31,8 +31,12 @@ pub(crate) struct Shared {
     pub(crate) limiter: Mutex<auth::Limiter>,
     pub(crate) resumes: Mutex<auth::Resumes>,
     pub(crate) online: Mutex<Online>,
+    /// Ends the session, and any viewer still connecting (`kick_all`).
     pub(crate) kick: Notify,
-    pub(crate) input: mpsc::Sender<(input::Msg, Rect)>,
+    /// Counts kicks and connects: an offer answered before one must not connect after it (`admit`).
+    pub(crate) epoch: AtomicU64,
+    /// (message, streamed monitor, from a guest): see `Injector::on_own_window`.
+    pub(crate) input: mpsc::Sender<(input::Msg, Rect, bool)>,
     pub(crate) on_event: Box<dyn Fn(HostEvent) + Send + Sync>,
 }
 
@@ -43,7 +47,7 @@ impl Shared {
         opts: HostOptions,
         perms: Perms,
         on_event: Box<dyn Fn(HostEvent) + Send + Sync>,
-        input: mpsc::Sender<(input::Msg, Rect)>,
+        input: mpsc::Sender<(input::Msg, Rect, bool)>,
     ) -> Self {
         Shared {
             code: Mutex::new((token.clone(), auth::auth_key(&token))),
@@ -57,6 +61,7 @@ impl Shared {
             resumes: Mutex::default(),
             online: Mutex::default(),
             kick: Notify::new(),
+            epoch: AtomicU64::new(0),
             input,
             on_event,
         }
@@ -74,21 +79,37 @@ impl Shared {
         *self.code.lock().unwrap() = (token, key);
     }
 
-    /// `live` came in by an account device key that is now revoked.
-    pub(crate) fn revoked(&self, live: &Live) -> bool {
+    /// What let `live` in no longer holds (`auth::Credential`).
+    fn invalid(&self, live: &Live) -> bool {
         let opts = self.opts.lock().unwrap();
-        let revoked = opts.account.as_ref().map_or(&[][..], |a| &a.revoked[..]);
-        live.device.as_ref().is_some_and(|d| revoked.contains(d))
+        live.cred.as_ref().is_some_and(|c| !c.holds(&opts))
     }
 
-    /// After a new revoked list (§5.3): the locked-out PC's session ends and its resume tokens go.
-    pub(crate) fn drop_revoked(&self) {
-        let revoked = self.opts.lock().unwrap().account.as_ref().map(|a| a.revoked.clone()).unwrap_or_default();
-        self.resumes.lock().unwrap().revoke_devices(&revoked);
-        if let Some(l) = self.live().filter(|l| self.revoked(l)) {
+    /// After the options changed: a session let in by a credential that is gone (a revoked device key, another account
+    /// or none, a changed or removed password) ends, and its resume tokens go.
+    pub(crate) fn drop_invalid(&self) {
+        let opts = self.opts.lock().unwrap().clone(); // cloned: handle_offer locks opts, then resumes
+        self.resumes.lock().unwrap().drop_invalid(&opts);
+        if let Some(l) = self.live().filter(|l| self.invalid(l)) {
             l.stop.store(true, Ordering::Relaxed); // input off now, not once the connection closes
-            self.kick.notify_waiters();
+            self.kick_all();
         }
+    }
+
+    /// Ends the session and every viewer still connecting, those whose offer is only being answered included.
+    pub(crate) fn kick_all(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.kick.notify_waiters();
+    }
+
+    /// `live` connected: may it become the session? Its offer was checked seconds ago, so again: its resume token isn't
+    /// used up (it is now), its credential holds, its code is still the current one, and nobody connected or was kicked
+    /// since. The epoch moves in one step, so of two viewers racing in, one gets in.
+    pub(crate) fn admit(&self, live: &Live) -> bool {
+        live.resumed_with.as_ref().is_none_or(|t| self.resumes.lock().unwrap().consume(t))
+            && !self.invalid(live)
+            && live.code.as_ref().is_none_or(|c| self.code.lock().unwrap().0 == *c)
+            && self.epoch.compare_exchange(live.epoch, live.epoch + 1, Ordering::SeqCst, Ordering::SeqCst).is_ok()
     }
 
     pub(crate) fn live(&self) -> Option<Arc<Live>> {
@@ -100,7 +121,7 @@ impl Shared {
     }
 
     pub(crate) fn release_all(&self) {
-        _ = self.input.send((input::Msg::ReleaseAll, Rect::default()));
+        _ = self.input.send((input::Msg::ReleaseAll, Rect::default(), false));
     }
 
     pub(crate) fn set_online(&self, o: Online) {
@@ -135,10 +156,12 @@ pub(crate) struct Live {
     pub(crate) resume: String,
     /// The resume token this session was accepted with, used up when it connects.
     pub(crate) resumed_with: Option<String>,
-    /// Accepted with the session code: once connected, the code is replaced.
-    pub(crate) by_code: bool,
-    /// The account device key that let this viewer in (directly or via a resume token), if any.
-    pub(crate) device: Option<String>,
+    /// The session code it was accepted with, if that's how: once connected, the code is replaced.
+    pub(crate) code: Option<String>,
+    /// The credential that let this viewer in (directly or via a resume token). None = a session code: a guest.
+    pub(crate) cred: Option<auth::Credential>,
+    /// `Shared::epoch` when its offer was answered.
+    pub(crate) epoch: u64,
 }
 
 impl Live {
@@ -161,8 +184,9 @@ impl Live {
             last_clip: Mutex::default(),
             resume: format!("{:032x}", rand::random::<u128>()),
             resumed_with: None,
-            by_code: false,
-            device: None,
+            code: None,
+            cred: None,
+            epoch: 0,
         }
     }
 
@@ -219,6 +243,76 @@ mod tests {
         let fits = MAX_MSG - r#"{"t":"clip","text":""}"#.len();
         assert_eq!(clip_msg(&"x".repeat(fits)).map(|m| m.len()), Some(MAX_MSG));
         assert!(clip_msg(&"x".repeat(fits + 1)).is_none());
+    }
+
+    /// An offer checked before the code was spent, someone else connected or the host user clicked Disconnect
+    /// must not connect afterwards.
+    #[test]
+    fn stale_offers_are_not_admitted() {
+        let opts = HostOptions {
+            device_name: "T".into(),
+            password: Some("old password".into()),
+            require_approval: false,
+            server: None,
+            account: None,
+        };
+        let sh = Shared::new("code".into(), 0, opts, Perms::default(), Box::new(|_| {}), mpsc::channel().0);
+        let live = |code: Option<&str>, cred| Live {
+            code: code.map(Into::into),
+            cred,
+            epoch: sh.epoch.load(Ordering::SeqCst),
+            ..Live::new(
+                ApprovalRequest { id: 0, name: "v".into(), ip: "1.2.3.4".into(), via: Via::Lan, expires_ms: 0 },
+                0,
+            )
+        };
+        let (a, b) = (live(Some("code"), None), live(Some("code"), None));
+        assert!(sh.admit(&a));
+        assert!(!sh.admit(&b), "a connected first");
+        let c = live(Some("code"), None);
+        sh.new_code();
+        assert!(!sh.admit(&c), "the code was spent meanwhile");
+
+        let pw = || Some(auth::Credential::Password("old password".into()));
+        let d = live(None, pw());
+        sh.kick_all();
+        assert!(!sh.admit(&d), "Disconnect was clicked meanwhile");
+        assert!(sh.admit(&live(None, pw())));
+        let e = live(None, pw());
+        sh.opts.lock().unwrap().password = Some("new password".into());
+        assert!(!sh.admit(&e), "the password changed meanwhile");
+    }
+
+    /// The password changes: the session it let in ends and can't resume; a guest's stays.
+    #[test]
+    fn changed_password_ends_its_session() {
+        let opts = HostOptions {
+            device_name: "T".into(),
+            password: Some("old password".into()),
+            require_approval: false,
+            server: None,
+            account: None,
+        };
+        let sh = Shared::new("code".into(), 0, opts, Perms::default(), Box::new(|_| {}), mpsc::channel().0);
+        for cred in [Some(auth::Credential::Password("old password".into())), None] {
+            let guest = cred.is_none();
+            let live = Arc::new(Live {
+                cred,
+                ..Live::new(
+                    ApprovalRequest { id: 0, name: "v".into(), ip: "1.2.3.4".into(), via: Via::Lan, expires_ms: 0 },
+                    0,
+                )
+            });
+            sh.opts.lock().unwrap().password = Some("old password".into());
+            *sh.session.lock().unwrap() = Some(live.clone());
+            sh.resumes.lock().unwrap().add(&live.resume, live.cred.clone());
+            sh.drop_invalid();
+            assert!(!live.stop.load(Ordering::Relaxed), "nothing changed");
+            sh.opts.lock().unwrap().password = None;
+            sh.drop_invalid();
+            assert_eq!(live.stop.load(Ordering::Relaxed), !guest);
+            assert_eq!(sh.resumes.lock().unwrap().consume(&live.resume), guest);
+        }
     }
 
     /// A viewer that never reads can't grow the outgoing queue: it is bounded, cursor updates give

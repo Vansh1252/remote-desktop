@@ -193,8 +193,20 @@ fn scroll(enigo: &mut Enigo, units: i32, axis: Axis) -> enigo::InputResult<()> {
     }
 }
 
+/// `hwnd` is one of our own windows, or inside one (the webview's content belongs to another process).
+#[cfg(windows)]
+fn own_window(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetWindowThreadProcessId};
+    let mut pid = 0;
+    // SAFETY: both take any handle, null and stale ones included; pid stays 0 (nobody's) then.
+    unsafe { GetWindowThreadProcessId(GetAncestor(hwnd, GA_ROOT), &mut pid) };
+    pid == std::process::id()
+}
+
 pub struct Injector {
     enigo: Enigo,
+    /// Where the last move went. The real pointer may get there a moment later.
+    at: (i32, i32),
     keys: HashSet<PhysKey>,
     buttons: HashSet<Button>,
 }
@@ -202,7 +214,36 @@ pub struct Injector {
 impl Injector {
     pub fn new() -> Result<Self, String> {
         let enigo = Enigo::new(&Settings::default()).map_err(|e| e.to_string())?;
-        Ok(Self { enigo, keys: HashSet::new(), buttons: HashSet::new() })
+        Ok(Self { enigo, at: (0, 0), keys: HashSet::new(), buttons: HashSet::new() })
+    }
+
+    /// `msg` presses a button or key on RemoteDesk itself: its window, or its tray menu. Releases always pass.
+    /// shortcut: a hurdle, not a wall. Whoever controls the desktop can start a program that clicks for them;
+    /// a real limit needs a Windows sign-in before settings change.
+    pub(crate) fn on_own_window(&self, msg: &Msg) -> bool {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::POINT;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, WindowFromPoint};
+            match msg {
+                Msg::Btn { down: true, .. } => {
+                    let sent = POINT { x: self.at.0, y: self.at.1 };
+                    let mut real = sent;
+                    // SAFETY: `real` is a valid POINT to write to; on failure it stays `sent`.
+                    unsafe { GetCursorPos(&mut real) };
+                    // SAFETY: takes any point; null when there is no window.
+                    [sent, real].into_iter().any(|p| own_window(unsafe { WindowFromPoint(p) }))
+                }
+                // SAFETY: no arguments; null when no window has the focus.
+                Msg::Key { down: true, .. } => own_window(unsafe { GetForegroundWindow() }),
+                _ => false,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (msg, self.at);
+            false
+        }
     }
 
     pub(crate) fn handle(&mut self, msg: &Msg, rect: Rect) {
@@ -212,7 +253,8 @@ impl Injector {
             // monitors (enigo's own relative moves rely on the same); call SetCursorPos if a
             // multi-monitor layout ever lands the pointer a pixel or two off.
             Msg::Move { x, y } => {
-                self.enigo.move_mouse(rect.x + to_px(x, rect.w), rect.y + to_px(y, rect.h), Coordinate::Abs)
+                self.at = (rect.x + to_px(x, rect.w), rect.y + to_px(y, rect.h));
+                self.enigo.move_mouse(self.at.0, self.at.1, Coordinate::Abs)
             }
             Msg::Btn { b, down } => {
                 let btn = match b {
@@ -281,6 +323,27 @@ impl Drop for Injector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hidden window of ours and a child inside it are ours; the desktop's isn't.
+    #[cfg(windows)]
+    #[test]
+    fn own_windows() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, GetDesktopWindow, WS_CHILD};
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let make = |style, parent| {
+            // SAFETY: a standard class, NUL-terminated; every other argument may be null. Never shown.
+            unsafe {
+                CreateWindowExW(0, class.as_ptr(), null(), style, 0, 0, 9, 9, parent, null_mut(), null_mut(), null())
+            }
+        };
+        let top = make(0, null_mut());
+        let child = make(WS_CHILD, top);
+        assert!(!top.is_null() && !child.is_null());
+        assert!(own_window(top) && own_window(child));
+        assert!(!own_window(unsafe { GetDesktopWindow() }) && !own_window(null_mut()));
+        unsafe { DestroyWindow(top) };
+    }
 
     #[test]
     fn mapping_and_math() {

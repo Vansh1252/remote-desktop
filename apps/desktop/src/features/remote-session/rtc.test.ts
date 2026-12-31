@@ -5,7 +5,7 @@ import { addMsg, secondsLeft, type Msg } from '../../lib/utils.ts';
 import { mock } from 'node:test';
 import {
   adaptQuality, answerMac, answerOk, authKey, certMsg, classify, codeOf, connect, fingerprints, fmtId, fromNorm, hex, memberAnswerOk,
-  memberProof, offerProof, pakeKeyBytes, pakeStart, parseHostMsg, pwScalar, readCapped, routeOf, serverUrl, SPAKE_M, SPAKE_N, unhex,
+  memberProof, offerProof, pakeKeyBytes, pakeStart, parseHostMsg, parseLink, pwScalar, readCapped, routeOf, serverUrl, SPAKE_M, SPAKE_N, unhex,
   wideScalar, type Failure, type Member,
 } from './rtc.ts';
 import { ed25519, ristretto255 } from '@noble/curves/ed25519.js';
@@ -24,6 +24,11 @@ eq(classify('023456789').kind, 'lan'); // first digit can't be 0
 eq(classify('12345678').kind, 'lan');
 eq(classify('1234567890').kind, 'lan');
 eq(classify(' 192.168.1.5:9000 '), { kind: 'lan', address: '192.168.1.5:9000' });
+
+eq(parseLink(' http://192.168.1.5:8080/#token=ab12 '), { address: '192.168.1.5:8080', code: 'ab12' });
+eq(parseLink('192.168.1.5:8080/?token=ab12'), { address: '192.168.1.5:8080', code: 'ab12' }); // links from older hosts
+eq(parseLink('http://[fd00::1]:8080/#token=ab12'), { address: '[fd00::1]:8080', code: 'ab12' });
+eq([parseLink('192.168.1.5:8080'), parseLink('http://x/#token=')], [null, null]);
 
 eq(fmtId('123456789'), '123 456 789');
 eq(fmtId('192.168.1.5'), '192.168.1.5');
@@ -282,6 +287,8 @@ const settle = <T,>(p: Promise<T>) => Promise.race([p.then(() => 'resolved', () 
   eq(memberAnswerOk(me, vOffer, { sdp: vAnswer, mac: H_ANSWER }, '123456789'), true);
   eq(memberAnswerOk(me, vOffer, { sdp: vAnswer, mac: H_ANSWER }, '987654321'), false); // another of our PCs answered
   eq(memberAnswerOk({ ...me, revoked: [H_PUB] }, vOffer, { sdp: vAnswer, mac: H_ANSWER }, '123456789'), false); // a revoked PC answered
+  eq(memberAnswerOk({ ...me, host: H_PUB }, vOffer, { sdp: vAnswer, mac: H_ANSWER }, '123456789'), true);
+  eq(memberAnswerOk({ ...me, host: V_CRED.slice(0, 64) }, vOffer, { sdp: vAnswer, mac: H_ANSWER }, '123456789'), false); // not the PC that was picked
   eq(memberAnswerOk(me, vOffer, { sdp: vAnswer, mac: 'ff'.repeat(160) }, '123456789'), false); // garbage must not throw
 
   // A stand-in host (host/src/auth.rs): checks the viewer's credential against `account`, answers with its own

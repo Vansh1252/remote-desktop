@@ -65,7 +65,8 @@ WebSocket clients and viewers use `fetch`, so nothing is mocked.
 
 | Test | What it covers |
 |---|---|
-| /ice returns TURN credentials with a valid coturn HMAC | Username `<expiry>:rd`, a TTL of about 24 h, HMAC-SHA1 matching coturn |
+| /ice returns TURN credentials with a valid coturn HMAC | Username `<expiry>:<client hash>`, a TTL of about 24 h, HMAC-SHA1 matching coturn |
+| TURN usernames are per client, so coturn counts each client against its own quota | The part after the colon is stable per IP (IPv6 /48), differs between IPs, and the host's isn't the viewer's |
 | /ice is STUN only when TURN is not configured | A secret without URLs gives STUN only |
 | the .env.example TURN secret is refused | `configFromEnv` throws on `change-me` |
 
@@ -90,6 +91,12 @@ WebSocket clients and viewers use `fetch`, so nothing is mocked.
 | password guessing is capped per account across IPs, and per IP | One IP's 10 wrong tries cap that IP but not the owner elsewhere; 100 wrong passwords from many IPs, then the right one is 429 too; 10 logins a minute per IP |
 | accounts and links survive a restart; logins of one account are capped | A file DB; only the 50 newest logins stay valid |
 | revoking a device key ends its logins; only the account key signs a revocation | Lists signed with the Node vectors: a list signed by a device key or for another version is 403, an unsorted or oversized one 400; the right one is 204, ends that device key's logins (its PC leaves the list) but not the others, is returned by the device list and at login; the same version again is 409; an `ac1.` offer from the revoked key is refused by the relay (401 `revoked`) |
+| a PC with a device key can't be removed without the password, except by itself | `DELETE` is 409 for another PC's, 204 for the caller's own |
+| one login lists one device ID, so it can't fill the account's list | Three new IDs with one login: only the last is listed |
+| a dropped login takes its PC off the list, trimmed (50 newer ones) or unused for too long | The PC leaves the device list in both cases; its device key stays listed, so it can still be revoked |
+| logging out a made-up token writes nothing, and finds a login by index | Logout works while another connection holds the write lock; the unlink query uses `devices_session` |
+| changing the password logs every other PC out; deleting the account frees the email | 401 without the current password, 409 for the same one; old logins and the old password stop working, and the relay refuses the old device keys; deletion needs the password and leaves other accounts alone |
+| PCs that never shared or logged out are listed by device key, so they can be locked out | `keys` in the device list: named at login, own key and other accounts' left out, not listed twice while sharing, kept after logout, gone once revoked; a DB from before `device_keys` is filled from its logins |
 
 To run a single test: `node --test --test-name-pattern="504" test/server.test.js`.
 
@@ -142,7 +149,7 @@ framework.
 | `serverUrl` (http rule) | Plain `http://` only to localhost, private, link-local, 100.64/10, ULA or one-word hosts; `http://connect.example.com` and public IPs are refused |
 | `connect()` with a fake `RTCPeerConnection` | The URL carries `token=v3.<64 hex>` (or `pw2.<sid>.<64 hex>`), never the code; a code typed in groups still works; a resume token is proven like a code; an account member's `ac1.` token and the host's signed answer match the vectors in `signal.rs`; against a stand-in host checking them, the member gets in with no code, another account, a revoked device key or another ID is `auth`, a host answering with a key the account didn't certify, for another ID, or one the viewer revoked is `intercepted`, and a resume token wins over the account login; an answer with no `mac`, a `mac` over other fingerprints, or one made with another secret fails as `intercepted`; against a stand-in host doing the §1.2 handshake: the right password gets through, a wrong one is `auth`, a man in the middle without it (answering anyway) is `intercepted`, a bad Y is `intercepted`, an older host's 400 is `auth`; `drain()` rejects when the session closes (Chromium's `pc.close()` fires no channel `close`, so a file transfer hung in "Sending"); a second mouse button pressed and released mid-drag reaches the host (it arrives as `pointermove`, and left used to stay held); in fullscreen, a key's keyup is sent even when focus moved into our own UI meanwhile |
 
-Not covered here: `toNorm`, `baseUrl`, `parseLink` and `linkQuality` have no
+Not covered here: `toNorm`, `baseUrl` and `linkQuality` have no
 assertions yet. See §4.
 
 ### 1.3 Rust engine
@@ -182,23 +189,27 @@ test the decision and not just the arithmetic.
 | `signal.rs` | `secret_and_rate_limit` | Query decoding (`+`, `%2B`, `%27`); `validate_options` refuses a password under 12 characters or shaped like a session code, maps an empty one to none, and accepts plain `http://` servers only on this network (private, loopback, link-local, 100.64/10, ULA, one-word names); lockout after the 5th failure, lasting exactly 60 s from it; other IPs unaffected; failures spread over more than 60 s don't add up; an IPv6 /64 shares one budget |
 | `signal.rs` | `proof_vector` | The PROTOCOL §1.1 vector, byte for byte the same as `rtc.test.ts`: fingerprint normalisation, proof and answer `mac`; a proof fails for another name, other fingerprints, another secret, the raw secret, a truncated or non-ASCII proof. Why: the two sides must derive identical bytes, and a relay must not be able to swap fingerprints or rename the viewer |
 | `signal.rs` | `pake_vector` | The PROTOCOL §1.2 vector with x and y fixed, byte for byte the same as `rtc.test.ts`: M and N from their labels, X, Y, the key; a wrong password gets another key; a bad or non-point X is refused |
-| `signal.rs` | `password_logins` | Whole two-step logins through `handle_offer`: the right password gets through, a wrong one or an unknown handshake is 401, a PBKDF2 (`v3.`) proof of the password is refused, a handshake works once, no password set still answers step 1 and then fails; handshakes expire after 60 s and at most 64 are kept |
+| `signal.rs` | `password_logins` | Whole two-step logins through `handle_offer`: the right password gets through, a wrong one or an unknown handshake is 401, a PBKDF2 (`v3.`) proof of the password is refused, a handshake works once, no password set still answers step 1 and then fails; handshakes expire after 60 s and at most 64 are kept; one IP holds at most 4 open handshakes and only pushes out its own |
 | `signal.rs` | `account_logins` | ring verifies the certificate and token made with Node's Ed25519; no account login works before the host has an ID; a certified device key's token for this ID gets through with `require_approval` on and nothing to approve it (so it never asked); another account's, a token for another of our IDs, a truncated one or a revoked key is 401, while another of our PCs still gets in; signed out, it stops working; the signed answer equals the vector; `validate_options` lowercases keys and rejects bad tokens, bad hex, a certificate for another device key and a revoked list over 500; `Debug` hides the login |
 | `signal.rs` | `new_code_retires_the_old_one` | After `new_code()` the old code gets 401 and the new one (16 hex digits) works |
 | `signal.rs` | `password_guessing_from_many_ips_pauses_passwords` | 20 wrong password logins from 20 IPs: then the right password gets 429 too (no oracle) while the session code still works; the host user is told once at 5 and once at 20 (`WrongSecrets`) |
 | `signal.rs` | `http_withstands_idle_slow_and_big_clients` | Raw sockets on 127.0.0.1: connection caps, 408 for idle and slow clients, 413 / 431 / 411, and GET /, OPTIONS, 401 and `100-continue` still work |
-| `signal.rs` | `resume_tokens` | Proved with the token's key: valid while live; an offer alone doesn't use it up; `consume` makes it single-use; a second `consume` fails; expired 60 s after its session ended; revoked; still valid within the grace; `clear`; `revoke_devices` drops only the revoked device key's tokens |
+| `signal.rs` | `resume_tokens` | Proved with the token's key: valid while live; an offer alone doesn't use it up; `consume` makes it single-use; a second `consume` fails; expired 60 s after its session ended; revoked; still valid within the grace; `clear`; `drop_invalid` drops the tokens of a revoked device key, of another account key (password changed) and, once signed out, of every account login |
 | `signal.rs` | `port_fallback` | Port 18100 held → binds one of the next 9 |
 | `lib.rs` | `stop_frees_the_port` | Start and drop a `Host` twice on the same port; the port is free after each drop (the tiny_http loopback workaround) |
 | `lib.rs` | `clean_strips_controls_and_bidi` | Control, bidi and zero-width characters removed; non-Latin text kept; `max` counts kept characters; the device name is cleaned in `validate_options` |
 | `state.rs` | `clip_fits_serialized` | `clip_msg` checks the serialized size, including quote escaping, at exact boundaries |
+| `state.rs` | `stale_offers_are_not_admitted` | An accepted offer doesn't connect once someone else did, its code was replaced, Disconnect was clicked or its password changed |
+| `state.rs` | `changed_password_ends_its_session` | Removing the password ends the session it let in and its resume token; a session let in by a code stays |
 | `channel.rs` | `cursor_changes` | Cursor messages only on change; a monitor switch resends; off-monitor gives `v:false`; normalization |
 | `channel.rs` | `chat_is_cleaned` | Chat from the viewer loses escape sequences and bidi overrides but keeps line breaks (the CLI host prints it) |
 | `channel.rs` | `only_the_current_session_routes` | A replaced or disconnecting session's input is ignored |
 | `state.rs` | `outgoing_queue_is_bounded` | The host→viewer queue stops at 256 messages, cursor updates dropped first |
 | `channel.rs` | `routing_survives_bad_input` | 14 malformed messages and an orphan binary chunk are ignored and inject nothing; input is forwarded only while `control` is on; `release_all` always gets through; `file_start` is refused when files are off |
 | `relay.rs` | `urls` | `ws_url` (`https`→`wss`, path kept, `/host` added); server URL validation, accepted and rejected |
-| `relay.rs` | `identity_round_trip` | Save and load per server; forgetting one keeps the others; no `.tmp` file left behind |
+| `relay.rs` | `identity_round_trip` | Save and load per server; forgetting one keeps the others; no `.tmp` file left behind; the key is sealed on disk |
+| `relay.rs` | `plain_identity_is_read` | A file from before keys were sealed still works |
+| `relay.rs` | `another_id_is_refused` | A server that answers with another ID than the saved one: not online, the saved identity stays |
 | `relay.rs` | `ice_mapping` | `urls` as a string or an array; TURN without credentials, non-ICE URLs and junk are dropped |
 | `relay.rs` | `relay_registers_and_answers` | Against a stand-in WebSocket server: `register` with null/null, `registered` saves the identity and goes `online`; a wrong-proof offer answers 401 and a bad-IP offer answers 400, each with its `sid` |
 | `vault.rs` | `seal_round_trip` | DPAPI: a sealed password doesn't contain it, seals differently each time, unseals back; plain text passes through; damaged or tampered blobs are refused |
@@ -210,6 +221,7 @@ test the decision and not just the arithmetic.
 | `capture.rs` | `set_bitrate_shrinks_output_mid_stream` | Lowering a running encoder from 6 Mbps to 300 kbps shrinks scrolling-pattern frames over 3× |
 | `capture.rs` | `bwe_backs_off_on_loss` | Loss over 10 % backs off in proportion, 2–10 % holds, under 2 % climbs 8 %; never below `MIN_BPS` or above the preset |
 | `input.rs` | `mapping_and_math` | Scan-code and virtual-key mapping, unknown codes, `to_px` clamping and NaN, message parsing, fractional wheel notches to `WHEEL_DELTA` units (clamped, NaN → 0) |
+| `input.rs` | `own_windows` | Our own window and a child inside it count as ours; the desktop doesn't |
 
 Not covered by unit tests: `handle_offer` end to end (approval wait, 403 on a second pending
 request), `stream_session` (replacement, kick, token consume on connect), `poll_host` against a real
@@ -249,7 +261,7 @@ Each row gives the steps and what you should see. The text in quotes is the exac
 | 2 | Viewer: **Connect** page | Within about 1–2 s the Host appears under "On your network" with its name and address. **Refresh** rescans. |
 | 3 | Viewer: click **Connect** on the Host row, enter the code | Viewer shows "Connecting to …" and then "Waiting for … to accept…". The Host window comes to the front with "Connection request", the viewer's name, "On your network, from <ip>", and a 30 s countdown. Decline has focus. |
 | 4 | Host: **Accept** | Viewer shows the Host's screen. Host shows the red banner "<viewer> is controlling this PC" with a timer, and a toast "<viewer> connected to this PC". History shows an Incoming row "In progress". |
-| 5 | Viewer: paste a copied share link (`http://<ip>:8080/?token=…`) into "ID or address" | Address and code fields both fill in. |
+| 5 | Viewer: paste a copied share link (`http://<ip>:8080/#token=…`) into "ID or address" | Address and code fields both fill in. |
 | 6 | Any Chrome or Edge on the LAN: open the share link | The plain-browser viewer shows video and accepts mouse and keyboard (v1 subset). |
 
 ### 2.2 Approval
@@ -298,7 +310,7 @@ Requires a server with `TURN_URLS` and `TURN_SECRET` set (the `deploy/` setup).
 | 1 | Connect by ID between two PCs on the same network | Stats menu → Route: "Direct". |
 | 2 | Put the Viewer on a phone hotspot (mobile CGNAT usually blocks direct paths) and connect by ID | Connects. Route: "Relayed". The status-dot tooltip ends with ", relayed". |
 | 3 | Same as row 2, but with a STUN-only server (no TURN configured) | Often fails with "Couldn't connect to … The request was accepted, but no video link could be set up." This is the case TURN exists for. |
-| 4 | `curl https://<server>/ice` | JSON with a STUN entry and a TURN entry with `username` `<expiry>:rd` (DEPLOY.md §5). |
+| 4 | `curl https://<server>/ice` | JSON with a STUN entry and a TURN entry with `username` `<expiry>:<16 hex>` (DEPLOY.md §5). |
 
 ### 2.6 In-session features
 
@@ -428,7 +440,7 @@ NAT traversal. To test NAT traversal:
 |---|---|---|
 | End-to-end session | No automated test drives a real WebRTC connection between the UI and the engine. An earlier run used ad-hoc CDP scripts (WebView2 remote debugging plus headless Edge); they are not in the repo. The v3 proof was checked the same way: the host CLI plus headless Edge on its own page, where the right code streams video and a wrong code gets 401. | The §2 checklist |
 | React components | No component or DOM tests: Viewer phases, cover cards, reconnect logic in `onPhase`, `useFiles`, the clipboard echo guard. | §2.6–2.8 |
-| `rtc.ts` helpers | `toNorm`, `baseUrl`, `parseLink`, `linkQuality` have no assertions. They are pure and easy to add to `rtc.test.ts`. | Mouse mapping in §2.6 |
+| `rtc.ts` helpers | `toNorm`, `baseUrl`, `linkQuality` have no assertions. They are pure and easy to add to `rtc.test.ts`. | Mouse mapping in §2.6 |
 | Tauri shell | No tests: commands, events, tray, window behavior. | §2.9 |
 | Engine against the real server | `relay_registers_and_answers` uses a stand-in server, and `server.test.js` uses fake hosts. Nothing runs the real engine against the real `server/`. | §2.4 and §3 |
 | Deploy | Caddy, the coturn configuration, `--denied-peer-ip`, cert renewal. | DEPLOY.md §5 `curl` checks, §2.5 |

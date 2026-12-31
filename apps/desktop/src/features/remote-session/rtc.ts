@@ -203,7 +203,10 @@ export async function authKey(secret: string): Promise<CryptoKey> {
 // the password opens). Revoking a device key locks that PC out: a stolen PC proves nothing the others don't refuse.
 
 /** One of the account's PCs, as a viewer or host needs it (unsealed). Hex throughout. */
-export type Member = { accountPub: string; deviceSeed: string; cert: string; revoked: string[] };
+export type Member = {
+  accountPub: string; deviceSeed: string; cert: string; revoked: string[];
+  host?: string; // the device key of the PC to connect to, if known: another one's answer is refused
+};
 /** What the account key signs to make `device` (an Ed25519 public key, hex) one of the account's PCs. */
 export const certMsg = (device: string) => `rd-account|cert|${device}`;
 
@@ -215,11 +218,12 @@ export function memberProof(m: Member, offerSdp: string, name: string, id: strin
   return `ac1.${hex(ed25519.getPublicKey(seed))}${m.cert}${hex(ed25519.sign(enc.encode(`rd4|offer|${fp}|${name}|${id}`), seed))}`;
 }
 
-/** The answer came from one of our PCs (certified, not revoked) that is device `id` and saw our fingerprints. */
+/** The answer came from one of our PCs (certified, not revoked; `m.host` if given) that is device `id` and saw our fingerprints. */
 export function memberAnswerOk(m: Member, offerSdp: string, answer: { sdp?: unknown; mac?: unknown }, id: string): boolean {
   const { sdp, mac } = answer;
   if (typeof sdp !== 'string' || typeof mac !== 'string' || !/^[0-9a-f]{320}$/.test(mac) || !fingerprints(sdp)) return false;
   const [device, cert, sig] = [mac.slice(0, 64), mac.slice(64, 192), mac.slice(192)];
+  if (m.host && device !== m.host) return false;
   const msg = `rd4|answer|${fingerprints(offerSdp)}|${fingerprints(sdp)}|${id}`;
   try {
     return ed25519.verify(unhex(cert), enc.encode(certMsg(device)), unhex(m.accountPub)) && !m.revoked.includes(device)
@@ -289,13 +293,13 @@ export async function pakeStart(password: string, x = wideScalar(crypto.getRando
   };
 }
 
-// A pasted share link "http://host:port/?token=abc" -> { address: "host:port", code: "abc" }, else null.
+// A pasted share link "http://host:port/#token=abc" (older hosts: ?token=) -> { address: "host:port", code: "abc" }, else null.
 export function parseLink(text: string): { address: string; code: string } | null {
   const t = text.trim();
-  if (!/[?&]token=/.test(t)) return null;
+  if (!/[?&#]token=/.test(t)) return null;
   try {
     const u = new URL(/^https?:\/\//i.test(t) ? t : 'http://' + t);
-    const code = u.searchParams.get('token');
+    const code = new URLSearchParams(u.hash.slice(1)).get('token') ?? u.searchParams.get('token');
     return code ? { address: u.host, code } : null;
   } catch { return null; }
 }

@@ -105,7 +105,7 @@ pub(crate) fn route(
             let rect = *live.rect.lock().unwrap();
             // No rect yet = capture hasn't opened the monitor; a move would land at (0,0).
             if (perms.control || t == "release_all") && !(t == "move" && rect.w == 0) {
-                _ = sh.input.send((msg, rect));
+                _ = sh.input.send((msg, rect, live.cred.is_none()));
             }
             None
         }

@@ -36,15 +36,20 @@ pub(crate) fn identity_path() -> PathBuf {
 /// `(id, key)` saved for `server`, if any.
 fn load_identity(path: &Path, server: &str) -> Option<(String, String)> {
     let v: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    Some((v[server]["id"].as_str()?.to_owned(), v[server]["key"].as_str()?.to_owned()))
+    // Older versions saved the key unsealed: unseal passes that through, and the next `registered` seals it.
+    let key = crate::unseal(v[server]["key"].as_str()?).inspect_err(|e| log::warn!("relay: saved ID: {e}")).ok()?;
+    Some((v[server]["id"].as_str()?.to_owned(), key))
 }
 
-/// Saves (or with `None` forgets) the identity for `server`, keeping other servers' entries.
+/// Saves (or with `None` forgets) the identity for `server`, its key sealed, keeping other servers' entries.
 fn save_identity(path: &Path, server: &str, ident: Option<(&str, &str)>) -> std::io::Result<()> {
     let mut all: Map<String, Value> =
         std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     match ident {
-        Some((id, key)) => all.insert(server.to_owned(), json!({"id": id, "key": key})),
+        Some((id, key)) => {
+            let key = crate::seal(key).unwrap_or_else(|_| key.to_owned()); // sealing is Windows-only
+            all.insert(server.to_owned(), json!({"id": id, "key": key}))
+        }
         None => all.remove(server),
     };
     if let Some(dir) = path.parent() {
@@ -126,6 +131,11 @@ async fn session(sh: &Arc<Shared>, server: &str, ident: &Path, backoff: &mut Dur
         let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
         match v["t"].as_str() {
             Some("registered") => {
+                // Account logins are signed for our ID (§5.3): a server that could give us another PC's could send us
+                // that PC's logins.
+                if id.is_string() && v["id"] != id {
+                    return Err("the server answered with a different ID".into());
+                }
                 let (Some(id), Some(key)) = (v["id"].as_str(), v["key"].as_str()) else { continue };
                 if let Err(e) = save_identity(ident, server, Some((id, key))) {
                     log::warn!("relay: saving identity: {e}"); // still online, just a new ID next time
@@ -211,11 +221,55 @@ mod tests {
         save_identity(&p, "http://a", Some(("123456789", "k1"))).unwrap();
         save_identity(&p, "https://b", Some(("987654321", "k2"))).unwrap();
         assert_eq!(load_identity(&p, "http://a"), Some(("123456789".into(), "k1".into())));
+        if cfg!(windows) {
+            assert!(!std::fs::read_to_string(&p).unwrap().contains("k1"), "the key is sealed");
+        }
         save_identity(&p, "http://a", None).unwrap();
         assert_eq!(load_identity(&p, "http://a"), None);
         assert_eq!(load_identity(&p, "https://b"), Some(("987654321".into(), "k2".into())));
         assert!(!p.with_extension("json.tmp").exists());
         std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    /// From before keys were sealed: still read.
+    #[test]
+    fn plain_identity_is_read() {
+        let p = temp("plain");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, r#"{"http://a":{"id":"123456789","key":"k1"}}"#).unwrap();
+        assert_eq!(load_identity(&p, "http://a"), Some(("123456789".into(), "k1".into())));
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    /// A server that answers with another ID than the saved one: not online under it, and ours stays saved.
+    #[test]
+    fn another_id_is_refused() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let server = format!("http://{}", listener.local_addr().unwrap());
+            let opts = HostOptions {
+                device_name: "T".into(),
+                password: None,
+                require_approval: true,
+                server: Some(server.clone()),
+                account: None,
+            };
+            let input = std::sync::mpsc::channel().0;
+            let sh = Arc::new(Shared::new("c".into(), 0, opts, Perms::default(), Box::new(|_| {}), input));
+            let ident = temp("pin");
+            save_identity(&ident, &server, Some(("123456789", "k1"))).unwrap();
+            let (sh2, server2, ident2) = (sh.clone(), server.clone(), ident.clone());
+            let link = tokio::spawn(async move { session(&sh2, &server2, &ident2, &mut Duration::from_secs(1)).await });
+            let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0).await.unwrap();
+            assert_eq!(next_json(&mut ws).await["id"], "123456789");
+            let other = json!({"t": "registered", "id": "987654321", "key": "k2"});
+            ws.send(Message::text(other.to_string())).await.unwrap();
+            assert!(link.await.unwrap().unwrap_err().contains("different ID"));
+            assert_eq!(sh.online.lock().unwrap().id, None);
+            assert_eq!(load_identity(&ident, &server), Some(("123456789".into(), "k1".into())));
+            std::fs::remove_dir_all(ident.parent().unwrap()).unwrap();
+        });
     }
 
     #[test]

@@ -66,7 +66,7 @@ export function createServer(cfg) {
         reply(res, 200, 'ok');
       } else if (req.method === 'GET' && url.pathname === '/ice') {
         if (!iceLimit.allow(ipKey(clientIp(req)))) return reply(res, 429, 'too many attempts');
-        reply(res, 200, JSON.stringify({ iceServers: iceServers(cfg) }), 'application/json');
+        reply(res, 200, JSON.stringify({ iceServers: iceServers(cfg, clientIp(req)) }), 'application/json');
       } else if (req.method === 'POST' && m) {
         await signaling.offer(req, res, m[1], url);
       } else if (url.pathname.startsWith('/account/')) {

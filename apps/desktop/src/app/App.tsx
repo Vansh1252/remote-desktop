@@ -147,7 +147,7 @@ export default function App() {
             {page === 'book' && <Book book={book} setBook={setBook} openDevice={openDevice} />}
             {page === 'history' && <History history={history} clear={() => setHistory([])} ongoing={ongoingIn} openDevice={openDevice} />}
             {page === 'settings' && <SettingsPage settings={settings} update={updateSettings} toast={toast} fail={fail}
-              account={<AccountSettings account={account} server={settings.server} signIn={signIn} signOut={signOut} />} />}
+              account={<AccountSettings account={account} server={settings.server} name={name} signIn={signIn} signOut={signOut} />} />}
           </main>
         </div>
       )}

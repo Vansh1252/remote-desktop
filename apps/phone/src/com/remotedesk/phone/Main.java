@@ -80,7 +80,8 @@ public class Main extends Activity {
 
     private void refresh() {
         String url = Share.url;
-        status.setText((url != null ? "Open on the laptop:\n" + url : "Not sharing. Tap 2. Start")
+        status.setText((url != null ? "Open on the laptop:\n" + url
+                + "\nThe browser will warn you. Continue only if the certificate's SHA-256 starts with " + Share.certHash.substring(0, 16) : "Not sharing. Join a Wi-Fi network, then tap 2. Start")
                 + "\n\nControl: " + (Control.me != null ? "ON" : "OFF, tap 1. Control and turn on Phone Share"));
     }
 }

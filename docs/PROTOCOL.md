@@ -26,7 +26,8 @@ A password login takes two requests to `/offer` (§1.2); the first one's `token`
 | 408 / 411 / 413 / 431 | | Request not complete within 10 s / chunked body / body over 64 KB / headers over 8 KB. |
 | 429 | `too many attempts` | 5 wrong secrets from one IP (one IPv6 /64) within 60 s locks it out for 60 s. Also: after 20 wrong secrets from all IPs within 60 s, password logins (right or wrong, either step) get 429 until the minute is up; codes and resume tokens still work. |
 
-The host closes the connection after every response, holds at most 32 connections (4 per IP), and
+The host answers only this network (private, link-local, loopback and 100.64/10 addresses) and closes connections from
+anywhere else unanswered. It closes the connection after every response, holds at most 32 connections (4 per IP), and
 tells its user at 5 wrong secrets a minute and again when passwords pause (`wrong_secrets`, §4).
 
 ### 1.1 Proof of the secret
@@ -116,8 +117,10 @@ A valid **resume token** is accepted without asking. It is valid while its sessi
 consumed only when a session started with it actually connects (an attempt whose ICE fails doesn't
 burn it); that new session's `hello` carries a fresh one. A secret that matches nothing (including an
 expired or used resume token) counts toward the lockout like any wrong secret.
-It is revoked when the host user clicks Disconnect, when a newer viewer replaces that session, and
-when sharing stops. A viewer whose session was ended by the host (data channel closed while ICE was
+It is revoked when the host user clicks Disconnect, when a newer viewer replaces that session,
+when sharing stops, and when the password or account login that first let the viewer in is changed or gone (which also
+ends the session). An offer is checked again when its viewer connects: if the code was replaced, or anyone connected or
+was disconnected in between, it is dropped. A viewer whose session was ended by the host (data channel closed while ICE was
 fine) treats it as final and doesn't auto-reconnect; a viewer forgets its token when it disconnects.
 `request_closed` (§4) fires on answer, timeout or stop; the host can't see a viewer that gives up
 while waiting.
@@ -257,7 +260,7 @@ The host connects while sharing and `server` is set. The **first** message must 
 | Direction | Message | Notes |
 |---|---|---|
 | H→S | `{"t":"register","v":1,"id":"123456789"\|null,"key":"…"\|null,"account":"…"\|null,"name":"…"}` | `null`/`null` = give me a new ID. `account`: the host's login token (§5.3), which lists the device in that account as `name` (control characters dropped, ≤ 64 characters); `null`, absent (older hosts) or a token the server no longer knows takes it out of any account. `account`/`name` over 256 characters: `bad_request`. |
-| S→H | `{"t":"registered","id":"123456789","key":"…"}` | `key` (43-char base64url, 256-bit) is the proof of owning the ID. The host stores `{id,key}` per server URL in `<config dir>/RemoteDesk/identity.json` and reuses them forever. |
+| S→H | `{"t":"registered","id":"123456789","key":"…"}` | `key` (43-char base64url, 256-bit) is the proof of owning the ID. The host stores `{id,key}` per server URL in `<config dir>/RemoteDesk/identity.json` (`key` sealed, §4) and reuses them forever. If it sent an ID and gets a different one, it disconnects and retries. |
 | S→H | `{"t":"error","code":"bad_key"\|"bad_request"\|"replaced"}` then close | `bad_key`: host forgets that identity and registers again with `null`/`null`. `replaced`: the same ID registered from another connection; host shows state `error` and does **not** reconnect. |
 | S→H | `{"t":"offer","sid":"…","token":"…","name":"…","ip":"203.0.113.9","sdp":{"type":"offer","sdp":"…"},"ice":[RTCIceServer…]}` | A viewer wants in. `ip` is the viewer's public IP (host rate-limits on it exactly like §1). `ice` = STUN/TURN servers the host must use for this session. |
 | H→S | `{"t":"answer","sid":"…","status":200\|400\|401\|403\|413\|429\|500,"body":"…"}` | Exactly the §1 response: `body` is the SDP answer JSON string on 200, else the error text. 400 = the offer's `ip`/`sdp` is malformed, 413 = `sdp` over 64 KB (only a misbehaving server sends either). |
@@ -277,8 +280,8 @@ connection (stale, or the viewer gave up) is ignored, and an unparseable or malf
 
 | Request | Response |
 |---|---|
-| `GET /ice` | `{"iceServers":[RTCIceServer…]}`: STUN plus TURN with short-lived credentials (coturn `use-auth-secret`: username `<unix expiry>:rd`, credential `base64(HMAC-SHA1(secret, username))`, 24 h). 429 if > 30/min from one IP. |
-| `POST /d/<id>/offer?token=<proof>&name=` (body = SDP offer, ≤ 64 KB; a password login's step 1 is one of these too, §1.2) | Same table as §1, plus **404** `offline` (unknown or offline ID), **504** `timeout` (host gave no answer in 45 s), **429** also when one IP (one IPv6 /64) sends > 20 offers/min to the server, or when one device ID got > 10 wrong secrets (401s) in the last minute from any IPs (so a botnet can't guess a password through the server), 413 body too big, 400 `bad request` (body isn't `{"type":"offer","sdp":"…"}` JSON, or `token` > 512 or `name` > 256 chars), **401** `revoked` (an `ac1.` login with a device key the device's account revoked, §5.3). If the host disconnects while the viewer's offer to it is pending, the viewer gets **404** `offline`. |
+| `GET /ice` | `{"iceServers":[RTCIceServer…]}`: STUN plus TURN with short-lived credentials (coturn `use-auth-secret`: username `<unix expiry>:<16 hex: keyed hash of the client's IP, IPv6 /48>`, which is what coturn counts its per-user quota by; credential `base64(HMAC-SHA1(secret, username))`, 24 h). 429 if > 30/min from one IP. |
+| `POST /d/<id>/offer?token=<proof>&name=` (body = SDP offer, ≤ 64 KB; a password login's step 1 is one of these too, §1.2) | Same table as §1, plus **404** `offline` (unknown or offline ID), **504** `timeout` (host gave no answer in 45 s), **429** also when one IP (one IPv6 /64) sends > 20 offers/min to the server, or, for a password login (`pw1.`/`pw2.`), when one device ID got > 10 wrong passwords in the last minute from any IPs (so a botnet can't guess a password through the server; codes, resume tokens and account logins neither count nor stop), 413 body too big, 400 `bad request` (body isn't `{"type":"offer","sdp":"…"}` JSON, or `token` > 512 or `name` > 256 chars), **401** `revoked` (an `ac1.` login whose device key never logged in to the device's account, or is revoked there, §5.3). If the host disconnects while the viewer's offer to it is pending, the viewer gets **404** `offline`. |
 | `GET /health` | 200 `ok` |
 
 ### 5.3 Accounts
@@ -311,7 +314,11 @@ mac   =          hex(host device public key)   + cert + hex(Sign(host device,   
 form for the revoked checks below). Each side checks the other's `cert` against its own `account_pub`, that the
 device key isn't revoked, and the signature; the host also needs its own ID to be the one signed (it has
 none until it registered, so account logins only work over the server). Signing the ID stops a server
-from sending a login meant for one of your PCs to another. No approval prompt, no session code spent.
+from sending a login meant for one of your PCs to another. The viewer also refuses an answer from a different device
+key than the device list showed, and tells its user when an ID's key changed since the last connect. No approval prompt, no session code spent.
+
+Certificates never expire, and logging out doesn't revoke: whoever copied a device key can still use it. So the server
+remembers every device key that logged in, and the app offers "Remove" for each, sharing or not.
 
 **Revoking** (the "Remove" button, which asks for the password): the app re-derives the account key,
 checks it against `account_pub`, and signs the next list:
@@ -327,27 +334,36 @@ list and at login. Apps check `sig` and keep the newest; the engine gets the key
 and refuses them as viewers, and the app refuses them as hosts. A new list also ends the session of a
 revoked device key on the host, and drops that session's resume tokens (they remember the device key
 that first let the viewer in), so a PC that was connected when it got locked out can't stay or come
-back. The server's offer relay also refuses an
-`ac1.` token (lowercased first) whose device key the target device's account revoked, covering a host that just started and
-hasn't loaded the list yet. Only the password can sign a list, so neither the server nor a stolen PC can
+back. Signing out and a password change end account-login sessions the same way. The server's offer relay also
+refuses an `ac1.` token (lowercased first) unless its device key logged in to the account the target device is in now
+and isn't revoked, covering a host that hasn't heard of a revocation or a password change yet. Only the password can sign a list, so neither the server nor a stolen PC can
 lift a revocation or make new members. A stolen PC whose thief also knows the password can log in again:
-revoke it, then change accounts (there's no password change yet).
+change the password.
+
+**Changing the password** makes a new account key, so nothing the old one certified counts anymore: the server ends every
+login, forgets every device key and the revoked list, and logs in the PC that made the change with a new device key. Every
+other PC has to log in again. The current password is refused as the new one: its key would certify the revoked PCs
+again. (Going back to an even older password has the same flaw; only the relay's check stops those PCs then.)
 
 Endpoints (JSON bodies; `Authorization: Bearer <token>` where marked; every one 429s past 600 requests
 a minute from one IP, which leaves room for an office NAT full of PCs polling their device lists):
 
 | Request | Response |
 |---|---|
-| `POST /account/signup` `{email, auth, pub, device}` | 200 `{token}`; 409 email taken; 400 malformed (`auth`, `pub` (account_pub) and `device` (this PC's device public key) 64 lowercase hex each, email `x@y` ≤ 254). 429 past 10 new accounts an hour from one IP (IPv6 /48). |
-| `POST /account/login` `{email, auth, pub, device}` | 200 `{token, revoked}` (`revoked`: the signed list, or null); accounts made before `pub` existed store the first one sent; 401 wrong email or password (same reply for both); 429 past 10 attempts a minute from one IP, or 100 wrong passwords a minute for that email from any IPs (then the right one gets 429 too until the minute is up; high, so one IP can't lock the owner out). |
+| `POST /account/signup` `{email, auth, pub, device, name?}` | 200 `{token}`; `name`: this PC's, for the device list (cut to 64 characters); 409 email taken; 400 malformed (`auth`, `pub` (account_pub) and `device` (this PC's device public key) 64 lowercase hex each, email `x@y` ≤ 254). 429 past 10 new accounts an hour from one IP (IPv6 /48). |
+| `POST /account/login` `{email, auth, pub, device, name?}` | 200 `{token, revoked}` (`revoked`: the signed list, or null); accounts made before `pub` existed store the first one sent; 401 wrong email or password (same reply for both); 429 past 10 attempts a minute from one IP, or 100 wrong passwords a minute for that email from any IPs (then the right one gets 429 too until the minute is up; high, so one IP can't lock the owner out). |
+| `POST /account/password` `{email, auth, new_auth, pub, device, name?}` | 200 `{token}`: password changed (`auth`: the current one; `new_auth`, `pub`, `device`: from the new one), every other login ended. 401 wrong email or password, 409 `same password`, 400 malformed, 429 as for login. |
+| `POST /account/delete` `{email, auth}` | 204: the account, its logins and device keys are gone, its PCs unlinked, the email free. 401, 400, 429 as above. |
 | `POST /account/logout` (Bearer) | 204 always. Ends that login and takes the device it linked out of the account. |
-| `GET /account/devices` (Bearer) | 200 `{devices: [{id, name, online, device}], revoked}`; `device`: the device public key of the login that linked it (null for logins from before device keys). 401 unknown login. |
+| `GET /account/devices` (Bearer) | 200 `{devices: [{id, name, online, device}], keys: [{device, name, since, signedIn}], revoked}`; `device`: the device public key of the login that linked it (null for logins from before device keys). `keys`: the other device keys that ever logged in (`since`: unix ms) and aren't in `devices`, the caller's own or revoked, i.e. PCs that never shared or logged out (`signedIn: false`); the newest 100, so revoking some shows older ones. 401 unknown login. |
 | `POST /account/revoke` (Bearer) `{v, revoked, sig}` | 204: stored, those device keys' logins ended. 400 malformed (unsorted, duplicates, > 500, bad hex), 403 `bad signature` (not the account key's, or the account has no `pub`), 409 `not newer` (v not above the stored one: reload and sign again). |
-| `DELETE /account/devices/<id>` (Bearer) | 204; 404 if it isn't in this account. Also ends the login that linked it, so its next register can't add it back. For PCs without a device key (logged in before revocation existed); those with one are revoked instead. |
+| `DELETE /account/devices/<id>` (Bearer) | 204; 404 if it isn't in this account. Also ends the login that linked it, so its next register can't add it back. For PCs without a device key (logged in before revocation existed); one with a device key other than the caller's own is refused (409): revoking it takes the password. |
 
 - A login token is 32 random bytes (base64url); the server stores its SHA-256. Each account keeps its
-  50 newest logins (older ones stop working); logins unused for `DEVICE_TTL_DAYS` are pruned.
-- The email is a name, not verified: there is no mail. There is no password reset or change: the account
+  50 newest logins (older ones stop working); logins unused for `DEVICE_TTL_DAYS` are pruned. Either way the PC the
+  login linked leaves the list.
+- One login is one PC: when it registers another device ID, the earlier one leaves the account.
+- The email is a name, not verified: there is no mail. There is no password reset: the account
   key comes from the password. A forgotten password means a new account and logging in again on each PC.
 - The server can still withhold a revocation from a PC, or show a device key next to the wrong PC's name;
   it can't let anyone in.

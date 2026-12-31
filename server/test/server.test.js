@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import WebSocket from 'ws';
 import { configFromEnv, createServer, ipKey } from '../src/app.js';
+import { openDb } from '../src/db.js';
 
 const SDP = { type: 'offer', sdp: 'v=0\r\n' };
 
@@ -339,10 +340,27 @@ test('/ice returns TURN credentials with a valid coturn HMAC', async (t) => {
   const turn = iceServers[1];
   assert.deepEqual(turn.urls, ['turn:turn.example.com:3478?transport=udp', 'turns:turn.example.com:5349?transport=tcp']);
   const [expiry, suffix] = turn.username.split(':');
-  assert.equal(suffix, 'rd');
+  assert.match(suffix, /^[0-9a-f]{16}$/);
   const ttl = Number(expiry) - Date.now() / 1000;
   assert.ok(ttl > 86400 - 10 && ttl <= 86400, `ttl ${ttl}`);
   assert.equal(turn.credential, createHmac('sha1', secret).update(turn.username).digest('base64'));
+});
+
+test('TURN usernames are per client, so coturn counts each client against its own quota', async (t) => {
+  const { base, wsUrl } = await start(t, { TURN_URLS: 'turn:t.example.com', TURN_SECRET: 's3cret-s3cret-s3cret', TRUST_PROXY: '1' });
+  const user = (servers) => servers.find((s) => s.username).username.split(':')[1]; // what coturn counts by
+  const ice = async (xff) => user((await (await fetch(`${base}/ice`, { headers: { 'X-Forwarded-For': xff } })).json()).iceServers);
+  const a = await ice('10.0.0.1');
+  assert.equal(await ice('10.0.0.1'), a, 'asking again gives no new quota');
+  assert.notEqual(await ice('10.0.0.2'), a);
+  assert.equal(await ice('2001:db8:1:1::1'), await ice('2001:db8:1:2::1'), 'one IPv6 /48 is one client');
+
+  // The host's credentials come with the offer: its own, not the viewer's.
+  const ws = await registered(wsUrl);
+  const res = postOffer(base, ws.id, { xff: '10.0.0.1' });
+  assert.notEqual(user((await ws.next()).ice), a);
+  ws.close();
+  await res;
 });
 
 test('/ice is STUN only when TURN is not configured', async (t) => {
@@ -551,19 +569,24 @@ test('IDs unseen for DEVICE_TTL_DAYS are pruned; old DBs are migrated without lo
   rmSync(dir, { recursive: true, force: true });
 });
 
-test('wrong secrets for one ID are capped across all viewer IPs', async (t) => {
+test('wrong passwords for one ID are capped across all viewer IPs; nothing else is', async (t) => {
   const { base, wsUrl } = await start(t, { TRUST_PROXY: '1' });
   const h = await registered(wsUrl);
-  for (let i = 0; i < 10; i++) {
-    const res = postOffer(base, h.id, { token: `guess${i}`, xff: `198.51.100.${i}` });
+  const refused = async (token, xff) => {
+    const res = postOffer(base, h.id, { token, xff });
     const offer = await h.next();
     h.json({ t: 'answer', sid: offer.sid, status: 401, body: 'bad token' });
-    assert.equal((await res).status, 401);
-  }
-  // The 11th guess, from a fresh IP, never reaches the host.
-  const r = await postOffer(base, h.id, { xff: '198.51.100.99' });
+    assert.equal((await res).status, 401, token);
+  };
+  // Junk that isn't a password can't use the cap up.
+  for (let i = 0; i < 12; i++) await refused(`v3.junk${i}`, `198.51.101.${i}`);
+  for (let i = 0; i < 10; i++) await refused(`pw2.guess${i}`, `198.51.100.${i}`);
+  // The 11th guess, from a fresh IP, never reaches the host, nor does starting one.
+  const r = await postOffer(base, h.id, { token: 'pw2.x', xff: '198.51.100.99' });
   assert.equal(r.status, 429);
   assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal((await postOffer(base, h.id, { token: 'pw1.x', xff: '198.51.100.99' })).status, 429);
+  await refused('v3.code', '198.51.100.99'); // a session code still reaches the host
   h.close();
 });
 
@@ -839,4 +862,178 @@ test('revoking a device key ends its logins; only the account key signs a revoca
   assert.equal((await ok).status, 404);
   laptop.ws.close();
   await Promise.all([home.ws.closed, laptop.ws.closed]);
+});
+
+test('PCs that never shared or logged out are listed by device key, so they can be locked out', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rd-keys-'));
+  const path = join(dir, 'db.sqlite');
+  const run = async (fn) => {
+    const { server, close } = createServer(configFromEnv({ DB_PATH: path }));
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      return await fn(`http://127.0.0.1:${server.address().port}`);
+    } finally {
+      await close();
+    }
+  };
+  const list = async (base, token) => {
+    const { keys } = await (await call(base, 'GET', '/account/devices', { token })).json();
+    return keys.map(({ device, name, signedIn }) => ({ device, name, signedIn }));
+  };
+  const login = async (base, email, name) =>
+    (await (await call(base, 'POST', '/account/login', { body: { email, auth: AUTH, pub: A_PUB, device: V_PUB, name } })).json()).token;
+  try {
+    let home, laptop, other;
+    await run(async (base) => {
+      home = await signup(base); // device H_PUB
+      other = await signup(base, 'other@example.com');
+      laptop = await login(base, 'me@example.com', ' Lap\u0007top ');
+      assert.deepEqual(await list(base, home), [{ device: V_PUB, name: 'Laptop', signedIn: true }], 'never shared; own key left out');
+      assert.deepEqual(await list(base, other), [], "another account doesn't see it");
+
+      // Sharing: it's in `devices`, not twice. Its own login can't rename the key.
+      const ws = await host(base.replace('http', 'ws') + '/host');
+      ws.json({ t: 'register', v: 1, id: null, key: null, account: laptop, name: 'Printer' });
+      await ws.next();
+      assert.deepEqual(await list(base, home), []);
+      ws.close();
+      await ws.closed;
+    });
+    // A DB from before device_keys: filled from the logins on the next start, named after the PC they share.
+    const db = new DatabaseSync(path);
+    db.exec('DROP TABLE device_keys');
+    db.close();
+    await run(async (base) => {
+      await call(base, 'POST', '/account/logout', { token: laptop });
+      assert.deepEqual(await list(base, home), [{ device: V_PUB, name: 'Printer', signedIn: false }], 'still there after logging out');
+      const revoked = { v: 1, revoked: [V_PUB], sig: REVOKE_V1 };
+      assert.equal((await call(base, 'POST', '/account/revoke', { token: home, body: revoked })).status, 204);
+      assert.deepEqual(await list(base, home), [], 'locked out');
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a PC with a device key can't be removed without the password, except by itself", async (t) => {
+  const { base, wsUrl } = await start(t);
+  const home = await signup(base); // device H_PUB
+  const laptop = (await (await call(base, 'POST', '/account/login', { body: { email: 'me@example.com', auth: AUTH, pub: A_PUB, device: V_PUB } })).json()).token;
+  const ws = await host(wsUrl);
+  ws.json({ t: 'register', v: 1, id: null, key: null, account: home, name: 'Home' });
+  const { id } = await ws.next();
+  assert.equal((await call(base, 'DELETE', `/account/devices/${id}`, { token: laptop })).status, 409);
+  assert.deepEqual(await listDevices(base, laptop), [{ id, name: 'Home', online: true }], 'still there');
+  assert.equal((await call(base, 'GET', '/account/devices', { token: home })).status, 200, 'and still signed in');
+  assert.equal((await call(base, 'DELETE', `/account/devices/${id}`, { token: home })).status, 204);
+  ws.close();
+  await ws.closed;
+});
+
+test("one login lists one device ID, so it can't fill the account's list", async (t) => {
+  const { base, wsUrl } = await start(t);
+  const token = await signup(base);
+  let last;
+  for (let i = 0; i < 3; i++) {
+    const ws = await host(wsUrl);
+    ws.json({ t: 'register', v: 1, id: null, key: null, account: token, name: `PC ${i}` });
+    last = (await ws.next()).id;
+    ws.close();
+    await ws.closed;
+  }
+  assert.deepEqual((await listDevices(base, token)).map(({ id, name }) => ({ id, name })), [{ id: last, name: 'PC 2' }]);
+});
+
+test('logging out a made-up token writes nothing, and finds a login by index', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rd-out-'));
+  const path = join(dir, 'db.sqlite');
+  const db = openDb(path);
+  const other = new DatabaseSync(path);
+  try {
+    db.signup('me@example.com', AUTH, A_PUB, H_PUB, 'PC');
+    // Another connection holds the write lock: a write would throw "database is locked" (after busy_timeout).
+    other.exec('BEGIN IMMEDIATE');
+    db.logout('nope');
+    other.exec('ROLLBACK');
+    const plan = other.prepare('EXPLAIN QUERY PLAN UPDATE devices SET account = NULL WHERE session = ?').all('x');
+    assert.match(plan[0].detail, /USING INDEX devices_session/);
+  } finally {
+    other.close();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a dropped login takes its PC off the list, trimmed (50 newer ones) or unused for too long', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rd-orphan-'));
+  const path = join(dir, 'db.sqlite');
+  const db = openDb(path);
+  const other = new DatabaseSync(path);
+  try {
+    const { id } = db.create();
+    const sess = db.session(db.signup('me@example.com', AUTH, A_PUB, H_PUB, 'PC'));
+    db.link(id, sess, 'PC');
+    const login = () => db.session(db.login('me@example.com', AUTH, A_PUB, V_PUB, 'Laptop').token);
+    for (let i = 0; i < 49; i++) login();
+    assert.equal(db.devices(sess.account).length, 1, '50 logins: none dropped yet');
+    const last = login();
+    assert.deepEqual(db.devices(sess.account), []);
+
+    db.link(id, last, 'PC');
+    db.prune(365, () => true);
+    assert.equal(db.devices(sess.account).length, 1);
+    other.prepare('UPDATE sessions SET last_seen = 0 WHERE hash = ?').run(last.hash);
+    db.prune(365, () => true);
+    assert.deepEqual(db.devices(sess.account), []);
+    assert.equal(db.deviceKeys(sess.account).length, 2, 'the keys stay listed: they can still be revoked');
+  } finally {
+    other.close();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('changing the password logs every other PC out; deleting the account frees the email', async (t) => {
+  const { base, wsUrl } = await start(t);
+  const email = 'me@example.com';
+  const NEW = 'b'.repeat(64);
+  const token = await signup(base); // device H_PUB
+  const old = (await (await call(base, 'POST', '/account/login', { body: { email, auth: AUTH, pub: A_PUB, device: V_PUB } })).json()).token;
+  const other = await signup(base, 'other@example.com');
+  const ws = await host(wsUrl);
+  ws.json({ t: 'register', v: 1, id: null, key: null, account: token, name: 'Home' });
+  const { id } = await ws.next();
+  const viewer = () => postOffer(base, id, { token: `ac1.${V_PUB}${'0'.repeat(256)}` });
+  const relayed = viewer();
+  const { sid } = await ws.next();
+  ws.json({ t: 'answer', sid, status: 403, body: 'reached the host' });
+  assert.equal((await relayed).status, 403);
+
+  const change = (body) => call(base, 'POST', '/account/password', { body: { email, auth: AUTH, new_auth: NEW, pub: H_PUB, device: 'cd'.repeat(32), name: 'Home', ...body } });
+  assert.equal((await change({ new_auth: 'x' })).status, 400);
+  assert.equal((await change({ auth: 'c'.repeat(64) })).status, 401, 'needs the current password');
+  assert.equal((await change({ pub: A_PUB })).status, 409, 'the same password would bring revoked PCs back');
+  assert.equal((await call(base, 'GET', '/account/devices', { token: old })).status, 200, 'refused changes change nothing');
+  const r = await change({});
+  assert.equal(r.status, 200);
+  const now = (await r.json()).token;
+
+  for (const tok of [token, old]) assert.equal((await call(base, 'GET', '/account/devices', { token: tok })).status, 401);
+  assert.deepEqual(await (await call(base, 'GET', '/account/devices', { token: now })).json(), { devices: [], keys: [], revoked: null });
+  const login = (auth) => call(base, 'POST', '/account/login', { body: { email, auth, pub: H_PUB, device: 'ef'.repeat(32) } });
+  assert.equal((await login(AUTH)).status, 401);
+  assert.equal((await login(NEW)).status, 200);
+  // The host hasn't noticed yet and would still take the old device key: the relay doesn't pass it on.
+  assert.equal((await viewer()).status, 401);
+  ws.close();
+  await ws.closed;
+
+  const del = (auth) => call(base, 'POST', '/account/delete', { body: { email, auth } });
+  assert.equal((await del(AUTH)).status, 401);
+  assert.equal((await del(NEW)).status, 204);
+  assert.equal((await call(base, 'GET', '/account/devices', { token: now })).status, 401);
+  assert.equal((await login(NEW)).status, 401);
+  await signup(base, email);
+  assert.equal((await call(base, 'GET', '/account/devices', { token: other })).status, 200, 'other accounts are untouched');
 });

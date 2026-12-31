@@ -19,23 +19,41 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
 import android.util.DisplayMetrics;
+import android.util.Log;
 import android.view.WindowManager;
 
+import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
-import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStreamReader;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.math.BigInteger;
 import java.net.BindException;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.security.GeneralSecurityException;
+import java.security.KeyPairGenerator;
+import java.security.KeyStore;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.security.spec.ECGenParameterSpec;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Timer;
+import java.util.TimerTask;
+
+import javax.net.ServerSocketFactory;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.security.auth.x500.X500Principal;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
@@ -44,7 +62,8 @@ import static java.nio.charset.StandardCharsets.UTF_8;
  *   GET /?k=KEY   the control page
  *   GET /s?k=KEY  the screen as MJPEG (an endless multipart JPEG response every browser shows in an img)
  *   GET /i?k=KEY&a=...  one input command, handed to Control
- * MJPEG over plain HTTP needs no libraries on either side; Wi-Fi has the bandwidth for it.
+ * MJPEG over HTTPS needs no libraries on either side; Wi-Fi has the bandwidth for it.
+ * Never plain HTTP: the key, the picture and everything typed would be readable by others on the Wi-Fi.
  */
 public class Share extends Service {
     private static final int PORT = 8080;
@@ -55,7 +74,15 @@ public class Share extends Service {
     private static final int WRONG_KEY_DELAY_MS = 250;
     private static final Object wrongKeyGate = new Object();
 
+    // Like host/src/signal.rs: anyone on the Wi-Fi can connect, and each connection costs a thread.
+    private static final int MAX_CONNS = 32, MAX_CONNS_PER_IP = 8; // a browser tab uses about 3
+    private static final int REQUEST_MS = 10_000;           // for the TLS handshake and the whole request
+    private static final int MAX_REQUEST = 256 * 1024;      // pasted text travels in the URL
+
+    private static final String CERT = "phone-share-tls"; // keystore alias
+
     static volatile String url;
+    static volatile String certHash;              // SHA-256 of our certificate, hex: how the user can tell it's this phone
     static volatile int realW, realH;             // real screen size in pixels, for Control's gestures
 
     private final String key = String.format("%08d", new SecureRandom().nextInt(100_000_000));
@@ -63,6 +90,8 @@ public class Share extends Service {
     private byte[] frame;                         // latest JPEG; guarded by frameLock
     private long frameSeq;                        // bumped on each new frame; guarded by frameLock
     private volatile boolean stopped;
+    private final Map<InetAddress, Integer> conns = new HashMap<>(); // open connections per client; guarded by itself
+    private final Timer deadlines = new Timer("http-deadlines", true);
 
     private MediaProjection projection;
     private VirtualDisplay display;
@@ -125,24 +154,56 @@ public class Share extends Service {
 
         String ip = wifiIp();
         try {
-            server = bind(ip);
-        } catch (IOException e) {
+            if (ip == null) throw new IOException("not on a local network"); // all interfaces would include mobile data
+            server = bind(ip, tls());
+        } catch (IOException | GeneralSecurityException e) {
+            Log.e("PhoneShare", "can't start the HTTPS server", e);
             stopSelf();
             return START_NOT_STICKY;
         }
-        url = "http://" + (ip != null ? ip : "PHONE-IP") + ":" + server.getLocalPort() + "/?k=" + key;
+        url = "https://" + ip + ":" + server.getLocalPort() + "/?k=" + key;
         new Thread(this::acceptLoop, "http").start();
         return START_NOT_STICKY;
     }
 
+    // TLS with a self-signed certificate: no authority issues one for a phone's Wi-Fi address. It's made once and kept,
+    // so a browser that accepted it warns again only if something else answers. The private key can't leave the keystore.
+    private static ServerSocketFactory tls() throws GeneralSecurityException, IOException {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (!ks.containsAlias(CERT)) {
+            KeyPairGenerator g = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore");
+            g.initialize(new KeyGenParameterSpec.Builder(CERT, KeyProperties.PURPOSE_SIGN)
+                    .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
+                    // NONE: the TLS stack hashes the handshake itself and asks the keystore to sign that.
+                    .setDigests(KeyProperties.DIGEST_NONE, KeyProperties.DIGEST_SHA256,
+                            KeyProperties.DIGEST_SHA384, KeyProperties.DIGEST_SHA512)
+                    .setCertificateSubject(new X500Principal("CN=Phone Share"))
+                    // The default serial is always 1, and Firefox refuses two certificates with the same name and serial.
+                    .setCertificateSerialNumber(new BigInteger(64, new SecureRandom()))
+                    .build());
+            g.generateKeyPair();
+        }
+        StringBuilder hex = new StringBuilder();
+        for (byte b : MessageDigest.getInstance("SHA-256").digest(ks.getCertificate(CERT).getEncoded())) {
+            hex.append(String.format("%02x", b));
+        }
+        certHash = hex.toString();
+        KeyManagerFactory keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        keys.init(ks, null);
+        SSLContext tls = SSLContext.getInstance("TLS");
+        tls.init(keys.getKeyManagers(), null, null);
+        return tls.getServerSocketFactory();
+    }
+
     // Only on the Wi-Fi address: listening on every interface would also take connections over mobile
     // data, where a public IPv6 address can make the page reachable from the internet.
-    private static ServerSocket bind(String ip) throws IOException {
-        InetAddress at = ip != null ? InetAddress.getByName(ip) : null; // null: no LAN address found, all interfaces
+    private static ServerSocket bind(String ip, ServerSocketFactory f) throws IOException {
+        InetAddress at = InetAddress.getByName(ip);
         try {
-            return new ServerSocket(PORT, 0, at);
+            return f.createServerSocket(PORT, 0, at);
         } catch (BindException busy) {
-            return new ServerSocket(0, 0, at); // any free port; the URL on screen shows which
+            return f.createServerSocket(0, 0, at); // any free port; the URL on screen shows which
         }
     }
 
@@ -175,22 +236,57 @@ public class Share extends Service {
         try {
             while (!stopped) {
                 Socket c = server.accept();
-                new Thread(() -> handle(c), "http-conn").start();
+                if (take(c.getInetAddress())) new Thread(() -> handle(c), "http-conn").start();
+                else c.close();
             }
         } catch (IOException closed) {
             // server socket closed by onDestroy
         }
     }
 
+    /** Counts a new connection from `ip`; false if there are too many. */
+    private boolean take(InetAddress ip) {
+        synchronized (conns) {
+            int all = 0;
+            for (int n : conns.values()) all += n;
+            int own = conns.getOrDefault(ip, 0);
+            if (all >= MAX_CONNS || own >= MAX_CONNS_PER_IP) return false;
+            conns.put(ip, own + 1);
+            return true;
+        }
+    }
+
+    /** The request line, once the whole head has arrived; null if it's cut off or over MAX_REQUEST. */
+    static String readRequest(InputStream in) throws IOException {
+        ByteArrayOutputStream head = new ByteArrayOutputStream();
+        boolean emptyLine = false;
+        for (int b; head.size() < MAX_REQUEST && (b = in.read()) != -1; ) {
+            if (b == '\n' && emptyLine) return new String(head.toByteArray(), UTF_8).split("\r?\n", 2)[0];
+            if (b != '\r') emptyLine = b == '\n';
+            head.write(b);
+        }
+        return null;
+    }
+
     private void handle(Socket c) {
         try (Socket s = c) {
-            s.setSoTimeout(10_000); // a client that never finishes its request doesn't hold a thread forever
-            BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), UTF_8));
-            String requestLine = in.readLine();
-            for (String l = in.readLine(); l != null && !l.isEmpty(); l = in.readLine()) { /* skip headers */ }
+            // A read timeout alone would let a client that sends a byte now and then hold a thread forever.
+            TimerTask late = new TimerTask() {
+                @Override
+                public void run() {
+                    try {
+                        s.close();
+                    } catch (IOException ignored) {
+                        // already closed
+                    }
+                }
+            };
+            deadlines.schedule(late, REQUEST_MS);
+            String requestLine = readRequest(new BufferedInputStream(s.getInputStream()));
+            late.cancel();
             String[] parts = requestLine == null ? new String[0] : requestLine.split(" ");
             OutputStream out = new BufferedOutputStream(s.getOutputStream());
-            if (parts.length < 2) return;
+            if (parts.length < 2 || !parts[1].startsWith("/")) return; // "a:b" parses to a Uri whose getters throw
 
             Uri u = Uri.parse(parts[1]);
             if (!key.equals(u.getQueryParameter("k"))) {
@@ -209,6 +305,12 @@ public class Share extends Service {
             }
         } catch (IOException | InterruptedException gone) {
             // browser closed the tab or the Wi-Fi dropped; nothing to clean up beyond the socket
+        } catch (RuntimeException e) {
+            Log.w("PhoneShare", "bad request", e); // uncaught, it would end the whole app: anyone on the Wi-Fi can send one
+        } finally {
+            synchronized (conns) {
+                conns.computeIfPresent(c.getInetAddress(), (ip, n) -> n > 1 ? n - 1 : null);
+            }
         }
     }
 
@@ -239,7 +341,7 @@ public class Share extends Service {
     }
 
     // Prefer the Wi-Fi interface: mobile data can also have a private 10.x address the laptop can't reach.
-    // Null if there is no private IPv4 address at all.
+    // Null if there is no private IPv4 address at all: then sharing doesn't start.
     private static String wifiIp() {
         String any = null;
         try {

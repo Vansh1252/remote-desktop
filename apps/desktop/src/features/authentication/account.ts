@@ -9,7 +9,7 @@ import { certMsg, hex, readCapped, unhex } from '../remote-session/rtc.ts';
 const enc = new TextEncoder();
 const ITERATIONS = 600_000; // OWASP's PBKDF2-SHA256 figure: a leaked server DB costs this much per guess
 const TIMEOUT_MS = 15_000;
-const MAX_REPLY = 64 * 1024;
+const MAX_REPLY = 256 * 1024; // the device list: up to 500 revoked keys, 100 logged-in PCs, and the sharing ones
 export const MIN_ACCOUNT_PASSWORD = 12;
 
 /** The server compares emails the same way: case and surrounding spaces don't matter. */
@@ -66,6 +66,8 @@ export function revokeNext(signSeed: Uint8Array, cur: Revoked | null, device: st
 export type Login = { token: string; accountPub: string; deviceSeed: string; cert: string; revoked: Revoked | null };
 /** `device`: the device key it logged in with (null: logged in before device keys existed). */
 export type MyDevice = { id: string; name: string; online: boolean; device: string | null };
+/** Another PC that logged in (`since`: unix ms) but isn't a MyDevice: it never shared, or it logged out. Its key still opens our PCs. */
+export type MyKey = { device: string; name: string; since: number; signedIn: boolean };
 /** `signedOut`: the server no longer knows this login (logged out elsewhere, or a different server). */
 export class AccountError extends Error {
   signedOut: boolean;
@@ -93,12 +95,12 @@ async function call(server: string, method: string, path: string, opts: { token?
 const bad = () => new AccountError('The connection server sent a reply this version of RemoteDesk does not understand.');
 const isRec = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 
-/** New account. This PC is its first, certified right away. */
-export async function signUp(server: string, email: string, password: string): Promise<Login> {
+/** New account. This PC is its first, certified right away. `name`: this PC's, for the account's device list. */
+export async function signUp(server: string, email: string, password: string, name: string): Promise<Login> {
   if (password.length < MIN_ACCOUNT_PASSWORD) throw new AccountError(`Use at least ${MIN_ACCOUNT_PASSWORD} characters.`);
   const { auth, signSeed } = await deriveLogin(email, password);
   const accountPub = accountPubOf(signSeed), d = newDevice(signSeed);
-  const r = await call(server, 'POST', '/account/signup', { body: { email: normEmail(email), auth, pub: accountPub, device: d.device } });
+  const r = await call(server, 'POST', '/account/signup', { body: { email: normEmail(email), auth, pub: accountPub, device: d.device, name } });
   if (r.status === 409) throw new AccountError('An account with this email already exists. Log in instead.');
   if (r.status === 400) throw new AccountError("That doesn't look like an email address.");
   const v = r.json();
@@ -107,10 +109,10 @@ export async function signUp(server: string, email: string, password: string): P
 }
 
 /** Log in: this PC gets a new device key, certified here (the account key never leaves this PC). */
-export async function logIn(server: string, email: string, password: string): Promise<Login> {
+export async function logIn(server: string, email: string, password: string, name: string): Promise<Login> {
   const { auth, signSeed } = await deriveLogin(email, password);
   const accountPub = accountPubOf(signSeed), d = newDevice(signSeed);
-  const r = await call(server, 'POST', '/account/login', { body: { email: normEmail(email), auth, pub: accountPub, device: d.device } });
+  const r = await call(server, 'POST', '/account/login', { body: { email: normEmail(email), auth, pub: accountPub, device: d.device, name } });
   if (r.status === 401 || r.status === 400) throw new AccountError('Wrong email or password.');
   const v = r.json();
   // The server can't forge a revoked list: only the password's key signs one.
@@ -118,12 +120,39 @@ export async function logIn(server: string, email: string, password: string): Pr
   return { token: v.token, accountPub, deviceSeed: d.deviceSeed, cert: d.cert, revoked: v.revoked };
 }
 
+/**
+ * New password, so a new account key: it certifies only this PC, whose new login this returns. The server ends every
+ * other login; those PCs log in again. Throws "Wrong password." if `old` is wrong.
+ */
+export async function changePassword(server: string, email: string, old: string, next: string, name: string): Promise<Login> {
+  if (next.length < MIN_ACCOUNT_PASSWORD) throw new AccountError(`Use at least ${MIN_ACCOUNT_PASSWORD} characters.`);
+  const [cur, { auth, signSeed }] = await Promise.all([deriveLogin(email, old), deriveLogin(email, next)]);
+  const accountPub = accountPubOf(signSeed), d = newDevice(signSeed);
+  const r = await call(server, 'POST', '/account/password',
+    { body: { email: normEmail(email), auth: cur.auth, new_auth: auth, pub: accountPub, device: d.device, name } });
+  if (r.status === 401) throw new AccountError('Wrong password.');
+  if (r.status === 409) throw new AccountError("That's already your password. Choose a different one.");
+  if (r.status === 404) throw new AccountError('The connection server is too old for this. Update it first.');
+  const v = r.json();
+  if (r.status !== 200 || !isRec(v) || typeof v.token !== 'string') throw bad();
+  return { token: v.token, accountPub, deviceSeed: d.deviceSeed, cert: d.cert, revoked: null };
+}
+
+/** Deletes the account: every PC is logged out, and the email is free again. */
+export async function deleteAccount(server: string, email: string, password: string): Promise<void> {
+  const { auth } = await deriveLogin(email, password);
+  const r = await call(server, 'POST', '/account/delete', { body: { email: normEmail(email), auth } });
+  if (r.status === 401) throw new AccountError('Wrong password.');
+  if (r.status === 404) throw new AccountError('The connection server is too old for this. Update it first.');
+  if (r.status !== 204) throw bad();
+}
+
 /** Best effort: signing out here never waits on (or fails because of) the server. */
 export const logOut = (server: string, token: string) => call(server, 'POST', '/account/logout', { token }).then(() => {}, () => {});
 
 const ID_RE = /^[1-9]\d{8}$/;
-/** The account's PCs, and its revoked list if the account key signed it (checked against `accountPub`). */
-export async function myDevices(server: string, token: string, accountPub: string): Promise<{ devices: MyDevice[]; revoked: Revoked | null }> {
+/** The account's PCs, its other logged-in PCs (`keys`), and its revoked list if the account key signed it (checked against `accountPub`). */
+export async function myDevices(server: string, token: string, accountPub: string): Promise<{ devices: MyDevice[]; keys: MyKey[]; revoked: Revoked | null }> {
   const r = await call(server, 'GET', '/account/devices', { token });
   const v = r.json();
   if (r.status !== 200 || !isRec(v) || !Array.isArray(v.devices) || !(v.revoked === null || revokedOk(accountPub, v.revoked))) throw bad();
@@ -131,7 +160,11 @@ export async function myDevices(server: string, token: string, accountPub: strin
   const devices = v.devices.filter((d): d is MyDevice => isRec(d) && typeof d.id === 'string' && ID_RE.test(d.id)
     && typeof d.name === 'string' && typeof d.online === 'boolean' && (d.device === null || (typeof d.device === 'string' && HEX32.test(d.device))))
     .map(d => ({ id: d.id, name: d.name.slice(0, 64), online: d.online, device: d.device }));
-  return { devices, revoked: v.revoked };
+  // An older server sends no `keys`.
+  const keys = (Array.isArray(v.keys) ? v.keys : []).filter((k): k is MyKey => isRec(k) && typeof k.device === 'string' && HEX32.test(k.device)
+    && typeof k.name === 'string' && Number.isSafeInteger(k.since) && typeof k.signedIn === 'boolean')
+    .map(k => ({ device: k.device, name: k.name.slice(0, 64), since: k.since, signedIn: k.signedIn }));
+  return { devices, keys, revoked: v.revoked };
 }
 
 /** Publishes a newer revoked list (revokeNext): the server ends those PCs' logins and tells hosts. */

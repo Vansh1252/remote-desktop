@@ -47,25 +47,28 @@ sudo usermod -aG docker $USER && newgrp docker   # run docker (and the cron job 
 git clone <your repo url> remotedesk && cd remotedesk/deploy
 cp .env.example .env
 sed -i "s/^TURN_SECRET=.*/TURN_SECRET=$(openssl rand -hex 32)/" .env
-nano .env        # set DOMAIN
+nano .env        # set DOMAIN and PUBLIC_IP (and PUBLIC_IPV6, if the VPS has IPv6)
 ```
 
-`.env` has only two settings: `DOMAIN` and `TURN_SECRET` (the server refuses to start with the
-placeholder or anything under 16 characters). The server and coturn share the secret, so it never
+`.env` has four settings: `DOMAIN`, `PUBLIC_IP`, `PUBLIC_IPV6` (empty without IPv6) and `TURN_SECRET` (the server refuses
+to start with the placeholder or anything under 16 characters). Docker Compose must be 2.23.1 or newer
+(`docker compose version`): it writes the secret into coturn's config file, so it isn't on a command line. The server and coturn share the secret, so it never
 leaves the VPS. Clients get credentials that expire after 24 hours.
 
 `/ice` gives TURN credentials to anyone who asks (a viewer needs them before it can make an offer), so
 the relay is open to anyone willing to fetch them. What bounds abuse is coturn's config: no relaying
-into private networks, ~16 Mbit/s and 12 allocations per credential, and `--total-quota=1000`
-allocations in all. Lower `--total-quota` and add `--bps-capacity=<bytes/s>` to match what the VPS's
+into private networks, ~16 Mbit/s per allocation, 48 allocations per client IP (a session
+holds about 1 to 6), and `--total-quota=1000` allocations in all. Lower `--total-quota` and add `--bps-capacity=<bytes/s>` to match what the VPS's
 bandwidth plan can afford. A shorter credential lifetime wouldn't help (anyone can fetch fresh ones),
 and coturn ends a relayed session when its credential expires, so it would cut long sessions.
 
 If the VPS sits behind 1:1 NAT (AWS, GCP, Azure: the public IP isn't on the network interface), add
 `--external-ip=<public ip>/<private ip>` to the `coturn` command in `docker-compose.yml`.
 
-Also add `--denied-peer-ip=<the VPS's public ip>` there (each public IPv4 and IPv6 address). Without it, a TURN client can relay to the
-VPS itself, reaching services the firewall is meant to hide (the relay connects from inside).
+`PUBLIC_IP` and `PUBLIC_IPV6` are what the relay refuses to connect to. Otherwise a TURN client could reach services on the
+VPS that its firewall is meant to hide (the relay connects from inside). If the VPS has more public addresses, add a
+`--denied-peer-ip=` line for each. The price: two PCs that can *both* only reach the relay (their networks block UDP)
+can't connect to each other, since that takes a relay-to-relay hop on this address.
 
 ## 4. Start
 
@@ -90,7 +93,7 @@ Plain TURN on 3478 keeps working without this. Only TURN over TLS on 5349 needs 
 
 ```sh
 curl https://connect.example.com/health   # -> ok
-curl https://connect.example.com/ice      # -> {"iceServers":[{"urls":["stun:…"]},{"urls":["turn:…",…],"username":"…:rd","credential":"…"}]}
+curl https://connect.example.com/ice      # -> {"iceServers":[{"urls":["stun:…"]},{"urls":["turn:…",…],"username":"…:…","credential":"…"}]}
 ```
 
 If `/ice` returns only the STUN entry, `TURN_SECRET` isn't reaching the `server` container.
@@ -110,6 +113,10 @@ session code or password.
   If the DB is lost, hosts get new IDs.
 - **Update**: `git pull && docker compose up -d --build`. On SIGTERM the server closes all host
   connections, and hosts reconnect on their own.
+- **Update from a version without `PUBLIC_IP`**: add it to `.env` first; compose refuses to start until it's there.
+- **Image and action versions** are pinned by digest or commit, so a hijacked tag can't get in, and no fix arrives by itself
+  either. Dependabot (`.github/dependabot.yml`) opens a pull request for each new one on GitHub; merge it, then update as
+  above. By hand: `docker buildx imagetools inspect caddy:2` prints the current digest.
 - **Data retention**: a device ID unseen for `DEVICE_TTL_DAYS` (365) is deleted, so abandoned
   installs and IDs minted by abusers don't pile up. A host that comes back after that gets a new ID.
   `0` keeps IDs forever.
@@ -119,10 +126,10 @@ session code or password.
   keeps at most 3 × 10 MB of logs.
 - **Abuse limits** (env on the `server` service): `WS_PER_MIN` (60) new host connections and
   `NEW_IDS_PER_HOUR` (30) new device IDs per IP; 200 open host connections per IP; 20 offers/min and
-  30 `/ice`/min per IP (IPv6: per /64). At most 10 wrong secrets per minute reach one device ID,
+  30 `/ice`/min per IP (IPv6: per /64). At most 10 wrong passwords per minute reach one device ID,
   from all IPs together: an unattended password can't be brute-forced by spreading guesses over
-  many IPs (the price: during such an attack, viewers of that ID get 429 too). coturn caps each TURN
-  credential at 12 allocations and ~16 Mbit/s, and all of them at 1000 allocations.
+  many IPs (the price: during such an attack, password logins to that ID get 429 too; codes and account
+  logins keep working). coturn caps each client IP at 48 allocations of ~16 Mbit/s, and all of them at 1000.
 - **Trust**: whoever runs this server sees every session code and password viewers send, and relays
   the SDP that carries the DTLS fingerprints, so it could put itself in the middle of a session.
   Only point hosts and viewers at a server you control.

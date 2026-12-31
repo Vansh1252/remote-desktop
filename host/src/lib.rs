@@ -113,14 +113,17 @@ impl Host {
         let (listener, port) = signal::bind_http(port)?;
         let token = new_token();
 
-        let (input_tx, input_rx) = mpsc::channel::<(input::Msg, Rect)>();
+        let (input_tx, input_rx) = mpsc::channel::<(input::Msg, Rect, bool)>();
         std::thread::spawn(move || {
             let mut inj = match input::Injector::new() {
                 Ok(i) => i,
                 Err(e) => return log::error!("input disabled: {e}"),
             };
-            for (msg, rect) in input_rx {
-                inj.handle(&msg, rect);
+            for (msg, rect, guest) in input_rx {
+                // Someone let in for one session can't use it to change what they're allowed, or to let themselves back in.
+                if !(guest && inj.on_own_window(&msg)) {
+                    inj.handle(&msg, rect);
+                }
             }
         });
 
@@ -138,7 +141,9 @@ impl Host {
             Err(e) => log::warn!("LAN discovery off (UDP {DISCOVERY_PORT}: {e})"),
         }
         // Empty when the PC has no LAN address: the UI says so rather than showing a fake one.
-        let addresses: Vec<String> = discovery::local_ipv4().iter().map(|ip| ip.to_string()).collect();
+        // Only those `signal::serve` answers on.
+        let lan = discovery::local_ipv4().into_iter().filter(|ip| discovery::lan_source((*ip).into()));
+        let addresses: Vec<String> = lan.map(|ip| ip.to_string()).collect();
         let host = Host { port, addresses, sh, stop, threads, rt: Some(rt), relay: Mutex::default() };
         host.restart_relay(relay_server);
         Ok(host)
@@ -153,7 +158,7 @@ impl Host {
         self.sh.opts.lock().unwrap().clone()
     }
 
-    /// Password must be ≥ 8 characters (empty = none). A changed `server` reconnects the relay.
+    /// Password must be ≥ 12 characters (empty = none). A changed `server` reconnects the relay.
     pub fn update_options(&self, opts: HostOptions) -> Result<(), String> {
         let opts = validate_options(opts)?;
         let changed = {
@@ -168,7 +173,7 @@ impl Host {
             *o = opts;
             changed.then(|| o.server.clone())
         };
-        self.sh.drop_revoked();
+        self.sh.drop_invalid();
         if let Some(server) = changed {
             self.restart_relay(server);
         }
@@ -248,7 +253,7 @@ impl Host {
         if let Some(l) = self.sh.live() {
             l.stop.store(true, Ordering::Relaxed);
         }
-        self.sh.kick.notify_waiters();
+        self.sh.kick_all();
     }
 }
 
@@ -258,7 +263,7 @@ impl Drop for Host {
             _ = p.tx.send(false); // whatever is pending is declined
         }
         self.stop.store(true, Ordering::Relaxed);
-        self.sh.kick.notify_waiters();
+        self.sh.kick_all();
         // The HTTP thread blocks in accept: wake it with a loopback connection, after which it sees
         // `stop` and closes the listener, so "Stop sharing" -> "Start sharing" can bind the port again.
         // Poke until it's gone (bounded: a full accept backlog can refuse a poke).

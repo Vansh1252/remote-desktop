@@ -2,27 +2,29 @@
 // viewers POST an offer and wait on that HTTP request for the host's answer. PROTOCOL §5.1–5.2.
 import { randomBytes } from 'node:crypto';
 import { WebSocketServer } from 'ws';
+import { deviceLabel } from './accounts.js';
 import { readBody, reply } from './http.js';
 import { ipKey, limiter } from './limits.js';
 import { iceServers } from './turn.js';
 
 const ID_RE = /^[1-9]\d{8}$/;
-const MAX_DEVICE_NAME = 64;
 const ANSWER_STATUSES = new Set([200, 400, 401, 403, 413, 429, 500]); // PROTOCOL §5.1
 const MAX_WS_PAYLOAD = 128 * 1024;
 const MAX_HOST_BUFFER = 1024 * 1024; // unsent offers queued for one host (~16 max-size offers)
 const MAX_PARAM = 256; // the name query param and the register key
 const MAX_TOKEN = 512; // the token query param: an account login's (`ac1.`, §5.3) is 324 characters
 const WS_PER_IP = 200; // open /host sockets per IP (generous: an office NAT can hide many hosts)
-// Wrong secrets (host answered 401) per device ID per minute, from all IPs together. The host's own
-// lockout is per viewer IP, which a botnet spreads thin; this caps guesses at an unattended password.
+// Wrong passwords (a `pw2.` offer the host answered 401) per device ID per minute, from all IPs together. The
+// host's own lockout is per viewer IP, which a botnet spreads thin; this caps guesses at an unattended password.
+// Codes, resume tokens and account logins can't be guessed, so they neither count nor stop: otherwise anyone could
+// keep a PC unreachable with junk offers.
 const FAILS_PER_ID = 10;
 
 export function createSignaling({ cfg, db, server, clientIp }) {
   // ponytail: single process holds every host socket and pending offer in memory. To scale out,
   // move `online` + offer routing to a shared registry/pub-sub (e.g. Redis) keyed by device ID.
   const online = new Map(); // id -> ws
-  const pending = new Map(); // sid -> { res, timer, ws }
+  const pending = new Map(); // sid -> { res, timer, ws, pw }
   const offerLimit = limiter(20);
   const wsLimit = limiter(cfg.wsPerMin);
   const idLimit = limiter(cfg.newIdsPerHour, 3600_000);
@@ -63,20 +65,19 @@ export function createSignaling({ cfg, db, server, clientIp }) {
     }
     const host = ID_RE.test(rawId) && online.get(rawId);
     if (!host) return reply(res, 404, 'offline');
-    if (failLimit.over(rawId)) return reply(res, 429, 'too many attempts');
-    // A revoked device key (§5.3) stops here too: the host refuses it anyway, but a host that just
-    // started may not have fetched the account's latest list yet. Hosts take only lowercase hex, so
-    // `HEX` (the key spelled another way) can't dodge this check.
-    if (token.startsWith('ac1.') && db.revokedFor(rawId).has(token.slice(4, 68).toLowerCase())) {
+    if (/^pw[12]\./.test(token) && failLimit.over(rawId)) return reply(res, 429, 'too many attempts');
+    // Only a device key of the host's own account, not revoked (§5.3), gets further. The host checks too, but may not
+    // have heard yet of a revocation or a password change. Hosts take only lowercase hex, so `HEX` can't dodge this.
+    if (token.startsWith('ac1.') && !db.isMember(rawId, token.slice(4, 68).toLowerCase())) {
       return reply(res, 401, 'revoked');
     }
 
     const sid = randomBytes(16).toString('hex');
     const timer = setTimeout(() => settle(sid, 504, 'timeout'), cfg.offerTimeoutMs);
-    pending.set(sid, { res, timer, ws: host });
+    pending.set(sid, { res, timer, ws: host, pw: token.startsWith('pw2.') });
     host.sids.add(sid);
     res.on('close', () => take(sid)); // viewer gave up; a late answer is then ignored
-    const msg = { t: 'offer', sid, token, name, ip, sdp: { type: 'offer', sdp: sdp.sdp }, ice: iceServers(cfg) };
+    const msg = { t: 'offer', sid, token, name, ip, sdp: { type: 'offer', sdp: sdp.sdp }, ice: iceServers(cfg, host.ip) };
     host.send(JSON.stringify(msg));
     // A host that stops reading (it can still pong) would make us buffer every offer for it forever.
     // Dropping it answers its pending viewers 404, like any disconnect.
@@ -104,8 +105,7 @@ export function createSignaling({ cfg, db, server, clientIp }) {
     const ident = id === null ? db.create() : db.verify(id, key) ? { id, key } : null;
     if (!ident) return fail(ws, 'bad_key');
     // Joins the device to the account of its login token; no token, or a stale one, leaves every account.
-    const label = name.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, MAX_DEVICE_NAME);
-    db.link(ident.id, (account && db.session(account)) || null, label);
+    db.link(ident.id, (account && db.session(account)) || null, deviceLabel(name));
 
     const old = online.get(ident.id);
     if (old) fail(old, 'replaced');
@@ -122,7 +122,7 @@ export function createSignaling({ cfg, db, server, clientIp }) {
       return fail(ws, 'bad_request');
     }
     if (!ws.sids.has(sid)) return; // stale, or another host's offer: never let one host answer for another
-    if (status === 401) failLimit.allow(ws.id);
+    if (status === 401 && pending.get(sid)?.pw) failLimit.allow(ws.id);
     settle(sid, status, body, status === 200 ? 'application/json' : undefined);
   }
 

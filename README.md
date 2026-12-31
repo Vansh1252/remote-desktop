@@ -58,6 +58,12 @@ pnpm tauri dev      # development
 pnpm tauri build    # installer in target/release/bundle/
 ```
 
+**Releasing.** The installer isn't signed and the app doesn't update itself yet, so Windows warns about it and users can't
+check that it's yours. Before you hand it to others: get a code signing certificate and set
+`bundle.windows.certificateThumbprint` (with `digestAlgorithm` and `timestampUrl`) in `apps/desktop/src-tauri/tauri.conf.json`,
+and add Tauri's updater plugin with a signing key (`pnpm tauri signer generate`) and an HTTPS address for the updates.
+Keep the certificate and the private key out of the repo.
+
 **On the same network:**
 1. On the PC to be controlled, turn on **Share this PC**.
 2. On the other PC, open **Connect**, pick the PC from "On your network" (or enter its address),
@@ -72,7 +78,7 @@ pnpm tauri build    # installer in target/release/bundle/
 
 **Without the app (CLI host):**
 1. Run `cd host && cargo run --release`. Add `-- --server <url>` to register an ID as well.
-2. It prints a link like `http://192.168.1.20:8080/?token=...`. Open it in Chrome or Edge on the
+2. It prints a link like `http://192.168.1.20:8080/#token=...`. Open it in Chrome or Edge on the
    other PC.
 
 The CLI host doesn't ask for approval: anyone with the link controls the PC.
@@ -99,7 +105,7 @@ The CLI host doesn't ask for approval: anyone with the link controls the PC.
 - Saved passwords are sealed with Windows DPAPI, readable only by your Windows account.
 - Accounts: the server lists your devices but can't open them. Each PC has its own key, certified by
   a key only your password makes; Remove (with the password) locks a lost PC out of the others
-  (§5.3). There's no password reset, for the same reason.
+  (§5.3). There's no password reset, for the same reason; you can change it if you know it.
 - The connection server still relays the SDP and sees who connects to which ID. Run your own.
 
 **Browser viewer**

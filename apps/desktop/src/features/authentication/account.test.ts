@@ -1,7 +1,7 @@
 // Account checks, against the real connection server. Run: node --experimental-strip-types src/features/authentication/account.test.ts (from apps/desktop)
 import { ed25519 } from '@noble/curves/ed25519.js';
 import {
-  AccountError, accountPubOf, deriveLogin, logIn, logOut, myDevices, removeDevice, revokeDevices, revokedOk, revokeNext, signUp,
+  AccountError, accountPubOf, changePassword, deleteAccount, deriveLogin, logIn, logOut, myDevices, removeDevice, revokeDevices, revokedOk, revokeNext, signUp,
 } from './account.ts';
 import { certMsg, hex, unhex } from '../remote-session/rtc.ts';
 // @ts-expect-error plain JS, no types (and the server's own node_modules)
@@ -45,19 +45,19 @@ const { server: http, close } = createServer(configFromEnv({ DB_PATH: ':memory:'
 await new Promise<void>(r => http.listen(0, '127.0.0.1', r));
 const server = `http://127.0.0.1:${http.address().port}`;
 try {
-  await rejects(signUp(server, 'me@example.com', 'short'), /at least 12/, 'short password');
-  const first = await signUp(server, 'Me@Example.com', 'correct horse battery');
+  await rejects(signUp(server, 'me@example.com', 'short', 'PC'), /at least 12/, 'short password');
+  const first = await signUp(server, 'Me@Example.com', 'correct horse battery', 'Home PC');
   eq([first.accountPub, first.revoked], [pub, null], 'account key');
-  await rejects(signUp(server, 'me@example.com', 'another password!'), /already exists/, 'taken');
+  await rejects(signUp(server, 'me@example.com', 'another password!', 'PC'), /already exists/, 'taken');
 
   // Another PC: the same account key, its own device key, certified by the account key.
-  const second = await logIn(server, ' me@example.com', 'correct horse battery');
+  const second = await logIn(server, ' me@example.com', 'correct horse battery', 'Office PC');
   const devicePub = (s: string) => hex(ed25519.getPublicKey(unhex(s)));
   eq(second.accountPub, first.accountPub, 'same account on every PC');
   if (second.token === first.token || second.deviceSeed === first.deviceSeed) throw new Error('each PC gets its own login and device key');
   if (!ed25519.verify(unhex(second.cert), enc.encode(certMsg(devicePub(second.deviceSeed))), unhex(pub))) throw new Error('cert');
-  await rejects(logIn(server, 'me@example.com', 'correct horse batterz'), /Wrong email or password/, 'wrong password');
-  await rejects(logIn(server, 'nobody@example.com', 'correct horse battery'), /Wrong email or password/, 'unknown email');
+  await rejects(logIn(server, 'me@example.com', 'correct horse batterz', 'PC'), /Wrong email or password/, 'wrong password');
+  await rejects(logIn(server, 'nobody@example.com', 'correct horse battery', 'PC'), /Wrong email or password/, 'unknown email');
 
   // A sharing PC registers with its login: it shows in the account, under its name and device key.
   const ws = new WebSocket(server.replace('http', 'ws') + '/host');
@@ -67,19 +67,26 @@ try {
     ws.onerror = rej;
   });
   const office = { id: reg.id, name: 'Office PC' }, officeKey = devicePub(second.deviceSeed);
-  eq(await myDevices(server, first.token, pub), { devices: [{ ...office, online: true, device: officeKey }], revoked: null }, 'listed');
+  eq(await myDevices(server, first.token, pub), { devices: [{ ...office, online: true, device: officeKey }], keys: [], revoked: null }, 'listed');
   ws.close();
   await new Promise(r => setTimeout(r, 100));
   eq((await myDevices(server, first.token, pub)).devices, [{ ...office, online: false, device: officeKey }], 'offline');
 
+  // A laptop that only logged in (never shared) is listed too, and stays after logging out: it can be locked out.
+  const laptop = await logIn(server, 'me@example.com', 'correct horse battery', 'Laptop'), laptopKey = devicePub(laptop.deviceSeed);
+  const keys = async () => (await myDevices(server, first.token, pub)).keys.map(({ device, name, signedIn }) => ({ device, name, signedIn }));
+  eq(await keys(), [{ device: laptopKey, name: 'Laptop', signedIn: true }], 'logged in, not sharing');
+  await logOut(server, laptop.token);
+  eq(await keys(), [{ device: laptopKey, name: 'Laptop', signedIn: false }], 'logged out');
+
   // The office PC is stolen: revoke its device key. Its login ends and it leaves the list; every PC now gets the
   // list, and a later login does too.
-  const list = revokeNext(a.signSeed, null, officeKey);
+  const list = revokeNext(a.signSeed, revokeNext(a.signSeed, null, laptopKey), officeKey);
   await revokeDevices(server, first.token, list);
   await rejects(revokeDevices(server, first.token, list), /changed on another PC/, 'not newer');
-  eq(await myDevices(server, first.token, pub), { devices: [], revoked: list }, 'revoked');
+  eq(await myDevices(server, first.token, pub), { devices: [], keys: [], revoked: list }, 'revoked');
   await rejects(myDevices(server, second.token, pub), /signed out/, 'its login is over');
-  eq((await logIn(server, 'me@example.com', 'correct horse battery')).revoked, list, 'given at login');
+  eq((await logIn(server, 'me@example.com', 'correct horse battery', 'PC')).revoked, list, 'given at login');
   await rejects(myDevices(server, first.token, 'ab'.repeat(32)), /does not understand/, 'a list not signed by our account key');
 
   // Legacy: a device without a device key can only be taken off the list.
@@ -92,6 +99,33 @@ try {
   await rejects(myDevices('http://127.0.0.1:1', first.token, pub), /Couldn't reach/, 'unreachable');
 } finally {
   await close();
+}
+// ---- password change and deletion: a server of their own (10 logins a minute from one IP) ----
+const { server: http2, close: close2 } = createServer(configFromEnv({ DB_PATH: ':memory:' }));
+await new Promise<void>(r => http2.listen(0, '127.0.0.1', r));
+try {
+  const server = `http://127.0.0.1:${http2.address().port}`;
+  await signUp(server, 'me@example.com', 'correct horse battery', 'Home PC');
+  // A new password: this PC gets a new login under a new account key; every other one is over, and so is the old password.
+  const NEW = 'staple battery horse';
+  await rejects(changePassword(server, 'me@example.com', 'correct horse batterz', NEW, 'Home PC'), /Wrong password/, 'wrong current password');
+  await rejects(changePassword(server, 'me@example.com', 'correct horse battery', 'short', 'Home PC'), /at least 12/, 'short new password');
+  await rejects(changePassword(server, 'me@example.com', 'correct horse battery', 'correct horse battery', 'Home PC'), /already your password/, 'same');
+  const third = await logIn(server, 'me@example.com', 'correct horse battery', 'Third');
+  const now = await changePassword(server, 'Me@example.com', 'correct horse battery', NEW, 'Home PC');
+  if (now.accountPub === pub) throw new Error('a new password makes a new account key');
+  if (!ed25519.verify(unhex(now.cert), enc.encode(certMsg(hex(ed25519.getPublicKey(unhex(now.deviceSeed))))), unhex(now.accountPub))) throw new Error('new cert');
+  eq(await myDevices(server, now.token, now.accountPub), { devices: [], keys: [], revoked: null }, 'nothing left of the old key');
+  await rejects(myDevices(server, third.token, pub), /signed out/, 'other PCs are logged out');
+  await rejects(logIn(server, 'me@example.com', 'correct horse battery', 'PC'), /Wrong email or password/, 'old password');
+
+  await rejects(deleteAccount(server, 'me@example.com', 'correct horse battery'), /Wrong password/, 'delete needs the password');
+  const last = await logIn(server, 'me@example.com', NEW, 'PC');
+  await deleteAccount(server, 'me@example.com', NEW);
+  await rejects(myDevices(server, last.token, last.accountPub), /signed out/, 'deleted');
+  await rejects(logIn(server, 'me@example.com', NEW, 'PC'), /Wrong email or password/, 'no such account');
+} finally {
+  await close2();
 }
 console.log('account.test: ok');
 process.exit(0); // the server's timers would keep node alive

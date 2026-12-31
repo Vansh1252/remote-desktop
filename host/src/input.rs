@@ -1,7 +1,7 @@
 //! Remote input: the viewer's input messages (parsed once, in `route`) -> enigo.
 use std::collections::HashSet;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
 use enigo::Key;
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
 use serde::Deserialize;
@@ -32,7 +32,7 @@ pub(crate) enum Msg {
     ReleaseAll,
 }
 
-/// How one physical key gets injected on Windows. Linux numbers its keys differently: `x_keycode`.
+/// How one physical key gets injected on Windows. Linux and macOS number their keys differently: `x_keycode`, `mac_keycode`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum PhysKey {
     /// Set-1 scan code via `raw()`: layout independent, i.e. true physical key.
@@ -196,13 +196,61 @@ fn x_keycode(k: PhysKey) -> u16 {
     }
 }
 
+/// The same key on a Mac (kVK_* in HIToolbox/Events.h), by scan code: 0xFF is a key Macs don't have.
+/// Windows is Command, Alt is Option.
+#[cfg(any(test, target_os = "macos"))]
+fn mac_keycode(k: PhysKey) -> Option<u16> {
+    #[rustfmt::skip]
+    const SCAN: [u8; 0x59] = [
+        0xFF, 0x35, 0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1A, 0x1C, 0x19, 0x1D, 0x1B, 0x18, 0x33, 0x30, // Escape 1..0 - = Backspace Tab
+        0x0C, 0x0D, 0x0E, 0x0F, 0x11, 0x10, 0x20, 0x22, 0x1F, 0x23, 0x21, 0x1E, 0x24, 0x3B, 0x00, 0x01, // Q..P [ ] Enter Ctrl A S
+        0x02, 0x03, 0x05, 0x04, 0x26, 0x28, 0x25, 0x29, 0x27, 0x32, 0x38, 0x2A, 0x06, 0x07, 0x08, 0x09, // D..L ; ' ` Shift \\ Z X C V
+        0x0B, 0x2D, 0x2E, 0x2B, 0x2F, 0x2C, 0x3C, 0xFF, 0x3A, 0x31, 0x39, 0x7A, 0x78, 0x63, 0x76, 0x60, // B N M , . / Shift - Alt Space Caps F1..F5
+        0x61, 0x62, 0x64, 0x65, 0x6D, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // F6..F10
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x0A, 0x67, 0x6F, // IntlBackslash F11 F12
+    ];
+    let code = match k {
+        Scan(s) => *SCAN.get(usize::from(s))?,
+        Vk(v) => match v {
+            0x0D => 0x4C, // NumpadEnter
+            0x21 => 0x74,
+            0x22 => 0x79,
+            0x23 => 0x77,
+            0x24 => 0x73,
+            0x25 => 0x7B,
+            0x26 => 0x7E,
+            0x27 => 0x7C,
+            0x28 => 0x7D,
+            0x2C => 0x69, // PrintScreen: F13, which is there on Mac keyboards
+            0x2D => 0x72, // Insert: Help, likewise
+            0x2E => 0x75,
+            0x5B => 0x37,
+            0x5C => 0x36,
+            0x5D => 0x6E,
+            0x60..=0x67 => 0x52 + (v - 0x60) as u8, // Numpad0..7
+            0x68 => 0x5B,
+            0x69 => 0x5C,
+            0x6A => 0x43,
+            0x6B => 0x45,
+            0x6D => 0x4E,
+            0x6E => 0x41,
+            0x6F => 0x4B,
+            0x90 => 0x47, // NumLock: Clear, likewise
+            0xA3 => 0x3E,
+            0xA5 => 0x3D,
+            _ => 0xFF,
+        },
+    };
+    (code != 0xFF).then(|| code.into())
+}
+
 /// Normalized [0,1] -> pixel in [0, size-1]. NaN -> 0.
 fn to_px(norm: f64, size: i32) -> i32 {
     (norm.clamp(0.0, 1.0) * f64::from(size - 1)).round() as i32
 }
 
 /// The streamed monitor in virtual-desktop pixels (physical: the process is per-monitor DPI aware,
-/// which makes xcap's DEVMODE rect, GetCursorPos and SendInput all agree).
+/// which makes xcap's DEVMODE rect, GetCursorPos and SendInput all agree). On a Mac everything is in points.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Rect {
     pub x: i32,
@@ -223,7 +271,8 @@ fn wheel_units(notches: f64) -> i32 {
 
 /// Scrolls `units` 120ths of a notch; positive = down / right, like the browser's deltas.
 /// Windows takes partial notches (that's how precision touchpads scroll smoothly) but enigo only sends
-/// whole ones, so on Windows this is our own SendInput. Elsewhere `rest` saves them up until they make one.
+/// whole ones, so on Windows this is our own SendInput. Macs scroll by pixels. On Linux `rest` saves them up until
+/// they make one.
 fn scroll(enigo: &mut dyn Desktop, rest: &mut i32, units: i32, axis: Axis) -> enigo::InputResult<()> {
     if units == 0 {
         return Ok(());
@@ -243,7 +292,12 @@ fn scroll(enigo: &mut dyn Desktop, rest: &mut i32, units: i32, axis: Axis) -> en
         let sent = unsafe { SendInput(1, &raw const input, size_of::<INPUT>() as i32) };
         if sent == 1 { Ok(()) } else { Err(enigo::InputError::Simulate("SendInput refused the wheel event")) }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = rest;
+        enigo.smooth_scroll(units, axis) // a browser's notch is 100 to 120 pixels, so units are pixels
+    }
+    #[cfg(target_os = "linux")]
     {
         let n = whole_notches(rest, units);
         if n == 0 { Ok(()) } else { enigo.scroll(n, axis) }
@@ -251,7 +305,7 @@ fn scroll(enigo: &mut dyn Desktop, rest: &mut i32, units: i32, axis: Axis) -> en
 }
 
 /// The whole notches in `rest` + `units`; what is left stays in `rest`. Turning back starts from nothing.
-#[cfg(any(test, not(windows)))]
+#[cfg(any(test, target_os = "linux"))]
 fn whole_notches(rest: &mut i32, units: i32) -> i32 {
     if rest.signum() == -units.signum() {
         *rest = 0;
@@ -330,10 +384,13 @@ impl Injector {
             Msg::Key { down: true, .. } | Msg::Text { .. } => crate::x11::own_focused(),
             _ => false,
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        {
-            let _ = (msg, self.at);
-            false
+        #[cfg(target_os = "macos")]
+        match msg {
+            Msg::Btn { down: true, .. } => {
+                crate::mac::own_at(self.at) || self.enigo.location().is_ok_and(crate::mac::own_at)
+            }
+            Msg::Key { down: true, .. } | Msg::Text { .. } => crate::mac::own_focused(),
+            _ => false,
         }
     }
 
@@ -359,6 +416,8 @@ impl Injector {
                 } else {
                     self.buttons.remove(&btn)
                 };
+                #[cfg(target_os = "macos")]
+                self.arrive();
                 self.enigo.button(btn, dir(down))
             }
             Msg::Wheel { dx, dy } => {
@@ -367,9 +426,6 @@ impl Injector {
                     .and_then(|()| scroll(enigo, right, wheel_units(dx), Axis::Horizontal))
             }
             Msg::Key { ref code, down } => {
-                if cfg!(not(any(windows, target_os = "linux"))) {
-                    return log::warn!("input: no keyboard injection on this system yet");
-                }
                 let Some(k) = phys_key(code) else {
                     return log::warn!("input: unmapped key code {code:?}");
                 };
@@ -391,6 +447,20 @@ impl Injector {
         }
     }
 
+    /// macOS moves the pointer a moment after it was told to, and enigo clicks where the pointer is: wait for it,
+    /// but not for long, because the Mac's own mouse may have moved it since.
+    #[cfg(target_os = "macos")]
+    fn arrive(&self) {
+        for _ in 0..10 {
+            match self.enigo.location() {
+                Ok((x, y)) if (x - self.at.0).abs() > 1 || (y - self.at.1).abs() > 1 => {
+                    std::thread::sleep(std::time::Duration::from_millis(2))
+                }
+                _ => break,
+            }
+        }
+    }
+
     pub fn release_all(&mut self) {
         for k in std::mem::take(&mut self.keys) {
             if let Err(e) = self.key(k, Direction::Release) {
@@ -407,7 +477,9 @@ impl Injector {
     fn key(&mut self, k: PhysKey, d: Direction) -> enigo::InputResult<()> {
         #[cfg(target_os = "linux")]
         return self.enigo.raw(x_keycode(k), d);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        return mac_keycode(k).map_or(Ok(()), |c| self.enigo.raw(c, d));
+        #[cfg(windows)]
         match k {
             Scan(s) => self.enigo.raw(s, d),
             Vk(v) => self.enigo.key(Key::Other(v), d),
@@ -461,7 +533,23 @@ mod tests {
         assert_eq!(["Numpad7", "Numpad5", "Numpad3", "Numpad0", "NumpadEnter"].map(x), [79, 84, 89, 90, 104]);
         for vk in (0..=0xFF).filter(|v| KEY_TABLE.contains(&format!("=> Vk({v:#04X})"))) {
             assert_ne!(x_keycode(Vk(vk)), 8, "{vk:#x} has no Linux key");
+            assert!(mac_keycode(Vk(vk)).is_some(), "{vk:#x} has no Mac key");
         }
+        // And on a Mac. Every key has its own.
+        let m = |code| mac_keycode(phys_key(code).unwrap()).unwrap();
+        assert_eq!(
+            ["KeyA", "KeyL", "Semicolon", "KeyZ", "Slash", "Digit0"].map(m),
+            [0x00, 0x25, 0x29, 0x06, 0x2C, 0x1D]
+        );
+        assert_eq!(
+            ["ShiftRight", "Space", "F1", "F5", "F12", "IntlBackslash"].map(m),
+            [0x3C, 0x31, 0x7A, 0x60, 0x6F, 0x0A]
+        );
+        assert_eq!(["MetaLeft", "AltLeft", "Numpad7", "Numpad8"].map(m), [0x37, 0x3A, 0x59, 0x5B]);
+        let scans = (0..=0xFF).filter(|s| KEY_TABLE.contains(&format!("=> Scan({s:#04X})"))).map(Scan);
+        let vks = (0..=0xFF).filter(|v| KEY_TABLE.contains(&format!("=> Vk({v:#04X})"))).map(Vk);
+        let all: Vec<_> = scans.chain(vks).map(|k| mac_keycode(k).unwrap_or_else(|| panic!("{k:?}"))).collect();
+        assert_eq!((all.len(), all.iter().collect::<HashSet<_>>().len()), (103, 103));
         assert_eq!(to_px(0.0, 1920), 0);
         assert_eq!(to_px(1.0, 1920), 1919);
         assert_eq!(to_px(0.5, 1921), 960);

@@ -1,6 +1,7 @@
 /target/
 node_modules/
 dist/
+downloads/
 *.log
 
 # Secrets and runtime data: never commit

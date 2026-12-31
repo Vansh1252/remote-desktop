@@ -167,7 +167,7 @@ Files are ignored (and answered `file_done ok:false`) while `perms.files` is off
 ### Host → viewer
 | Message | Notes |
 |---|---|
-| `{"t":"hello","v":2,"name":"HOST-PC","monitors":[{"i":0,"name":"Display 1","w":1920,"h":1080,"primary":true}],"monitor":0,"quality":"balanced","perms":{"control":true,"clipboard":true,"files":true},"resume":"<32 hex>","text":true}` | Sent when the channel opens. `resume`: see §1; the viewer keeps it for reconnects. |
+| `{"t":"hello","v":2,"name":"HOST-PC","monitors":[{"i":0,"name":"Display 1","w":1920,"h":1080,"primary":true}],"monitor":0,"quality":"balanced","perms":{"control":true,"clipboard":true,"files":true},"resume":"<32 hex>","text":true,"os":"windows"}` | Sent when the channel opens. `resume`: see §1; the viewer keeps it for reconnects. `os`: `windows`, `linux` or `macos` (older hosts omit it); for `macos` a viewer on another system sends the left Ctrl as `MetaLeft` and the Windows key as `ControlLeft`. |
 | `{"t":"perms","perms":{...}}` | Host user changed what the viewer may do. |
 | `{"t":"monitor","i":n}` | Streaming monitor `n` now: the answer to every `monitor` request, valid or not (switches at most every 250 ms). |
 | `{"t":"cursor","x":0..1,"y":0..1,"v":bool,"s":str}` | Host pointer, normalized to the streamed monitor, ≤ 30/s, only when it moved or changed shape. `v:false` = pointer is on another monitor. `s` = shape as a CSS cursor name (`default`, `text`, `pointer`, `wait`, `progress`, `crosshair`, `not-allowed`, `help`, `move`, `ew-resize`, `ns-resize`, `nwse-resize`, `nesw-resize`); older hosts omit it. |

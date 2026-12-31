@@ -276,7 +276,11 @@ async fn open_folder(app: AppHandle, which: String) -> Result<(), String> {
     };
     blocking(move || {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
+        let program = match std::env::consts::OS {
+            "windows" => "explorer",
+            "macos" => "open",
+            _ => "xdg-open",
+        };
         // GDK_BACKEND: only meant for our own window (see `run`).
         std::process::Command::new(program).arg(&dir).env_remove("GDK_BACKEND").spawn().map_err(|e| e.to_string())?;
         Ok(())
@@ -375,8 +379,15 @@ pub fn run() {
             save_screenshot,
             open_folder,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|_app, _ev| {
+            // A click on the Dock icon brings the window back that closing hid.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _ev {
+                show_main(_app);
+            }
+        });
 }
 
 #[cfg(test)]

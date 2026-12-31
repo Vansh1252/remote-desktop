@@ -29,6 +29,15 @@ const COMBOS = [
   { label: 'Close window', hint: 'Alt+F4', keys: ['AltLeft', 'F4'] },
   { label: 'Screenshot on the other PC', hint: 'PrtSc', keys: ['PrintScreen'] },
 ];
+// On a Mac; Session.keys turns the left Ctrl into Command.
+const MAC_COMBOS = [
+  { label: 'Spotlight', hint: '⌘ Space', keys: ['ControlLeft', 'Space'] },
+  { label: 'Switch apps', hint: '⌘ Tab', keys: ['ControlLeft', 'Tab'] },
+  { label: 'Mission Control', hint: '⌃ ↑', keys: ['ControlRight', 'ArrowUp'] },
+  { label: 'Force quit', hint: '⌥ ⌘ Esc', keys: ['AltLeft', 'ControlLeft', 'Escape'] },
+  { label: 'Close window', hint: '⌘ W', keys: ['ControlLeft', 'KeyW'] },
+  { label: 'Screenshot on the other Mac', hint: '⇧ ⌘ 3', keys: ['ShiftLeft', 'ControlLeft', 'Digit3'] },
+];
 // A phone's keyboard has none of these.
 const TOUCH_KEYS = [
   { label: 'Escape', hint: 'Esc', keys: ['Escape'] },
@@ -116,6 +125,7 @@ export default function Viewer(props: {
   const OLD = `${label} runs an older RemoteDesk that doesn't support this.`;
   const controlAllowed = perms?.control ?? true; // v1 hosts have no perms: input is all they do
   const controlling = !viewOnly && controlAllowed;
+  const onMac = hello?.os === 'macos';
   const clipReason = !live ? 'Not connected.' : !hello ? OLD : !perms?.clipboard ? `${label} has turned off clipboard sync.` : null;
   const clipOn = clipSync && !clipReason && phase === 'connected';
   const filesReason = phase !== 'connected' ? 'Not connected.' : !hello ? OLD : !perms?.files ? `${label} has turned off file transfer.` : null;
@@ -485,15 +495,17 @@ export default function Viewer(props: {
                 <span className="rv-opt-text"><span>Paste from this device</span></span>
               </button>
             )}
-            {(touchScreen ? [...TOUCH_KEYS, ...COMBOS] : COMBOS).map(c => (
+            {[...(touchScreen ? TOUCH_KEYS : []), ...(onMac ? MAC_COMBOS : COMBOS)].map(c => (
               <button key={c.hint} type="button" className="rv-opt" disabled={!controlling || !live} onClick={() => pick(() => session?.keys(c.keys))}>
                 <span className="rv-opt-text"><span>{c.label}</span></span>
-                <kbd>{c.hint}</kbd>
+                <kbd>{onMac ? c.hint.replace('Ctrl+', '⌘ ') : c.hint}</kbd>
               </button>
             ))}
-            <p className="rv-note">{controlling
-              ? 'Ctrl+Alt+Del can’t be sent from an app. Use Task Manager instead.'
-              : 'Switch Input to Control to send keys.'}</p>
+            <p className="rv-note">{!controlling
+              ? 'Switch Input to Control to send keys.'
+              : onMac
+                ? 'From a PC keyboard, the left Ctrl is ⌘ (Ctrl+C copies) and the right Ctrl is ⌃.'
+                : 'Ctrl+Alt+Del can’t be sent from an app. Use Task Manager instead.'}</p>
           </Menu>
 
           <button type="button" className={`rv-tool${clipOn ? ' is-on' : ''}`} aria-pressed={clipSync && !clipReason}

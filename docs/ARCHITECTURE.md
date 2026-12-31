@@ -694,6 +694,27 @@ the one interface GNOME and KDE both offer for it.
 **Rejected.** xcap on Linux: on Wayland it asks at every start and has no input; on X11 it copies the screen in a loop, changed
 or not, into a queue without a limit. `uinput` for input: needs root or a udev rule.
 
+### 3.20 Mac hosts: xcap and enigo, with the edges in `mac.rs`
+
+**Decision.** Pictures come from xcap (ScreenCaptureKit) and input goes through enigo (CGEvent), as on Windows. `mac.rs` has
+what they don't: permissions, whose window is under the pointer, the clipboard's counter.
+
+- **`Host::start` fails until both permissions are there** (Screen Recording, Accessibility), as with GNOME's portal: a host
+  that shows only the wallpaper or ignores the mouse would look broken. The first try makes macOS ask.
+- **Everything is in points**, the unit of the pointer and of window positions. Retina screens are captured at that size too
+  (`OutputSize::Logical`): OpenH264 can't take 5K, and four times the pixels would cost the frame rate.
+- **A click waits for the pointer** (`Injector::arrive`, at most 20 ms). enigo clicks where macOS says the pointer is, which is
+  the old place for a moment after a move, and viewers send the two together.
+- **Ctrl becomes Command in the viewer**, not here: only it knows which keyboard its user has (`macKey` in `rtc.ts`). The right
+  Ctrl stays Control, because a terminal needs Ctrl+C.
+- **Our own window** (§10): `CGWindowList` gives the windows front to back with their owners. See-through ones over the whole
+  screen (the Dock's) are skipped, or none of ours would ever be found.
+- **App Nap is off once sharing has started**, so a hidden window doesn't make the host slow to answer.
+- **The app is signed ad hoc** (`signingIdentity: "-"`): Apple Silicon runs nothing unsigned. macOS ties permissions to the
+  signature, so without a real certificate a new build has to be allowed again.
+
+**Rejected.** The login keychain for `vault.rs`: every new ad-hoc build would ask for the keychain password.
+
 ## 4. How errors are handled
 
 The rules below apply to every component. The per-file sections show where each one is used.
@@ -1632,8 +1653,8 @@ only gets a new ID next time.
 
 ### `capture.rs`
 
-**Per system.** `Screen::open` and `next` give pictures: with `xcap` on Windows (below), `x11.rs` or `portal.rs` on Linux
-(§3.19).
+**Per system.** `Screen::open` and `next` give pictures: with `xcap` on Windows (below) and macOS (§3.20), `x11.rs` or
+`portal.rs` on Linux (§3.19).
 
 **`monitors()`, `primary_index()`.** The monitor list as `xcap`, RandR or the portal gives it. The index is what the
 viewer sends; a hot-plug that reorders monitors is marked `ponytail:`.
@@ -1690,7 +1711,8 @@ encoder, which produces a new keyframe. On each pass it:
 - **Multi-monitor moves.** These rely on enigo's absolute move. This is marked `ponytail:` (could be
   a pixel off on some layouts).
 - **Linux.** `x_keycode()` turns the same keys into Linux's numbers. `desktop()` gives what to send them to: enigo on X11, the
-  portal on Wayland. Fractions of a wheel notch are saved up until they make a whole one. Macs have no keyboard injection.
+  portal on Wayland. Fractions of a wheel notch are saved up until they make a whole one.
+- **macOS.** `mac_keycode()` does the same for Macs. The wheel scrolls by pixels.
 
 ### `main.rs` (CLI)
 
@@ -1766,6 +1788,8 @@ where engine errors go.
 - **Capabilities.** `capabilities/default.json` grants only `core:default`.
 - **Linux.** `tauri.linux.conf.json` is merged in on Linux: the program is `remotedesk` there, not `desktop`, and the
   packages depend on PipeWire.
+- **macOS.** `tauri.macos.conf.json` likewise: the oldest macOS with ScreenCaptureKit, and ad-hoc signing. `Info.plist` lets the
+  webview use plain http to addresses on the network, and says why macOS asks about it.
 
 ---
 

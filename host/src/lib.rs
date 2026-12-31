@@ -7,6 +7,8 @@ mod files;
 mod input;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod mac;
 mod platform;
 #[cfg(target_os = "linux")]
 mod portal;
@@ -109,7 +111,7 @@ impl Host {
     /// Listens on `port`, or the next free one of the ten from it (see `Host::port`). `perms` apply
     /// from the first viewer on. `on_event` is called from engine threads; keep it quick and don't
     /// call back into `Host` from it. On a Wayland desktop this waits until the user answered its question about
-    /// sharing the screen (the first time; see portal.rs).
+    /// sharing the screen (the first time; see portal.rs). On a Mac it fails until the user allowed it (mac.rs).
     pub fn start(
         port: u16,
         opts: HostOptions,
@@ -119,6 +121,14 @@ impl Host {
         let opts = validate_options(opts)?;
         #[cfg(windows)]
         let _ = enigo::set_dpi_awareness(); // pixel-exact absolute moves at 125%/150% scaling
+        #[cfg(target_os = "macos")]
+        {
+            // The tests that start a host don't look at the screen.
+            if !cfg!(test) {
+                mac::allowed()?;
+            }
+            mac::no_nap();
+        }
         let (listener, port) = signal::bind_http(port)?;
         let token = new_token();
         let rt = tokio::runtime::Runtime::new().map_err(|e| format!("tokio runtime: {e}"))?;

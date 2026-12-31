@@ -62,6 +62,7 @@ pub(crate) fn hello(sh: &Shared, live: &Live) -> Value {
         "perms": sh.perms(),
         "resume": live.resume,
         "text": true,
+        "os": std::env::consts::OS,
     })
 }
 

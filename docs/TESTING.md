@@ -8,7 +8,7 @@ automated test. [ARCHITECTURE.md](ARCHITECTURE.md) explains why the code behaves
 ## 1. Automated suites
 
 Run all of these before you commit. They take a few minutes in total. `pnpm lint` is the slow one.
-CI (`.github/workflows/ci.yml`) runs the Rust checks on Linux too, under a virtual X screen. On Windows it runs the
+CI (`.github/workflows/ci.yml`) runs the Rust checks on Linux too, under a virtual X screen, and on a Mac. On Windows it runs the
 same list on every push to `main` and every pull request: the server tests; the app's lint, `tsc`,
 both test files and build; then the Rust checks in §1.3 (format, clippy with warnings as errors,
 tests). A red CI run means one of these failed locally too; run that one to see why.
@@ -223,6 +223,9 @@ test the decision and not just the arithmetic.
 | `capture.rs` | `bwe_backs_off_on_loss` | Loss over 10 % backs off in proportion, 2–10 % holds, under 2 % climbs 8 %; never below `MIN_BPS` or above the preset |
 | `input.rs` | `mapping_and_math` | Scan-code and virtual-key mapping, unknown codes, `to_px` clamping and NaN, message parsing, fractional wheel notches to `WHEEL_DELTA` units (clamped, NaN → 0) and, for Linux, saved up into whole ones; the Linux keycode of every key |
 | `x11.rs` (Linux) | `xwayland_positions` | Xwayland's pointer position counts only where the pointer really is, at any scaling |
+| `mac.rs` (macOS) | `clicks_on_our_window` | Which window a click reaches: ours in front, covered by another, beside it, invisible; see-through overlays don't count |
+| `mac.rs` (macOS) | `marks_files` | A received file carries the quarantine mark |
+| `mac.rs` (macOS) | `screen_and_input` (ignored: needs both permissions, moves the pointer; CI runs it) | A real picture in the monitor's size, the pointer where it was sent, Shift down and up |
 | `portal.rs` (Linux) | `copies_padded_bgr_lines` | PipeWire pictures with padded lines and BGR colours become RGBA; one that doesn't fit its buffer is refused |
 | `input.rs` | `own_windows` | Our own window and a child inside it count as ours; the desktop doesn't |
 | `channel.rs` | `routing_survives_bad_input` | Also typed text: passed on only while control is allowed, refused over `MAX_TEXT` |
@@ -257,6 +260,18 @@ On a Linux host, go through §2.1–2.5 once on Wayland and once on Xorg (the ge
 | Viewer types `é`, `€`, `日本` from a phone | They appear in the app on the host; the host's clipboard is what it was before |
 | Click the desktop's own Stop button, or lock the screen | The viewer is disconnected, RemoteDesk shows "Sharing stopped" and the switch is off |
 | A viewer let in by a session code clicks in RemoteDesk's own window | Nothing happens |
+
+On a Mac host, go through §2.1–2.5 too. Extra:
+
+| Steps | Expected |
+|---|---|
+| Turn on sharing the first time | macOS asks for Screen Recording and Accessibility; RemoteDesk says which are missing. After allowing both and reopening it, sharing starts |
+| From Windows: Ctrl+C, Ctrl+V, right Ctrl+C in Terminal | Copies, pastes, stops the running command |
+| Click a button by tapping it on a phone | The click lands where you tapped, not where the pointer was |
+| Drag a window; double-click a word; scroll slowly on a touchpad | The window follows; the word is selected; it scrolls smoothly |
+| Close RemoteDesk's window while sharing, then click its Dock icon | The window comes back |
+| A viewer let in by a session code clicks in RemoteDesk's own window or its menu bar menu | Nothing happens |
+| Two displays, one of them Retina | Both can be shown; the pointer and clicks are right on each |
 
 ### Setup
 

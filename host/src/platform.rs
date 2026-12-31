@@ -8,8 +8,16 @@ use arboard::Clipboard;
 pub fn device_name() -> String {
     #[cfg(target_os = "linux")]
     let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|n| n.trim().to_owned());
-    #[cfg(not(target_os = "linux"))]
-    let name = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).ok();
+    #[cfg(target_os = "macos")]
+    let name = {
+        let mut buf = [0u8; 256];
+        // SAFETY: `buf` is valid for its length; the last byte stays 0 whatever happens.
+        unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) };
+        let name = std::ffi::CStr::from_bytes_until_nul(&buf).ok().map(|n| n.to_string_lossy().into_owned());
+        name.map(|n| n.trim_end_matches(".local").to_owned())
+    };
+    #[cfg(windows)]
+    let name = std::env::var("COMPUTERNAME").ok();
     name.filter(|n| !n.is_empty()).unwrap_or("This PC".into())
 }
 
@@ -59,7 +67,9 @@ pub fn clipboard_seq() -> Option<u32> {
         let n = unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
         (n != 0).then_some(n)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return Some(crate::mac::clipboard_seq());
+    #[cfg(target_os = "linux")]
     None
 }
 
@@ -103,7 +113,8 @@ pub fn cursor_shape() -> &'static str {
     }
     #[cfg(target_os = "linux")]
     return crate::linux::cursor_shape();
-    #[cfg(not(any(windows, target_os = "linux")))]
+    // shortcut: macOS gives the pointer as an image, not a name; compare images if shapes are missed.
+    #[cfg(target_os = "macos")]
     "default"
 }
 

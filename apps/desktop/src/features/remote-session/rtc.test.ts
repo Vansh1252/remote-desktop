@@ -4,7 +4,7 @@ import { addMsg, secondsLeft, type Msg } from '../../lib/utils.ts';
 // @ts-expect-error no @types/node in this package
 import { mock } from 'node:test';
 import {
-  adaptQuality, answerMac, answerOk, authKey, certMsg, classify, codeOf, connect, fingerprints, fmtId, fromNorm, hex, memberAnswerOk,
+  adaptQuality, answerMac, answerOk, authKey, certMsg, classify, codeOf, connect, fingerprints, fmtId, fromNorm, hex, macKey, memberAnswerOk,
   memberProof, offerProof, pakeKeyBytes, pakeStart, parseHostMsg, parseLink, pwScalar, readCapped, routeOf, serverUrl, SPAKE_M, SPAKE_N, unhex,
   wideScalar, type Failure, type Member,
 } from './rtc.ts';
@@ -83,20 +83,21 @@ const perms = { control: true, clipboard: true, files: false };
 const hello = { t: 'hello', v: 2, name: 'PC', monitors: [{ i: 0, name: 'D1', w: 1920, h: 1080, primary: true }], monitor: 0, quality: 'balanced', perms };
 const pm = (m: unknown) => parseHostMsg(JSON.stringify(m));
 eq(pm(hello), hello);
-eq(pm({ ...hello, resume: 'ab' }), { ...hello, resume: 'ab' });
+eq(pm({ ...hello, resume: 'ab', os: 'macos' }), { ...hello, resume: 'ab', os: 'macos' });
 eq(pm({ t: 'cursor', x: 0.5, y: 1, v: true, s: 'text' }), { t: 'cursor', x: 0.5, y: 1, v: true, s: 'text' });
 eq(pm({ t: 'file_done', id: 1, ok: false, error: 'disk full' }), { t: 'file_done', id: 1, ok: false, error: 'disk full' });
 eq(pm({ t: 'file_done', id: 1, ok: true }), { t: 'file_done', id: 1, ok: true });
 for (const bad of [
   null, 5, 'x', [], {}, { t: 'nope' }, { t: 'constructor' }, { t: 'toString' },
   { ...hello, monitors: 'abc' }, { ...hello, monitors: [null] }, { ...hello, monitors: [{ i: 0, name: {}, w: 1, h: 1, primary: true }] },
-  { ...hello, perms: undefined }, { ...hello, resume: {} },
+  { ...hello, perms: undefined }, { ...hello, resume: {} }, { ...hello, os: 1 },
   { t: 'perms' }, { t: 'perms', perms: { control: 'yes', clipboard: true, files: true } },
   { t: 'monitor', i: '1' }, { t: 'cursor', x: 'a', y: 0, v: true }, { t: 'cursor', x: 0, y: 0 },
   { t: 'clip', text: 5 }, { t: 'chat' }, { t: 'chat', text: 'a'.repeat(4097) },
   { t: 'file_done', id: 1, ok: false, error: {} }, { t: 'file_done', id: 1 },
 ]) eq(pm(bad), null);
 eq(parseHostMsg('{not json'), null);
+eq(['ControlLeft', 'MetaLeft', 'ControlRight', 'KeyC'].map(macKey), ['MetaLeft', 'ControlLeft', 'ControlRight', 'KeyC']);
 
 // A host cursor far outside [0,1] must stay on the screen (1:1 view would grow scrollbars).
 eq(fromNorm(1e9, -1e9, 200, 100, 200, 100), { x: 200, y: 0 });

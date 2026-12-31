@@ -124,9 +124,9 @@ pub fn monitors() -> Vec<MonitorInfo> {
     desktop::monitors()
 }
 
-/// Screen capture on Windows (Linux: linux.rs, with the same `Screen`).
+/// Screen capture on Windows and macOS (Linux: linux.rs, with the same `Screen`).
 #[cfg(not(target_os = "linux"))]
-mod desktop {
+pub(crate) mod desktop {
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::Duration;
 
@@ -138,6 +138,8 @@ mod desktop {
     /// RGBA frame buffers cycling between xcap and the encoder: the recorder's queue (1), the one being
     /// captured and the one being encoded.
     const FRAME_BUFFERS: usize = 3;
+    #[cfg(target_os = "macos")]
+    const FIRST_FRAME: Duration = Duration::from_secs(5);
 
     pub(super) fn monitors() -> Vec<MonitorInfo> {
         Monitor::all()
@@ -155,7 +157,7 @@ mod desktop {
     }
 
     /// One monitor being captured.
-    pub(super) struct Screen {
+    pub(crate) struct Screen {
         recorder: VideoRecorder,
         frames: FrameReceiver,
         /// Frames are 8 MB (1080p) to 33 MB (4K): reuse their buffers instead of allocating per frame.
@@ -164,7 +166,7 @@ mod desktop {
 
     impl Screen {
         /// Starts capturing monitor `mi`, or the first one if there is none by that number, at up to `fps`.
-        pub(super) fn open(mi: usize, fps: u32) -> Result<(Screen, Rect, Frame), String> {
+        pub(crate) fn open(mi: usize, fps: u32) -> Result<(Screen, Rect, Frame), String> {
             Self::start(mi, fps).map_err(|e| e.to_string())
         }
 
@@ -176,17 +178,36 @@ mod desktop {
             // channel holds 1 frame so a slow encoder always gets the newest one (no latency build-up).
             // ponytail: still a GPU->CPU RGBA copy per frame; zero-copy needs a GPU encoder (NVENC/QSV/MF).
             let pool = FrameBufferPool::new(FRAME_BUFFERS);
-            let opts = xcap::VideoRecorderOptions::default().fps(fps).buffer_pool(pool.clone());
+            // macOS: the viewer draws the pointer itself, and our own window belongs in the picture (Windows does both anyway).
+            // shortcut: Retina screens at half their pixels, since this encoder can't keep up with 5K; all of them
+            // once the graphics chip encodes.
+            let opts = xcap::VideoRecorderOptions::default()
+                .fps(fps)
+                .buffer_pool(pool.clone())
+                .captures_cursor(false)
+                .excludes_own_windows(false)
+                .output_size(xcap::OutputSize::Logical);
             let (recorder, frames) = m.video_recorder_with_options(opts)?;
             recorder.start()?;
             let screen = Screen { recorder, frames, pool };
+            // macOS always starts with a picture; its screenshots would be in another size.
+            #[cfg(target_os = "macos")]
+            let first = {
+                let f =
+                    screen.frames.recv_timeout(FIRST_FRAME).map_err(|e| format!("no picture from the screen: {e}"))?;
+                Frame { w: f.width, h: f.height, rgba: f.raw }
+            };
             // Seed with one screenshot: DXGI may deliver nothing while the screen is static.
-            let img = m.capture_image()?;
-            Ok((screen, rect, Frame { w: img.width(), h: img.height(), rgba: img.into_raw() }))
+            #[cfg(windows)]
+            let first = {
+                let img = m.capture_image()?;
+                Frame { w: img.width(), h: img.height(), rgba: img.into_raw() }
+            };
+            Ok((screen, rect, first))
         }
 
         /// Waits up to `wait` for the picture to change; true if `frame` now holds a new one.
-        pub(super) fn next(&mut self, frame: &mut Frame, wait: Duration) -> Result<bool, String> {
+        pub(crate) fn next(&mut self, frame: &mut Frame, wait: Duration) -> Result<bool, String> {
             match self.frames.recv_timeout(wait) {
                 Ok(f) if !f.raw.is_empty() => {
                     self.pool.recycle(std::mem::replace(&mut frame.rgba, f.raw));

@@ -35,7 +35,8 @@ export type Endpoint = { kind: 'lan'; address: string } | { kind: 'id'; id: stri
 export type Monitor = { i: number; name: string; w: number; h: number; primary: boolean };
 // resume: single-use token for reconnecting without a new approval (§1); absent on older hosts.
 export type Hello = { t: 'hello'; v: number; name: string; monitors: Monitor[]; monitor: number; quality: Quality; perms: Perms; resume?: string;
-  text?: boolean }; // it takes `text` messages (typing from a phone); absent on older hosts
+  text?: boolean; // it takes `text` messages (typing from a phone); absent on older hosts
+  os?: string }; // "windows", "linux", "macos"; absent on older hosts
 export type HostMsg =
   | Hello
   | { t: 'perms'; perms: Perms }
@@ -140,6 +141,10 @@ const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 
 const isPerms = (p: unknown) => isObj(p) && isBool(p.control) && isBool(p.clipboard) && isBool(p.files);
 const isMonitor = (x: unknown) => isObj(x) && isNum(x.i) && isStr(x.name) && isNum(x.w) && isNum(x.h) && isBool(x.primary);
 
+/** A PC keyboard's key for a Mac: the left Ctrl is Command (Ctrl+C copies), the Windows key is Control. The right Ctrl stays
+ *  Control, for a terminal's Ctrl+C. */
+export const macKey = (code: string) => code === 'ControlLeft' ? 'MetaLeft' : code === 'MetaLeft' ? 'ControlLeft' : code;
+
 // Pure: a text message from the host -> HostMsg, or null if it isn't one. The host is untrusted: a wrong
 // type here (monitors: "x", error: {}) would otherwise reach React state and crash a render.
 export function parseHostMsg(data: string): HostMsg | null {
@@ -149,7 +154,7 @@ export function parseHostMsg(data: string): HostMsg | null {
   let ok = false;
   switch (m.t) {
     case 'hello': ok = Array.isArray(m.monitors) && m.monitors.every(isMonitor) && isNum(m.monitor) && isPerms(m.perms)
-      && (m.resume === undefined || isStr(m.resume)) && (m.text === undefined || isBool(m.text)); break;
+      && (m.resume === undefined || isStr(m.resume)) && (m.text === undefined || isBool(m.text)) && (m.os === undefined || isStr(m.os)); break;
     case 'perms': ok = isPerms(m.perms); break;
     case 'monitor': ok = isNum(m.i); break;
     case 'cursor': ok = isNum(m.x) && isNum(m.y) && isBool(m.v); break; // s: the Viewer only takes known names
@@ -633,6 +638,9 @@ export function connect(o: Opts): Session {
   video.addEventListener('touchstart', e => e.preventDefault(), { passive: false, signal });
 
   // ---- keyboard ----
+  let toMac = false;
+  subs.add(m => { if (m.t === 'hello') toMac = m.os === 'macos'; });
+  const fromMac = /Mac|iPhone|iPad/.test(navigator.userAgent);
   // Sent when the stage has focus, or in fullscreen unless the key is aimed at our own UI.
   const onKey = (e: KeyboardEvent) => {
     if (!input || !e.code) return;
@@ -641,7 +649,9 @@ export function connect(o: Opts): Session {
     if (!release && !(e.target === stage || (document.fullscreenElement && !isLocal(e.target)))) return;
     e.preventDefault();
     if (down) held.add(e.code);
-    send({ t: 'key', code: e.code, down });
+    // A Mac tells nobody that a key was let go while Command is down.
+    else if (e.key === 'Meta') held.forEach(c => { if (!/^(Shift|Control|Alt|Meta)/.test(c) && held.delete(c)) send({ t: 'key', code: c, down: false }); });
+    send({ t: 'key', code: toMac && !fromMac ? macKey(e.code) : e.code, down });
   };
   window.addEventListener('keydown', onKey, on);
   window.addEventListener('keyup', onKey, on);
@@ -653,7 +663,8 @@ export function connect(o: Opts): Session {
   window.addEventListener('pagehide', releaseAll, on);
   window.addEventListener('beforeunload', releaseAll, on);
 
-  const keys = (codes: string[]) => {
+  const keys = (combo: string[]) => {
+    const codes = toMac ? combo.map(c => c === 'ControlLeft' ? 'MetaLeft' : c) : combo; // Ctrl+C is Command+C there
     codes.forEach(code => send({ t: 'key', code, down: true }));
     [...codes].reverse().forEach(code => send({ t: 'key', code, down: false }));
   };

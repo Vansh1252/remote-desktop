@@ -1,4 +1,4 @@
-# Every check docs/TESTING.md lists as "run before you commit", on Windows; the Rust ones on Linux too.
+# Every check docs/TESTING.md lists as "run before you commit", on Windows; the Rust ones on Linux and on a Mac too.
 name: CI
 on:
   push:
@@ -74,3 +74,21 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
       - name: Rust tests
         run: xvfb-run -a -s "-screen 0 1280x720x24" cargo test --workspace
+
+  mac:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Rust clippy # as on Linux: an empty dist/ will do
+        run: |
+          mkdir -p apps/desktop/dist && touch apps/desktop/dist/index.html
+          cargo clippy --workspace --all-targets -- -D warnings
+      - name: Rust tests
+        run: cargo test --workspace
+      - name: Real screen, pointer and keys
+        run: cargo test -p host -- --ignored --nocapture screen_and_input

@@ -1,18 +1,18 @@
 # RemoteDesk
 
-An AnyDesk-style remote desktop for Windows and Linux. A host PC streams its screen over WebRTC (H.264) and
+An AnyDesk-style remote desktop for Windows, Mac and Linux. A host PC streams its screen over WebRTC (H.264) and
 takes mouse and keyboard input back.
 
 - **On the same network**, connect by address or pick the PC from the list. No server is needed.
 - **Over the internet**, connect by a 9-digit device ID through a connection server you run
   yourself. A TURN relay is used only when the two PCs can't reach each other directly.
 
-The PC being controlled runs Windows or Linux ([which Linux desktops](#linux)). To view and control it, use:
+The PC being controlled runs Windows, macOS ([first-time setup](#mac)) or Linux ([which desktops](#linux)). To view and control it, use:
 
 | From | With |
 |---|---|
-| Windows | The RemoteDesk desktop app |
-| Android, iPhone, iPad, Linux, Mac, ChromeOS | The web app: open your connection server's address (`https://connect.example.com`) in the browser |
+| Windows, Mac | The RemoteDesk desktop app |
+| Android, iPhone, iPad, Linux, ChromeOS, or a Mac without the app | The web app: open your connection server's address (`https://connect.example.com`) in the browser |
 | Any PC on the same network, without a server | The link the host shows, in Chrome or Edge (video and input only) |
 
 An Android phone can itself be viewed and controlled from a browser on the same Wi-Fi with [Phone Share](apps/phone/README.md),
@@ -56,6 +56,27 @@ a separate small app. iPhones and iPads can't be controlled: Apple doesn't allow
 - **Type** opens the phone's keyboard; **Keys** has Esc, Tab, Ctrl+C and the like, and "Paste from this device".
 - "Add to Home Screen" in the browser's menu makes it open like an app, without the browser's bars.
 
+## Mac
+
+A Mac (macOS 12.3 or newer, Apple Silicon or Intel) can be viewed and controlled, and its app can control other PCs.
+**The Mac side is new: GitHub's build machine tests it, but nobody has used it on a real Mac yet.**
+
+1. **Get the app** from [Releases](../../releases), or build it on a Mac (below). Drag RemoteDesk into Applications.
+2. **Open it.** It isn't signed by an Apple-registered developer, so macOS refuses the first time. Go to System Settings →
+   Privacy & Security, scroll down and click **Open Anyway**.
+3. **Turn on sharing.** macOS asks for two permissions, both under System Settings → Privacy & Security: **Screen & System
+   Audio Recording** (to show the screen) and **Accessibility** (to move the mouse and type). Turn RemoteDesk on in both,
+   quit it, open it again and turn on sharing.
+
+- **Keys from a Windows or Linux keyboard:** the left Ctrl is ⌘, so Ctrl+C copies. The Windows key and the right Ctrl are ⌃,
+  Alt is ⌥.
+- **After installing a new version**, macOS may ask for both permissions again, because the app isn't signed with an Apple
+  certificate. If RemoteDesk is already on in the list, remove it there and add it again.
+- **Newer versions of macOS ask every month or so** whether RemoteDesk may keep recording the screen. Someone has to click Allow
+  at the Mac.
+- A sleeping Mac can't be reached: for unattended access, turn off automatic sleep.
+- Retina screens are sent at half their pixels, so text looks a little softer than on the Mac itself.
+
 ## Linux
 
 A Linux PC can be viewed and controlled like a Windows one:
@@ -72,6 +93,22 @@ A Linux PC can be viewed and controlled like a Windows one:
   Linux, use the web app in Firefox or Chrome.
 - Tested on Ubuntu 24.04: GNOME on Wayland and Xorg, KDE Plasma 5.27 on Wayland.
 
+## Download
+
+Every release has the Windows, Mac and Linux apps in one place: [Releases](../../releases), with
+[how to install each](docs/INSTALL.md). To make a new one:
+
+1. Set the new `version` in `apps/desktop/src-tauri/tauri.conf.json` and commit it.
+2. Tag it with the same number and push the tag. GitHub builds all three systems and makes the page:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+To build only for the computer you're on, run `pnpm install`, then `pnpm package` in `apps/desktop`: the installers land in
+`downloads/`. A Mac app can only be built on a Mac and a Linux app on Linux, which is why GitHub does all of them.
+
 ## Quick start
 
 **Build requirements (Linux):** Rust, Node.js 24+, pnpm, and on Ubuntu or Debian:
@@ -80,7 +117,10 @@ A Linux PC can be viewed and controlled like a Windows one:
 sudo apt install build-essential clang nasm pkg-config libpipewire-0.3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
 ```
 
-`pnpm tauri build --bundles deb` then makes a `.deb` (`rpm` for Fedora, `appimage` for the rest).
+`pnpm package` then makes a `.deb`, an `.rpm` (for Fedora; needs `rpm` installed) and an `.AppImage` (for the rest).
+
+**Build requirements (Mac):** Xcode's command line tools (`xcode-select --install`), Rust, Node.js 24+ and pnpm.
+`pnpm package` then makes a `.dmg` for Apple Silicon and Intel. NASM (`brew install nasm`) matters only on Intel Macs.
 
 **Build requirements (Windows):**
 - Rust (`winget install Rustlang.Rustup`).
@@ -92,14 +132,15 @@ sudo apt install build-essential clang nasm pkg-config libpipewire-0.3-dev libwe
 cd apps/desktop
 pnpm install
 pnpm tauri dev      # development
-pnpm tauri build    # installer in target/release/bundle/
+pnpm package        # installer in downloads/
 ```
 
 **Releasing.** The installer isn't signed and the app doesn't update itself yet, so Windows warns about it and users can't
 check that it's yours. Before you hand it to others: get a code signing certificate and set
 `bundle.windows.certificateThumbprint` (with `digestAlgorithm` and `timestampUrl`) in `apps/desktop/src-tauri/tauri.conf.json`,
 and add Tauri's updater plugin with a signing key (`pnpm tauri signer generate`) and an HTTPS address for the updates.
-Keep the certificate and the private key out of the repo.
+Keep the certificate and the private key out of the repo. For Macs, join the Apple Developer Program, then set
+`APPLE_SIGNING_IDENTITY` and the notarization variables Tauri documents; without that every user has to click **Open Anyway**.
 
 **On the same network:**
 1. On the PC to be controlled, turn on **Share this PC**.
@@ -125,7 +166,7 @@ The CLI host doesn't ask for approval: anyone with the link controls the PC.
 **What it can't do**
 - No audio. Files go only from the viewer to the host.
 - One viewer at a time: a new viewer replaces the current one.
-- A Mac can't be controlled yet. On Linux it depends on the desktop: see [Linux](#linux).
+- On Linux it depends on the desktop: see [Linux](#linux).
 - UAC prompts and Ctrl+Alt+Del can't be seen or controlled, because the host runs as the
   logged-in user, not as a service.
 
@@ -139,8 +180,8 @@ The CLI host doesn't ask for approval: anyone with the link controls the PC.
   neither the LAN nor the connection server can read it or sit in the middle (docs/PROTOCOL.md §1.1).
 - Passwords are proven with a PAKE (SPAKE2): a recorded login can't be used to guess the password
   offline; every guess is a live attempt, and the host locks out guessers (§1.2).
-- Saved passwords are sealed: with Windows DPAPI, readable only by your Windows account; on Linux with a key in a file only
-  your account can read (`~/.config/RemoteDesk/secret.key`), so a backup that includes your home folder can open them.
+- Saved passwords are sealed: with Windows DPAPI, readable only by your Windows account; on Linux and Macs with a key in a file only
+  your account can read (`RemoteDesk/secret.key` in `~/.config` or `~/Library/Application Support`), so a backup that includes your home folder can open them.
 - Accounts: the server lists your devices but can't open them. Each PC has its own key, certified by
   a key only your password makes; Remove (with the password) locks a lost PC out of the others
   (§5.3). There's no password reset, for the same reason; you can change it if you know it.

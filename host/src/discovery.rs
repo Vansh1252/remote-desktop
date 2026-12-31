@@ -1,6 +1,6 @@
 //! LAN discovery (PROTOCOL.md §2): a UDP probe broadcast, answered by every sharing host.
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
 use std::net::ToSocketAddrs;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::json;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
 use crate::device_name;
 use crate::{DISCOVERY_PORT, MAX_NAME, Peer, Shared, clean};
 
@@ -92,7 +92,7 @@ pub fn discover(timeout: Duration) -> Vec<Peer> {
 }
 
 /// Every IPv4 address of this PC (LAN, VPN, ...).
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) fn local_ipv4() -> Vec<Ipv4Addr> {
     let mut ips = Vec::new();
     let mut list = std::ptr::null_mut();
@@ -118,7 +118,7 @@ pub(crate) fn local_ipv4() -> Vec<Ipv4Addr> {
 }
 
 /// Every IPv4 address of this PC (LAN, VPN, ...). Resolving our own hostname lists them without a crate.
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
 pub(crate) fn local_ipv4() -> Vec<Ipv4Addr> {
     let mut ips: Vec<Ipv4Addr> = (device_name().as_str(), 0)
         .to_socket_addrs()

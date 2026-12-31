@@ -104,7 +104,7 @@ pub(crate) fn room_for(path: &Path, size: u64) -> bool {
         };
         ok == 0 || size <= free.saturating_sub(DISK_RESERVE)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
         let Ok(dir) = std::ffi::CString::new(path.parent().unwrap_or(path).as_os_str().as_bytes()) else { return true };
@@ -113,11 +113,6 @@ pub(crate) fn room_for(path: &Path, size: u64) -> bool {
         // SAFETY: `dir` is NUL-terminated and outlives the call; `s` is valid to write to.
         let ok = unsafe { libc::statvfs(dir.as_ptr(), &mut s) } == 0;
         !ok || size <= (s.f_bavail as u64).saturating_mul(s.f_frsize as u64).saturating_sub(DISK_RESERVE)
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        let _ = (path, size);
-        true
     }
 }
 
@@ -132,7 +127,9 @@ fn mark_from_internet(path: &Path) {
             log::warn!("received file not marked as from the internet: {e}");
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    crate::mac::quarantine(path);
+    #[cfg(target_os = "linux")]
     let _ = path;
 }
 
